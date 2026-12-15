@@ -7,7 +7,8 @@ Blackwell (`sm_120`), with Ada (`sm_89`) as a peer card. This fork makes the sam
 35B-A3B mixture-of-experts model usable on a **6 GB laptop GPU with 24 GB of RAM**.
 
 Everything below is measured on the machine in [the README](../README.md#verified-benchmarks): RTX 3060 Laptop 6 GB,
-i7-12700H, 24 GB DDR5, Windows 11, CUDA 13.4.
+i7-12700H, 24 GB DDR5, Windows 11, CUDA 13.4. The Linux x64 run on the same hardware is recorded in
+[platforms](platforms.md#linux-x64-verification).
 
 ## 1. One build, one compute capability
 

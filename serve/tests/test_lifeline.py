@@ -84,6 +84,8 @@ class Flags(unittest.TestCase):
         self.assertFalse(lifeline._contain(mock.Mock()))
 
     def test_contain_closes_job_handle_when_set_information_fails(self):
+        if os.name != "nt":
+            self.skipTest("Windows")
         import ctypes
         from types import SimpleNamespace
 

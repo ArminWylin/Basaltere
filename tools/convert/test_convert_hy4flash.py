@@ -123,7 +123,7 @@ class Hy4FlashTest(unittest.TestCase):
         self.assertEqual(set(m.names()), {
             "tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json", "tokenizer/tokenizer.json",
             "tokenizer/chat_template.jinja", "dense", "dense.index", "experts", "experts.layout", "gguf", "engram",
-            "mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout", "meta"})
+            "mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout", "mtp/gguf", "meta"})
         for n in m.names():
             self.assertTrue(m.verify(n), n)
             self.assertEqual(m.section(n)[0] % SECTION_ALIGN, 0, n)

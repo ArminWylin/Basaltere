@@ -116,7 +116,7 @@ int main() {
                 (unsigned long long) rows, (unsigned long long) in, (unsigned long long) row_out, worst);
 
     // 3. the loader converts row pieces: any split of the rows must land the same bytes
-    for (const uint64_t piece : {1ull, 3ull, 17ull, rows}) {
+    for (const uint64_t piece : {uint64_t{1}, uint64_t{3}, uint64_t{17}, rows}) {
         std::vector<uint8_t> split((size_t) (rows * row_out));
         for (uint64_t r = 0; r < rows; r += piece) {
             const uint64_t n = std::min(piece, rows - r);

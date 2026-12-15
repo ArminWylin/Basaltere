@@ -90,14 +90,25 @@ int resident_load(Context& context) {
                     if (pin_cap < room) room = pin_cap;
                 }
                 if (o.pin_budget_gib > 0.0) {
-                    // Opt-in: the DXGI non-local allowance under-reports on some WDDM setups (shared GPU memory used
-                    // by other apps).  Test a larger pinned copy; a driver refusal still fails the start cleanly.
+                    // Opt-in: the driver's allowance under-reports on some setups (WDDM's DXGI non-local allowance
+                    // with shared GPU memory used by other apps).  Test a larger pinned copy; a driver refusal still
+                    // fails the start cleanly.
                     const uint64_t asked = (uint64_t) (o.pin_budget_gib * 1073741824.0);
                     const uint64_t pin_cap = asked > kPinRuntimeReserve ? asked - kPinRuntimeReserve : 0;
                     room = pin_cap;
-                    basalt::log::warn("basalt generate", "--pin-budget-gib %.2f overrides the DXGI allowance (%s); "
-                                         "the pinned copy may be refused by the driver",
-                                     o.pin_budget_gib, pin_why.c_str());
+#if defined(_WIN32)
+                    const char* allowance = "DXGI allowance";
+#else
+                    const char* allowance = "pinned-memory allowance";
+#endif
+                    if (pin_why.empty())
+                        basalt::log::warn("basalt generate", "--pin-budget-gib %.2f overrides the %s; "
+                                             "the pinned copy may be refused by the driver",
+                                         o.pin_budget_gib, allowance);
+                    else
+                        basalt::log::warn("basalt generate", "--pin-budget-gib %.2f overrides the %s (%s); "
+                                             "the pinned copy may be refused by the driver",
+                                         o.pin_budget_gib, allowance, pin_why.c_str());
                 }
             }
             uint64_t room_eff = room;

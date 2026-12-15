@@ -176,6 +176,12 @@ static bool topology_core_classes() {
         std::printf("core classes: one class (%zu cores, capacity %ld..%ld)\n", caps.size(), lo, hi);
         return true;
     }
+    if (lo == hi) {
+        // A flat capacity range carries no classes (some x86 kernels publish every CPU at one value): the topology's
+        // classes then come from the hybrid PMUs' CPU lists, which platform_cpu_test checks against those lists.
+        std::printf("SKIP core classes: every core publishes capacity %ld; the PMU lists carry the classes\n", lo);
+        return true;
+    }
     if ((size_t) topology.p_cores != fast || (size_t) topology.e_cores + (size_t) topology.p_cores != caps.size()) {
         std::fprintf(stderr,
                      "affinity test: %zu cores above the capacity midpoint %ld (%ld..%ld) but the topology counted %d "

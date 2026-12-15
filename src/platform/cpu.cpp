@@ -356,7 +356,9 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     // a hybrid Intel processor read as one class of cores. Its classes are the CPU lists of the kernel's two hybrid
     // PMUs instead (Linux 5.13 and later): cpu_core names the performance cores' CPUs, cpu_atom the efficient ones.
     // They stand in as two capacities for the rule below. A CPU in neither list keeps none and counts as efficient.
-    if (max_cap == 0) {
+    // Some kernels do publish cpu_capacity on x86, but at one flat value for every CPU (Linux 7.3 here: all 1024), which
+    // is as uninformative as none: use the PMU lists whenever the capacities show no class gap.
+    if (max_cap == 0 || max_cap == min_cap) {
         std::vector<char> in_core, in_atom;
         if (read_cpu_list("/sys/devices/cpu_core/cpus", in_core) && read_cpu_list("/sys/devices/cpu_atom/cpus", in_atom)) {
             const auto has = [](const std::vector<char>& mark, int cpu) {

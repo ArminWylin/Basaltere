@@ -5,9 +5,9 @@ Blackwell — and Linux Arm64 with the integrated Blackwell GPU (sm_121) of the 
 build is for exactly one of those four: it is chosen at configure time with `-DCMAKE_CUDA_ARCHITECTURES` and nothing else
 spells the number (see [`docs/ampere-sm86.md`](ampere-sm86.md#1-one-build-one-compute-capability)).
 
-**What this fork verifies:** Windows x64 on `sm_86`, end to end. The other three capabilities build from the same source,
-and the CPU tests run on each in upstream's CI; the GPU paths below `sm_90` are this fork's work and `sm_86` is the one with
-recorded runs.
+**What this fork verifies:** Windows x64 and Linux x64 on `sm_86`, end to end. The other three capabilities build from the
+same source, and the CPU tests run on each in upstream's CI; the GPU paths below `sm_90` are this fork's work and `sm_86`
+is the one with recorded runs on both OSes.
 
 Two families of kernel cannot exist below `sm_90`: the FP4 / block-scaled tensor-core expert stage (gated off) and
 thread-block clusters (DeepSeek's attention index, which a `sm_86` configure leaves out with a `STATUS` line naming why).
@@ -18,7 +18,24 @@ The `cp.async.bulk.prefetch.L2` read-ahead is guarded: below `sm_90` a `__ldcg` 
 | OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, an integrated sm_121 GPU |
 | Compiler, build | GCC 13+, CMake 3.24+ | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13+, CMake 3.24+ |
 | CUDA, Python | 13, 3.10+ | 13, 3.10+ | 13, 3.10+ |
-| Verified by this fork | build only | **`sm_86`, end to end** | build only |
+| Verified by this fork | **`sm_86`, end to end** | **`sm_86`, end to end** | build only |
+
+## Linux x64 verification
+
+The same 6 GB / 24 GB machine and `IQ3_XXS` pack on Linux 7.3, GCC 16.2, CUDA 13.4, packs on `ntfs3` with `--ple-io direct`:
+
+- **Build:** `-DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS=all -DBUILD_TESTING=ON`; 139/139 `sm_86` cubins in
+  `basalt`, 2/2 in `basalt-vision`.
+- **Live:** 4.2 s engine load; 37,081-token prefill at 2,092 tok/s; decode 67.5 tok/s at 76% draft acceptance; short warm
+  prompts 63–65 tok/s.
+- **Quality:** slice A PPL **7.171260166978** against Windows' 7.176297298421 (−0.07%, 7,999 tokens).
+- **Packs:** `O_DIRECT` works on `ntfs3` (aligned reads; 9.13 GB read unbuffered at load). The IQ3 pack and the stock
+  `0.7` NVFP4 pack both load with **0 bytes written** beside them and no conversion cache.
+- **Suites:** CTest `cpu` **135/136** (1 skip); CTest `gpu` **131/163** (15 skipped, 17 failed); `serve/tests`
+  **1589/1600** (7 skipped, 4 failed). The CTest failures are the `sm_120` FP4/FP8/MXFP8 gates, the Inkling-2 and
+  Gemma-4 NVFP4 parities, GQA's frozen `sm_120` hashes, the 6 GB `gdn_chunk_parity` OOM, `mixed_gu_parity`'s coverage
+  check, `adapter_builtin_test`'s host registry, `hy4flash_dfly_parity`, and `dec_moe_parity_kq`'s own late-landing tag
+  race (its combined output is bitwise equal). The four `serve/tests` failures are the pre-existing budget-wrap cases.
 
 ## Release archives
 
@@ -112,4 +129,4 @@ passes it to nvcc's host compiler.
 The CPU expert kernel is compiled by MSVC on Windows and GCC on Linux. On one commit, `expert_parity` and `pool_test` give 0 failures
 on both, and the pool output matches the serial run bit for bit.
 
-Greedy tokens can differ across the builds. One build matches itself run to run, so the difference is the host compiler's CPU expert code. Quality of the Windows build has not been run ([quality](precision/quality-suite.md)).
+Greedy tokens can differ across the builds. One build matches itself run to run, so the difference is the host compiler's CPU expert code. Slice A PPL has been run on both: **7.176297298421** on Windows and **7.171260166978** on Linux, 0.07% apart (not a same-session A/B). The full quality suite has not been run on either ([quality](precision/quality-suite.md)).

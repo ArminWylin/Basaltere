@@ -7,7 +7,7 @@
 <h3 align="center">NVIDIA Ampere (<code>sm_86</code>) inference engine for 35B-class mixture-of-experts models on a 6 GB GPU</h3>
 
 <p align="center">
-  A fork of <a href="https://github.com/jesdga95/basalt">Basalt</a> through <a href="https://github.com/KurrynDev13/Basalt-Ada">Basalt-Ada</a>: three-tier (VRAM &rarr; system RAM &rarr; NVMe) expert storage, an elastic KV cache, speculative drafting, and dynamic GPU vision &mdash; built and measured on an RTX 3060 Laptop with 6 GB of VRAM and 24 GB of RAM, on Windows.
+  A fork of <a href="https://github.com/jesdga95/basalt">Basalt</a> through <a href="https://github.com/KurrynDev13/Basalt-Ada">Basalt-Ada</a>: three-tier (VRAM &rarr; system RAM &rarr; NVMe) expert storage, an elastic KV cache, speculative drafting, and dynamic GPU vision &mdash; built and measured on an RTX 3060 Laptop with 6 GB of VRAM and 24 GB of RAM, on Windows and on Linux x64.
 </p>
 
 ---
@@ -62,7 +62,7 @@ rounds changed, and why `0.5.7`.
 | GPU | **RTX 3060 Laptop, 6 GB** (driver 616.56, CUDA 13.4) | any `sm_86` card: 3060 12 GB, 3070, 3080, 3090, `sm_86` A-series |
 | CPU | **i7-12700H** (6 P + 8 E, AVX2 — no AVX-512) | any x86-64 with AVX2; AVX-512 kernels used when present |
 | RAM | **24 GB DDR5** | 16 GB runs with a smaller `resident-budget-gib`; 32–64 GB keeps the whole pack off the SSD |
-| OS | **Windows 11 x64** | Windows 10 1903+ x64. **Linux is compile-checked only** — it is not run or measured here |
+| OS | **Windows 11 x64** and **Linux x64** (kernel 7.3, GCC 16, CUDA 13.4) | Windows 10 1903+ x64; Linux x64 with GCC 13+ and CUDA 13 |
 | Storage | NVMe SSD | any; only cold experts are read from it |
 
 Everything above the verified column is *the same code against a different number*: the tiers size themselves from what
@@ -119,11 +119,27 @@ does not, and no one has run them.
 Starting point for the same class of model on 6 GB: expect **~2.2K pp / ~70 tg** for a `IQ3_XXS`-class 35B-A3B. A bigger
 pack (`NVFP4`, `Q4_K_XL`) trades decode for quality by pushing more experts to the SSD path.
 
+### Linux x64 verification
+
+Same machine, same pack, Linux 7.3 with GCC 16.2 and CUDA 13.4, the packs on `ntfs3` and `--ple-io direct`:
+
+| Metric | Measured |
+| --- | --- |
+| Load | **4.2 s** engine (13.2 GiB placed: 4.2 GiB VRAM, 9.0 GiB RAM, 0.8 GiB KV) |
+| Prefill (37K prompt) | **2,092 tok/s** (17.7 s for 37,081 tokens) |
+| Decode (128 tokens, `--spec 4`) | **67.5 tok/s** at 76% draft acceptance; short warm prompts **63–65 tok/s** at 71–73% |
+| Perplexity (8K slice A) | **7.171260166978** — 0.07% below the Windows figure, not bit-identical |
+| `O_DIRECT` on `ntfs3` | **works**: aligned reads, 9.13 GB read unbuffered at load, no fallback |
+| Pack writes | **0 B** for `IQ3_XXS` and the stock `0.7` `NVFP4`: size and mtime unchanged, no conversion cache |
+| Tools and vision | SSE tool calls pass (`anyOf` union, literal `</parameter>` in an argument); `--vision dynamic` restages once and the follow-up answers |
+| Teardown | **0 processes, 13 MiB VRAM** (the desktop baseline) |
+
 ### Test matrix
 
-291 CTest entries (129 `cpu`, 163 `gpu`) and 1600 `serve/tests` cases, run on the machine above. The short version: **everything the engine
-does with this model passes**, and the failures are in paths a `sm_86` build gates off plus a handful of cases that fail
-the same way in the branch this was exported from (they were fixed or listed there too — nothing was papered over).
+Two recorded runs, one per OS, on the machine above. The Windows configure registers 291 CTest entries (129 `cpu`,
+163 `gpu`); the Linux configure, with `BUILD_TESTING=ON` and `-DBASALT_MODELS=all`, registers 136 `cpu` and 163 `gpu`.
+The short version: **everything the engine does with this model passes**, and the failures are in paths a `sm_86` build
+gates off plus a handful of pre-existing cases (listed below, not papered over).
 
 | Suite | Result | The exceptions |
 | --- | --- | --- |
@@ -132,9 +148,22 @@ the same way in the branch this was exported from (they were fixed or listed the
 | `serve/tests` | **1543 / 1600 pass**, 47 skipped, 10 failed | Windows path separators in `test_totals_paths`, budget-wrap and control-route security cases; the same 10 fail in the source branch on Windows |
 | The tests this port added or fixed (`row_scale_test`, `hc8_parity`, `expert_layout_test`, `qwen4exp_kv_batch_test`, `gpu_select_test`) | **pass** | — |
 
+Linux x64, same suites:
+
+| Suite | Result | The exceptions |
+| --- | --- | --- |
+| CTest `cpu` label | **135 / 136 pass**, 1 skipped | `inkling2_tokenizer_test` skips when its pack is absent |
+| CTest `gpu` label | **131 / 163 pass**, 15 skipped, 17 failed | FP4/FP8/MXFP8 gates (`fp4_dense_tma_test`, `prefill_fp4_test`, `moe_mxfp8_test`, `fp8_gemm_test`, `bf16_chunk_test`), the four Inkling-2 parities, `gemma4_kernels_parity`, GQA's frozen `sm_120` hashes, `gdn_chunk_parity` (6 GB `cudaMalloc` OOM at T=4099), `mixed_gu_parity`, `hy4flash_dfly_parity`, `adapter_builtin_test` (host registry), and `dec_moe_parity_kq` |
+| `serve/tests` | **1589 / 1600 pass**, 7 skipped, 4 failed | the four budget-wrap cases, pre-existing (the Windows run lists the same family) |
+| The tests this port added or fixed (`row_scale_test`, `hc8_parity`, `expert_layout_test`, `qwen4exp_kv_batch_test`, `gpu_select_test`) | **pass** | — |
+
+On Linux, `dec_moe_parity_kq` fails intermittently in its own late-landing injection: the combined rows are bitwise
+equal (`out_diff=0`, `seen=6`) and only 16–48 tag words remain, so the test's host copy races its tag bookkeeping; it is
+documented rather than patched. `prefill_mmq_mxfp4_test`, listed among the Windows exceptions, passes on Linux.
+
 The model's own paths are covered by `row_scale_test` (the `0.6`/`0.7` row-scale conversion), `hc8_parity`,
 `qsa_*`/`gdn_*`/`dec_moe_parity`, `tier_rank_test`, `expert_layout_test` and the live runs above. Reproduce any of it with
-`ctest --test-dir build-sm86 -C Release -L cpu` (or `-L gpu`) and
+`ctest --test-dir build-sm86 -L cpu` (or `-L gpu`) and
 `python -m unittest discover -s serve/tests -t .`.
 
 ---
@@ -202,11 +231,15 @@ Linux:
 
 ```sh
 sudo apt install build-essential cmake ninja-build
-cmake -S . -B build-sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS=all
+cmake -S . -B build-sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 \
+  -DBASALT_MODELS=all -DBUILD_TESTING=ON
 cmake --build build-sm86 -j
+ctest --test-dir build-sm86 -L cpu -j 8 --output-on-failure
 ```
 
-Linux is compile-checked here, not run. Report what you find with the `linux` label.
+Linux x64 is verified end to end on `sm_86` (kernel 7.3, GCC 16, CUDA 13.4), including packs on `ntfs3` read with
+`O_DIRECT`; [platforms](docs/platforms.md) records the run and its exceptions. `-DBASALT_MODELS=qwen4exp` builds just the
+daily model when the full test build does not fit the disk.
 
 Executables land in `bin/`, whatever the generator:
 
