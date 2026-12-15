@@ -25,6 +25,7 @@ def note(log: str, rc, last_err: str = "") -> str:
 
 
 class DeathNote(unittest.TestCase):
+    @unittest.skipUnless(hasattr(signal, "SIGKILL"), "Windows has no SIGKILL; its exit codes are NTSTATUS values")
     def test_signal_and_last_error_line(self):
         got = note("basalt load: ready\nbasalt serve: error: GPU watchdog fired\nbasalt serve: bye\n", -int(signal.SIGKILL))
         self.assertIn("killed by SIGKILL", got)
@@ -39,6 +40,7 @@ class DeathNote(unittest.TestCase):
     def test_protocol_error_is_named(self):
         self.assertIn("after it reported: bad request", note("basalt serve: ok\n", 1, "bad request"))
 
+    @unittest.skipUnless(hasattr(signal, "SIGKILL"), "Windows has no SIGKILL; its exit codes are NTSTATUS values")
     def test_no_error_line_says_so_and_does_not_guess(self):
         got = note("basalt serve: ready\n", -int(signal.SIGKILL))
         self.assertIn("killed by SIGKILL", got)

@@ -20,7 +20,17 @@ if(BASALT_MODELS STREQUAL "all")
   set(BASALT_MODELS ${BASALT_BUILTIN_MODELS})
 endif()
 
+# Cluster launches (DeepSeek's attention index) are Hopper and later, so a build for an older card leaves that model out
+# rather than failing in nvcc: the build is for one compute capability (cmake/target_arch.cmake).
+if(BASALT_CUDA_CC LESS 90 AND "deepseek41" IN_LIST BASALT_MODELS)
+  message(STATUS "basalt: deepseek41 needs thread-block clusters (sm_90+); left out of a sm_${BASALT_CUDA_CC} build")
+  list(REMOVE_ITEM BASALT_MODELS deepseek41)
+endif()
+
 list(REMOVE_DUPLICATES BASALT_MODELS)
+if(NOT BASALT_MODELS)
+  message(FATAL_ERROR "BASALT_MODELS leaves no model for sm_${BASALT_CUDA_CC}: name one this card can run")
+endif()
 foreach(_m IN LISTS BASALT_MODELS)
   if(NOT _m IN_LIST BASALT_BUILTIN_MODELS)
     message(FATAL_ERROR "BASALT_MODELS names '${_m}', which is not a Basalt model. Valid: all, ${_basalt_valid}")

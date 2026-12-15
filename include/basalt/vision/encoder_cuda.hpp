@@ -35,6 +35,13 @@ public:
     bool attach(void* arena, size_t bytes, int max_tokens, std::string& err);
     void detach();
 
+    /// Drops the host image `stage` made, so the weights cost no RAM until the next `stage`.  A no-op while an arena is
+    /// attached: `attach` uploads from that image.  A server that keeps serving text gives the 0.84 GiB back after the
+    /// load and stages it again from the model file when the first image arrives (upstream 758b14a7b).
+    void release_staging();
+    /// Whether `stage`'s host image is still held (false after a `release_staging`).
+    bool staged() const;
+
     /// As CpuEncoder::encode (a picture's 768-wide rows or a video group's 1536-wide ones); the taps copy to the host
     /// and are for parity runs only.
     bool encode(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap = {});

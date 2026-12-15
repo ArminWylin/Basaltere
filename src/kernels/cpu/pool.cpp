@@ -3,6 +3,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/swiglu.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
+#if defined(_WIN32)
+#define NOMINMAX
+#include <windows.h>
+#undef small   // rpcndr.h defines `small` as `char`; this file names locals `small`
+#endif
 
 namespace basalt::kernels::cpu {
 
@@ -119,6 +125,15 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     basalt::core::diag_pool_fn().store(&diag_active_pool);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
+    // How long a parked worker keeps spinning before it blocks on the condition variable.  The right value is the length
+    // of the wait it is trying to survive — one decode window here — and that differs per machine, so it is a knob
+    // (upstream carries the same 20 ms default).  `BASALT_POOL_SPIN_US=0` makes a parked worker sleep at once.
+    if (const char* spin = std::getenv("BASALT_POOL_SPIN_US")) {
+        const long long us = std::atoll(spin);
+        spin_before_sleep_ = std::chrono::microseconds(std::max<long long>(0, us));
+        basalt::log::info("basalt expert pool", "%d workers, a parked one spins %lld us before it sleeps", n_,
+                          (long long) spin_before_sleep_.count());
+    }
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
@@ -149,6 +164,13 @@ void ExpertPool::publish() {
 }
 
 void ExpertPool::worker(int id) {
+#if defined(_WIN32)
+    // Opt-in low-jitter pool (after Strata #8557): a parked worker spins, and on Windows the scheduler may run it
+    // ahead of the host thread that must publish the next layer's batch or release the GPU's waits.  Below-normal
+    // priority leaves those first; the spin cap is the park's own sleep deadline.  BASALT_CPU_GOVERNOR=1 enables it.
+    if (const char* gov = std::getenv("BASALT_CPU_GOVERNOR"); gov != nullptr && *gov != '\0' && *gov != '0')
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
     uint32_t seen = 0;
     // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction: a
     // `set_active_workers` before the first batch waits for `parked_ == n_` and would otherwise never return.
@@ -369,7 +391,7 @@ void ExpertPool::warm_work(void* ctx, int, int, const std::atomic<bool>& stop) {
                 return;
             }
             const uint32_t end = (std::min)(n, o + 4096);
-            for (uint32_t q = o; q < end; q += 64) acc += *(const volatile uint64_t*) (p + q);
+            for (uint32_t q = o; q < end; q += 64) acc += *(const volatile uint8_t*) (p + q);
         }
     }
     pool.warm_sink_.fetch_add(acc, std::memory_order_relaxed);
@@ -503,7 +525,7 @@ void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) con
     // already over: a software prefetch is a hint the core drops when its miss queue is full (on Zen 5 most of these were)
     uint64_t acc = 0;
     for (size_t o = 0; o < bytes; o += 64) {
-        acc += *(const volatile uint64_t*) ((const char*) p + o);
+        acc += *(const volatile uint8_t*) (p + o);
         if ((o & 4095) == 4032 && fused_[(size_t) e].ready.load(std::memory_order_relaxed) != 0) break;
     }
     warm_sink_.fetch_add(acc, std::memory_order_relaxed);
@@ -521,9 +543,10 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
         const int nbk = (int) (nfmt_->n_embd / 64);
         q2_rows_any(j.blob, nfmt_->gu_row, nbk, j.act, j.nt, gp, r0, r1);
         q2_rows_any(j.blob + nfmt_->up_off, nfmt_->gu_row, nbk, j.act, j.nt, up, r0, r1);
+        const SwiGlu glu{nfmt_->swiglu_limit, nfmt_->gate_softcap, nfmt_->up_softcap, nfmt_->gelu};
         for (int t = 0; t < j.nt; ++t)
             for (int r = r0; r < r1; ++r)
-                sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
+                sb.ff[t][r] = swiglu(glu, gbuf[t][r], ubuf[t][r]);
         return;
     }
     float* ff[MAXT];
@@ -561,16 +584,15 @@ int ExpertPool::set_active_workers(int k) {
     return k;
 }
 
-void ExpertPool::idle_start(IdleFn fn, void* ctx) {
+void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
     if (n_ == 1 || fn == nullptr) return;
     idle_stop();
     idle_fn_ = fn;
     idle_ctx_ = ctx;
     idle_halt_.store(false, std::memory_order_relaxed);
     mode_ = 7;
-    const int act = active_.load(std::memory_order_relaxed);
-    njobs_ = act;
-    begin_batch(act);   // the host does not drain it
+    njobs_ = jobs > 0 ? jobs : active_.load(std::memory_order_relaxed);
+    begin_batch(njobs_);   // the host does not drain it
     idle_live_ = true;
 }
 

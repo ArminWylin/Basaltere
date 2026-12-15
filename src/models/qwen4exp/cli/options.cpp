@@ -76,6 +76,10 @@ std::optional<int> prepare_input_options(Options& o) {
         basalt::log::error("basalt generate", "invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us");
         return 2;
     }
+    if (!o.ple_file.empty() && o.ple_io == "ram") {
+        basalt::log::error("basalt generate", "--ple-file needs --ple-io direct or auto (a RAM table maps the pack)");
+        return 2;
+    }
     if (o.kv.empty()) o.kv = "fp16";
     if (o.kv == "q4") o.kv = "q4_0";
     if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
@@ -172,10 +176,6 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu,
 std::optional<int> validate_kv_streaming(const Options& o) {
     if (o.kv_resident < 0) {
         basalt::log::error("basalt generate", "--kv-resident must be >= 0");
-        return 2;
-    }
-    if (o.kv == "k8v4" && o.kv_resident > 0) {
-        basalt::log::error("basalt generate", "--kv k8v4 does not support --kv-resident streaming (yet)");
         return 2;
     }
     return std::nullopt;

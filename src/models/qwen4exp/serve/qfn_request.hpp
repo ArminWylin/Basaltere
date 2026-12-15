@@ -160,6 +160,9 @@ private:
     int64_t relaxed_kept{};
     std::vector<int32_t> drafts{};
     std::vector<float> dprob{};
+    int64_t df2_drawn_pos_{-1};
+    int32_t df2_drawn_anchor_{-1};
+    int df2_drawn_n_{0};
     basalt::core::DraftCumAdapt cum_adapt{};   // this request's draft threshold
     std::vector<int32_t> sbuf{};
     int64_t sfx_windows{};
@@ -179,6 +182,7 @@ private:
     bool dec_timing{};
     struct DecSnap {
         double wait, pool, host, plan, actq, jobs, run, peer_wait;
+        double fetch, dot;   ///< inside `run`: the SSD-read wait, and the CPU kernels
         int64_t misses, entries, hits, pcie, peer;
     };
     DecSnap ds0{};
@@ -207,12 +211,15 @@ private:
     int64_t req_hits{};
     int64_t req_look{};
     int64_t req_offload{};
+    std::vector<uint32_t> prompt_hist_{};
+    int64_t prompt_hist_tokens_{};
     bool windows_ok(int64_t a, int64_t b);
     bool read_windows(int64_t a, int64_t b, std::string& e);
     bool refill_issue(PfPart& p, std::string& e, bool assign = true);
     bool refill_wait(PfPart& p, std::string& e);
     bool refill_one(PfPart& p, std::string& e);
     bool refill(std::string& e);
+    bool refill_or_async(const std::vector<uint32_t>& hist, std::string& e);
     bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0);
     bool can_yield(int64_t q, int64_t b0, int ys, bool beside = false);
     bool park_read(int64_t q, int ys, std::string& ye, int64_t chunk = 0);
@@ -223,6 +230,7 @@ private:
     bool parse_begin() override;
     float default_relax() const override;
     Flow prepare_image() override;
+    void sync_image_starts() override;
     bool prompt_begin() override;
     Flow set_sampling() override;
     void limit_parts() override;

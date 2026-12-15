@@ -484,7 +484,6 @@ void FileExpertSource::close() {
     complement_slice_dev_.clear();
     complement_bytes_ = 0;
     complement_offsets_.clear();
-    ++places_gen_;
     complement_pinned_ = false;
     unpinned_ = false;
     pin_units_.clear();
@@ -808,6 +807,7 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                        std::memory_order_relaxed);
     file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    file_reads_.fetch_add(1, std::memory_order_relaxed);   // the copy path serves one file blob too (#2341)
     return true;
 }
 
@@ -904,6 +904,8 @@ bool FileExpertSource::plan_cache_complement(
     for (size_t i = 0; i < offsets.size(); ++i) outside[i] = offsets[i] != kNoComplement;
     const bool what_fits = budget_bytes == kResidentWhatFits;   // the soft mode's second try
     uint64_t budget_physical = 0;   // the RAM reading a budget was sized from (0: no budget)
+    uint64_t budget_room = 0;       // the room a forced budget was sized to reach
+    bool forced_budget = false;
     if (budget_bytes > 0) {
         // CS-T: a RAM budget.  The complement's experts in `rank` order (the expert profile, hottest first) while
         // they fit, the rest left on the mapped files; clamped to what the RAM has room for.
@@ -913,19 +915,44 @@ bool FileExpertSource::plan_cache_complement(
             return false;
         }
         budget_physical = physical;
-        const uint64_t room = ram_tier_room(physical, headroom_bytes, pin);
+        const uint64_t room_avail = ram_tier_room(physical, headroom_bytes, pin);
+        uint64_t room = room_avail;
+        if (!what_fits && !pin) {
+            // A forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free
+            // now: the page cache the load drops is not free RAM, and the budget is what the pageable copy will hold.
+            basalt::platform::HostMemory hm;
+            const bool have_hm = basalt::platform::host_available_memory(hm);
+            const uint64_t total = basalt::platform::total_physical_memory();
+            const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;
+            const uint64_t phys_total = std::min(total > 0 ? total : physical, cgroup);
+            if (phys_total > physical) {
+                room = std::max(room_avail, ram_tier_room(phys_total, headroom_bytes, pin));
+                budget_physical = phys_total;
+            }
+        }
+        budget_room = room;
         if (budget_bytes > room) {
-            if (what_fits)
-                basalt::log::info("basalt", "FileExpertSource: RAM room for the complement: %.2f GiB (%.2f GiB available "
-                                     "minus %.0f GiB reserve and the page tracking)",
-                             (double) room / 1073741824.0, (double) physical / 1073741824.0,
-                             (double) headroom_bytes / 1073741824.0);
-            else
-                basalt::log::warn("basalt", "FileExpertSource: --resident-budget-gib %.2f is more than the RAM has room for "
-                                     "(%.2f GiB available minus %.0f GiB reserve and the page tracking): %.2f GiB",
-                             (double) budget_bytes / 1073741824.0, (double) physical / 1073741824.0,
-                             (double) headroom_bytes / 1073741824.0, (double) room / 1073741824.0);
-            budget_bytes = room;
+            if (what_fits || pin) {
+                if (what_fits)
+                    basalt::log::info("basalt", "FileExpertSource: RAM room for the complement: %.2f GiB (%.2f GiB available "
+                                         "minus %.0f GiB reserve and the page tracking)",
+                                 (double) room / 1073741824.0, (double) physical / 1073741824.0,
+                                 (double) headroom_bytes / 1073741824.0);
+                else
+                    basalt::log::warn("basalt", "FileExpertSource: --resident-budget-gib %.2f is more than the RAM has room for "
+                                         "(%.2f GiB available minus %.0f GiB reserve and the page tracking): %.2f GiB",
+                                 (double) budget_bytes / 1073741824.0, (double) physical / 1073741824.0,
+                                 (double) headroom_bytes / 1073741824.0, (double) room / 1073741824.0);
+                budget_bytes = room;
+            } else {
+                basalt::log::warn("basalt", "FileExpertSource: forcing --resident-budget-gib %.2f over estimated room %.2f GiB "
+                                     "(%.2f GiB available minus %.0f GiB reserve and the page tracking)",
+                                 (double) budget_bytes / 1073741824.0, (double) room_avail / 1073741824.0,
+                                 (double) physical / 1073741824.0, (double) headroom_bytes / 1073741824.0);
+                forced_budget = true;
+            }
+        } else if (!pin && budget_bytes > room_avail && !what_fits) {
+            forced_budget = true;
         }
     }
     // The free places after the experts (see set_spares).  A swap takes a place of its layer's blob size and gives one
@@ -963,8 +990,8 @@ bool FileExpertSource::plan_cache_complement(
         // leaves the places room beside it.  A budget with room to spare beside it keeps its experts whole.
         uint64_t max_spare_blob = 0;
         for (const auto& [b, n] : spare_sizes) max_spare_blob = std::max(max_spare_blob, stride(b));
-        const uint64_t pack_bytes = ram_tier_pack_bytes(
-            budget_bytes, ram_tier_room(budget_physical, headroom_bytes, pin), spare_bytes, max_spare_blob);
+        const uint64_t pack_room = forced_budget ? budget_room : ram_tier_room(budget_physical, headroom_bytes, pin);
+        const uint64_t pack_bytes = ram_tier_pack_bytes(budget_bytes, pack_room, spare_bytes, max_spare_blob);
         if (rank != nullptr && !rank->empty()) {
             for (const auto& pr : *rank) {
                 if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
@@ -1013,6 +1040,16 @@ bool FileExpertSource::plan_cache_complement(
             return false;
         }
         budget = std::min(ram_tier_room(physical, headroom_bytes, pin), lend_cap);
+        if (forced_budget) {
+            // A forced pageable budget may reach into total RAM; if even that is short, keep the bytes it chose.
+            budget = std::max(budget, std::min(budget_room, lend_cap));
+            if (bytes > budget) {
+                basalt::log::warn("basalt", "FileExpertSource: proceeding with forced resident complement %.2f GiB over "
+                                     "estimated total-room %.2f GiB",
+                                 (double) bytes / 1073741824.0, (double) budget / 1073741824.0);
+                budget = bytes;
+            }
+        }
         const uint64_t required_spares = budget_bytes == 0 ? spare_bytes : 0;
         if (bytes > budget || required_spares > budget - bytes) {
             char message[320];
@@ -1153,7 +1190,6 @@ bool FileExpertSource::plan_cache_complement(
     for (size_t i = 0; i < outside.size(); ++i)
         if (outside[i] && offsets[i] == kNoComplement) complement_whole_ = false;
     complement_offsets_ = std::move(offsets);
-    ++places_gen_;
     complement_pinned_ = false;
     complement_pin_limit_ = 0;
     complement_partial_ = false;
@@ -1369,7 +1405,6 @@ void FileExpertSource::homes_commit() {
     for (const auto& [i, off] : homes_pending_)
         if (i < complement_offsets_.size()) complement_offsets_[i] = off;
     homes_pending_.clear();
-    ++places_gen_;
 }
 
 void FileExpertSource::homes_abort() {
@@ -1384,7 +1419,6 @@ bool FileExpertSource::home_release(int64_t layer, int64_t expert) {
         return false;
     spare_free_.emplace_back(complement_offsets_[i], layer_blob_bytes_[(size_t) layer]);
     complement_offsets_[i] = kNoComplement;
-    ++places_gen_;
     return true;
 }
 
@@ -1551,7 +1585,6 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     top_pinned_ = pinned_ok;
     for (size_t k = 0; k < pick.size(); ++k)
         complement_offsets_[(size_t) pick[k].first * (size_t) n_expert_ + (size_t) pick[k].second] = complement_bytes_ + at[k];
-    ++places_gen_;
     count = (int64_t) pick.size();
     return total;
 }
@@ -1624,7 +1657,6 @@ bool FileExpertSource::spare_land(int64_t layer, int64_t out, uint64_t off) {
         host_at(off, layer_blob_bytes_[(size_t) layer]) == nullptr) return false;
     complement_offsets_[i] = off;
     ++exchanges_;
-    ++places_gen_;
     return true;
 }
 
@@ -1634,7 +1666,6 @@ bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
     if (i >= complement_offsets_.size() || complement_offsets_[i] == kNoComplement) return false;
     spare_free_.emplace_back(complement_offsets_[i], layer_blob_bytes_[(size_t) layer]);
     complement_offsets_[i] = kNoComplement;
-    ++places_gen_;
     return true;
 }
 
@@ -1701,7 +1732,6 @@ int64_t FileExpertSource::commit_exchanges() {
         }
         override_[x.out] = nullptr;
     }
-    if (!staged_.empty()) ++places_gen_;
     staged_.clear();
     exchanges_ += n;
     return n;

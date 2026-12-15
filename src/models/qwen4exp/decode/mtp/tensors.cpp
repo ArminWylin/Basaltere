@@ -12,7 +12,8 @@ const float* MtpDrafter::f32(const char* name) const {
 const uint16_t* MtpDrafter::bf16(const char* name) const {
     for (const auto& t : tensors_)
         if (t.name == name && t.kind == "bf16") return t.dev ? (const uint16_t*) t.dev : (const uint16_t*) (dense_ + t.off);
-    return nullptr;
+    const auto it = synth_.find(name);
+    return it == synth_.end() || it->second.empty() ? nullptr : it->second.data();
 }
 const void* MtpDrafter::q8(const char* name) const {
     for (const auto& t : tensors_) if (t.name == name && t.kind == "q8_0") return dense_ + t.off;

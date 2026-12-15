@@ -29,8 +29,9 @@ bool QfnRequest::restore_begin() {
     if (!runtime_.drive.d.usage.empty()) runtime_.sp.route_hist_reset();   // counts this request's prompt rows for the usage seed
     // the last request's final commit may still be running on the verifier's stream (set_commit_async):
     // everything below reads, restores or zeroes the session from other streams and the host (the end of the
-    // last request waited already; this covers a request that ended on an error path)
-    if (!runtime_.ver.wait_commit(runtime_.err)) {
+    // last request waited already; this covers a request that ended on an error path), once a batch window's commit
+    // that ran beside the drafts has landed too
+    if (!runtime_.commit_settle(runtime_.err) || !runtime_.ver.wait_commit(runtime_.err)) {
         return false;
     }
     return true;

@@ -92,10 +92,12 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             last_tokens_[t] = tokens[t];
             last_pos_b_[t] = pos;
         }
+        h_segf_[sg] = h_segb_[r0];   // the segment's first row (n_keep: commit_slots_begin sets it)
         last_seg_slot_[sg] = slots[sg];
         last_seg_len_[sg] = n;
         r0 += n;
     }
+    for (int sg = S; sg < segf_cap_; ++sg) { h_segf_[sg] = SegRow{}; h_segf_[sg].j = 1; }   // no segment: its blocks exit
     if (do_ple && !ss_->ple.table->gather_batch(ple_rows, (size_t) R, h_ple_, err)) return false;
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
@@ -106,35 +108,6 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     last_nseg_ = S;
     last_batch_ = true;
     ms_host += ms_since(t0);
-    return true;
-}
-
-// The staged share's RAM addresses (a mapped, 16-byte aligned copy or 0), read again when the source's places moved
-// since: between windows, on the window's stream ahead of it.  The last window synchronized its stream, so the host
-// copy is free to rewrite.
-bool Verifier::dm_stage_places(std::string& err) {
-    DecMoe* d = dm_;
-    if (d == nullptr || d->stage_src == nullptr) return true;
-    const uint64_t gen = warm_src_->places_generation();
-    if (gen == d->stage_gen) return true;
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-        err = std::string("verify: the staged share's sync: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
-    }
-    const ModelGeometry& g = *g_;
-    const int64_t LE = g.n_layers * g.n_expert;
-    bool changed = false;
-    for (int64_t i = 0; i < LE; ++i) {
-        const unsigned long long p = (unsigned long long) warm_src_->device_alias(i / g.n_expert, i % g.n_expert);
-        const unsigned long long v = (p & 15ull) == 0 ? p : 0ull;
-        changed = changed || d->stage_host[i] != v;
-        d->stage_host[i] = v;
-    }
-    d->stage_gen = gen;
-    if (changed && cudaMemcpyAsync(d->stage_src, d->stage_host, (size_t) LE * 8, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-        err = std::string("verify: the staged share's addresses: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
-    }
     return true;
 }
 
@@ -149,7 +122,6 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     const int R = last_t_;   // the window's rows
     const bool dm = dm_ != nullptr && batch_dm_;
     if (dm && !dm_begin(err, nullptr)) return false;
-    if (dm && !dm_stage_places(err)) return false;
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
@@ -244,6 +216,7 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
         for (int sg = 0, r0 = 0; sg < last_nseg_; r0 += last_seg_len_[sg], ++sg) {
             const int k = n_keep[sg], n = last_seg_len_[sg];
             for (int j = 0; j < n; ++j) h_segb_[r0 + j].n_keep = k;
+            h_segf_[sg].n_keep = k;
             int32_t* c = h_commitb_ + (size_t) last_seg_slot_[sg] * CB;
             c[0] = k;
             c[1] = k - 1;

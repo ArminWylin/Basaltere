@@ -344,6 +344,33 @@ class Parse(unittest.TestCase):
         events = parse(HEAD + "still thinking <chan", 3, thinking=True)
         self.assertEqual(merged(events), [("reasoning", "still thinking <chan")])
 
+    def test_long_string_tool_argument_streamed_in_chunks(self):
+        # The string's pieces are buffered and joined once at its end (a per-token json.dumps and += is quadratic);
+        # the streamed delta text stays exactly the JSON-escaped pieces.
+        payload = 'line "one" \\ 中文 😀\n' * 600
+        reply = call("f", 'text:' + QUOTE + payload + QUOTE + ',n:7')
+        for chunk in (None, 5, 17):
+            events = parse(reply, chunk)
+            streamed = "".join(e.text for e in events if e.kind == "tool_args")
+            self.assertEqual(json.loads(streamed), {"text": payload, "n": 7}, chunk)
+            calls = [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"]
+            self.assertEqual(calls, [("f", {"text": payload, "n": 7})], chunk)
+
+    def test_truncated_long_string_tool_argument_closes_valid_json(self):
+        payload = "chunk-" * 400
+        for tail in ("", "<|", '<|"'):
+            p = Gemma4Parser(thinking=False, tools=TOOLS)
+            evs = p.feed(CALL + 'call:f{s:' + QUOTE)
+            for i in range(0, len(payload), 7):
+                evs += p.feed(payload[i:i + 7])
+            if tail:
+                evs += p.feed(tail)
+            evs += p.finish()
+            streamed = "".join(e.text for e in evs if e.kind == "tool_args")
+            self.assertEqual(json.loads(streamed), {"s": payload + tail}, tail)
+            self.assertEqual(p.args["s"], payload + tail, tail)
+            self.assertFalse([e for e in evs if e.kind == "tool_call"], tail)
+
 
 class Tokens(unittest.TestCase):
     def test_the_markers(self):

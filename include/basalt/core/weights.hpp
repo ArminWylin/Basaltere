@@ -146,6 +146,10 @@ public:
     /// Point a row at another device form that stands for the tensor (an 8-bit copy keyed by its own address,
     /// hc_fused.hpp's hc8_adopt); its readers resolve that form.  False when there is no such row.
     bool rebind(const std::string& name, const void* data);
+
+    /// A row the pack does not index: shape and kind only, no bytes (a 0.6/0.7 pack keeps its hyper-connection
+    /// down/up matrices in hc_fp8, and the GR mixer adopts their 8-bit copies into rows like this one).
+    bool add_placeholder(const std::string& name, int64_t ne0, int64_t ne1);
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 

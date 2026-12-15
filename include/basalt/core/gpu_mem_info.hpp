@@ -67,7 +67,9 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
         if (basalt::platform::gpu_memory_pages()) {
             size_t nvml_free = 0, nvml_total = 0;
             if (nvml_device_memory(nvml_free, nvml_total)) {
-                *free_bytes = std::min(nvml_free, *total_bytes);
+                // WDDM's per-process runtime reading can under-report the card's free memory.  Take NVML's reading
+                // when it is larger (PolyStrata's rule: min(max(cuda_free, nvml_free), total)), never past the total.
+                *free_bytes = std::min(std::max(*free_bytes, nvml_free), *total_bytes);
             }
         }
         return e;

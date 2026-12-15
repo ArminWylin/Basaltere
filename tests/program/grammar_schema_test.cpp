@@ -134,7 +134,27 @@ static void test_tools() {
     CHECK(call_ok(g, head + city + metric + "<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n</function>\n</tool_call>"));
     // a string may hold anything but the closing tag, newlines and angle brackets included
     CHECK(call_ok(g, head + "<parameter=city>\nline 1\nline <2> </param </parameter\n</parameter>\n" + metric + "</function>\n</tool_call>"));
-    CHECK(!pre(g, head + "<parameter=city>\nab</parameter>"));
+    // a literal closing tag is text unless the value really ends there: its close on its own line, then the next
+    // parameter or </function> (#2031)
+    CHECK(pre(g, head + "<parameter=city>\nab</parameter>"));
+    CHECK(call_ok(g, head + "<parameter=city>\nab</parameter> x\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + "<parameter=city>\na\n</parameter>\nb\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    // while a required parameter is missing, a close on its own line followed by "</", or a value ending in the close,
+    // is never text
+    CHECK(!pre(g, head + "<parameter=city>\n<parameter=x>\n</parameter>\n</pre>"));
+    CHECK(!call_ok(g, head + "<parameter=city>\nends with the tag\n</parameter>\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + "<parameter=city>\n<parameter=x>\n</parameter>\n<pre>\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + "<parameter=city>\n  </parameter>\n</pre>\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    CHECK(!pre(g, head + "<parameter=city>\nParis\n</parameter>\n</function >"));      // the call still needs metric
+    CHECK(!pre(g, head + "<parameter=city>\nParis\n</parameter>\n</"));                 // ... so "/" is refused after "<"
+    CHECK(pre(g, head + "<parameter=city>\nParis\n</parameter>\n<parameter=metric>"));  // and the model is led to it
+    // where the call may end after the value (the last required parameter), the tag lines are text
+    CHECK(call_ok(g, head + metric + "<parameter=city>\nends with the tag\n</parameter>\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + metric + "<parameter=city>\n<parameter=x>\n</parameter>\n</pre>\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + metric + "<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + metric + "<parameter=city>\nx\n</parameter>\nmore\n</parameter>\n</function>\n</tool_call>"));
+    // the two sequences that really end a value stay structure: the next parameter must be a declared one
+    CHECK(!pre(g, head + "<parameter=city>\na\n</parameter>\n<parameter=nope>"));
     // a boolean must be JSON
     CHECK(!pre(g, head + city + "<parameter=metric>\nTrue"));
     CHECK(!pre(g, head + city + "<parameter=metric>\nyes"));
@@ -207,21 +227,36 @@ static void test_text_unions() {
         CHECK(call_ok(g, head + "null" + tail));
         CHECK(call_ok(g, head + "123" + tail));
         CHECK(call_ok(g, head + "nope\nline 2 <b>" + tail));
-        CHECK(!pre(g, head + "a</parameter>\n<parameter=q>"));      // the closing tag still ends the value
+        CHECK(!pre(g, head + "a\n</parameter>\n<parameter=q>"));    // a close on its own line, then a parameter, ends the value
+        CHECK(call_ok(g, head + "a</parameter>\nb" + tail));         // a literal tag is text
+    }
+    // a finite union of text choices uses the same raw literals as a string enum, not free text (#2000/#2039)
+    for (const char* form : {
+             R"({"anyOf":[{"type":"string","enum":["pending","completed"]},{"type":"string","const":"deleted"}]})",
+             R"({"oneOf":[{"enum":["pending","completed"]},{"const":"deleted"}]})"}) {
+        auto choices = tool(form);
+        CHECK(choices && call_ok(choices, head + "pending" + tail) && call_ok(choices, head + "deleted" + tail) &&
+              !call_ok(choices, head + "\"deleted\"" + tail) && !call_ok(choices, head + "other" + tail));
     }
     // not a plain string: stays the JSON value
-    for (const char* form : {R"({"anyOf":[{"type":"string"},{"type":"integer"}]})",
-                             R"({"anyOf":[{"type":"integer"},{"type":"null"}]})",
+    for (const char* form : {R"({"anyOf":[{"type":"integer"},{"type":"null"}]})",
+                             R"({"anyOf":[{"type":"string"},{"type":"integer","minimum":1}]})",
                              R"({"anyOf":[{"type":"string","enum":["a","b"]},{"type":"null"}]})",
                              R"({"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]})",
+                             R"({"anyOf":[{"const":7},{"const":"notes/x.txt"}]})",
+                             R"({"oneOf":[{"const":"notes/x.txt"},{"enum":["notes/x.txt","x"]}]})",
                              R"({"allOf":[{"type":"string"},{"minLength":1}]})"}) {
         auto g = tool(form);
         CHECK(g);
         if (!g) continue;
         CHECK(!pre(g, head + "notes/x.txt"));
     }
+    // a union of bare types with a string branch takes raw text like the type list (#2301)
     auto mixed = tool(R"({"anyOf":[{"type":"string"},{"type":"integer"}]})");
-    CHECK(mixed && call_ok(mixed, head + "\"x\"" + tail) && call_ok(mixed, head + "5" + tail));
+    CHECK(mixed && call_ok(mixed, head + "\"x\"" + tail) && call_ok(mixed, head + "5" + tail) &&
+          call_ok(mixed, head + "2026-12-10" + tail));
+    auto bare_num = tool(R"({"anyOf":[{"type":"number"},{"type":"string"}]})");
+    CHECK(bare_num && call_ok(bare_num, head + "2026-12-10" + tail));
     auto num = tool(R"({"anyOf":[{"type":"integer"},{"type":"null"}]})");
     CHECK(num && call_ok(num, head + "null" + tail) && call_ok(num, head + "7" + tail) && !pre(num, head + "x"));
     // the type-list forms are unchanged

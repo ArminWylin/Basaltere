@@ -112,6 +112,29 @@ bool plain_text_branch(const JsonValue* b, bool& has_text) {
     return true;
 }
 
+// One branch of a bare-type union: only `type` (plus title/description), a scalar type name or a list of them with no
+// enum/const/structure. `has_text` is set when it can be text. A union of bare types whose branches include "string"
+// takes raw text, as the same union written as a type list does (upstream #2301): Qwen4 writes a date raw, and the
+// parser json-decodes it back when it is a number. A branch with anything else (enum, items, minimum, ...) stays JSON.
+bool bare_scalar_branch(const JsonValue* b, bool& has_text) {
+    if (!b || !b->is(Type::Object)) return false;
+    for (const auto& m : b->members)
+        if (m.first != "type" && m.first != "title" && m.first != "description") return false;
+    const JsonValue* t = b->get("type");
+    if (!t) return false;
+    const auto scalar = [&](const JsonValue& v) {
+        if (!v.is(Type::String)) return false;
+        const bool ok = v.s == "string" || v.s == "number" || v.s == "integer" || v.s == "boolean" || v.s == "null";
+        if (ok && v.s == "string") has_text = true;
+        return ok;
+    };
+    if (t->is(Type::String)) return scalar(*t);
+    if (!t->is(Type::Array) || t->items.empty()) return false;
+    for (const JsonValue& v : t->items)
+        if (!scalar(v)) return false;
+    return true;
+}
+
 // A parameter written as anyOf/oneOf (or a one-branch allOf) whose every branch is a plain string or null, with at
 // least one string: it takes raw text like a string, and `null` is just text it may write.
 bool text_union(const JsonValue* ps, const JsonValue* root) {
@@ -128,9 +151,54 @@ bool text_union(const JsonValue* ps, const JsonValue* root) {
     }
     if (!u) return false;
     bool has_text = false;
-    for (const JsonValue& b : u->items)
-        if (!plain_text_branch(deref(root, &b), has_text)) return false;
+    for (const JsonValue& b : u->items) {
+        const JsonValue* br = deref(root, &b);
+        if (!plain_text_branch(br, has_text) && !bare_scalar_branch(br, has_text)) return false;
+    }
     return has_text;
+}
+
+// A union of finite string literal branches takes the same raw form as an all-string enum (a tool parameter declared as
+// anyOf/oneOf of string enums or consts is a closed set of text choices, not a JSON value the encoder would render back
+// as raw text: issue #2000).  Empty when the schema is not exactly that, or a choice needs escaping in the raw form.
+std::vector<std::string> string_choice_union(const JsonValue& schema) {
+    const JsonValue* one = schema.get("oneOf");
+    const JsonValue* any = schema.get("anyOf");
+    if ((one != nullptr) == (any != nullptr)) return {};
+    const JsonValue* branches = one ? one : any;
+    if (!branches->is(Type::Array) || branches->items.empty()) return {};
+    for (const auto& m : schema.members)
+        if (m.first != "oneOf" && m.first != "anyOf" && m.first != "title" && m.first != "description") return {};
+
+    std::set<std::string> seen;
+    std::vector<std::string> choices;
+    for (const JsonValue& branch : branches->items) {
+        if (!branch.is(Type::Object)) return {};
+        for (const auto& m : branch.members)
+            if (m.first != "type" && m.first != "enum" && m.first != "const" &&
+                m.first != "title" && m.first != "description") return {};
+        const JsonValue* type = branch.get("type");
+        if (type && (!type->is(Type::String) || type->s != "string")) return {};
+        const JsonValue* en = branch.get("enum");
+        const JsonValue* cn = branch.get("const");
+        if ((en != nullptr) == (cn != nullptr) || (en && (!en->is(Type::Array) || en->items.empty()))) return {};
+        auto add = [&](const JsonValue& v) {
+            // Keep choices that need escaping out of the raw parameter form.
+            if (!v.is(Type::String) || v.s.empty() || std::any_of(v.s.begin(), v.s.end(), [](unsigned char c) {
+                    return c < ' ' || c == 127 || c == '<';
+                })) return false;
+            if (!seen.insert(v.s).second) return !one;   // oneOf: a repeated choice is not a closed set
+            choices.push_back(literal(v.s));
+            return true;
+        };
+        if (en) {
+            for (const JsonValue& v : en->items)
+                if (!add(v)) return {};
+        } else if (!add(*cn)) {
+            return {};
+        }
+    }
+    return choices;
 }
 
 std::string hex_escape(unsigned char c) {
@@ -173,6 +241,96 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag) {
         c.add_rule("free-text-" + std::to_string(i), join(alts, " | "));
     }
     return "free-text-0";
+}
+
+// Text that never contains any of `tags`: an Aho-Corasick automaton over the tags' characters, one rule per trie
+// node; the move that would complete a tag is the one refused. The text may not end in a state reached by one of
+// `no_end`. For the Qwen form the tags are the sequences that really end a value, so a value may hold a literal
+// closing tag (an XML file, code that prints the tag), the way the output parser reads it (issue #2031).
+std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>& tags, const std::string& prefix,
+                              const std::vector<std::string>& no_end = {}) {
+    std::vector<std::map<std::string, int>> go(1);
+    std::vector<bool> term(1, false);
+    std::set<std::string> alpha;
+    for (const std::string& t : tags) {
+        int s = 0;
+        for (const std::string& ch : utf8_chars(t)) {
+            alpha.insert(ch);
+            auto it = go[(size_t) s].find(ch);
+            if (it == go[(size_t) s].end()) {
+                go.emplace_back();
+                term.push_back(false);
+                const int nxt = (int) go.size() - 1;
+                go[(size_t) s][ch] = nxt;
+                s = nxt;
+            } else {
+                s = it->second;
+            }
+        }
+        term[(size_t) s] = true;
+    }
+    const size_t n = go.size();
+    std::vector<int> fail(n, 0);
+    std::vector<std::map<std::string, int>> delta(n);
+    std::vector<int> order;
+    for (const std::string& a : alpha) {
+        auto it = go[0].find(a);
+        delta[0][a] = it == go[0].end() ? 0 : it->second;
+        if (it != go[0].end()) order.push_back(it->second);
+    }
+    for (size_t qi = 0; qi < order.size(); ++qi) {             // breadth first: a node's failure link is shallower
+        const int s = order[qi];
+        if (term[(size_t) fail[(size_t) s]]) term[(size_t) s] = true;
+        for (const std::string& a : alpha) {
+            auto it = go[(size_t) s].find(a);
+            if (it != go[(size_t) s].end()) {
+                fail[(size_t) it->second] = delta[(size_t) fail[(size_t) s]][a];
+                delta[(size_t) s][a] = it->second;
+                order.push_back(it->second);
+            } else {
+                delta[(size_t) s][a] = delta[(size_t) fail[(size_t) s]][a];
+            }
+        }
+    }
+    std::string excluded;
+    for (const std::string& a : alpha) excluded += a.size() == 1 ? hex_escape((unsigned char) a[0]) : a;
+    // the value is always followed by its close, so a text ending in a `no_end` sequence would read the close twice
+    std::vector<bool> nonfinal(n, false);
+    for (const std::string& t : no_end) {
+        int s = 0;
+        for (const std::string& ch : utf8_chars(t)) { auto it = delta[(size_t) s].find(ch); s = it == delta[(size_t) s].end() ? 0 : it->second; }
+        nonfinal[(size_t) s] = true;
+    }
+    for (size_t s = 0; s < n; ++s) {
+        if (term[s]) continue;
+        std::vector<std::string> alts;
+        for (const std::string& a : alpha) {
+            const int t = delta[s][a];
+            if (term[(size_t) t]) continue;
+            alts.push_back(literal(a) + " " + prefix + std::to_string(t));
+        }
+        alts.push_back("[^" + excluded + "] " + prefix + "0");
+        if (!nonfinal[s]) alts.push_back("\"\"");
+        c.add_rule(prefix + std::to_string(s), join(alts, " | "));
+    }
+    return prefix + "0";
+}
+
+// The free text of a raw parameter value. For a form whose value close sits on its own line and is followed by the
+// next parameter or the function's close (the Qwen form), only those two sequences end a value; any other form keeps
+// the plain rule (no closing tag anywhere in the value).
+std::string free_text_rule(SchemaConverter& c, const ToolForm& form, bool strict = false) {
+    const std::string nl_close = "\n" + form.text_end + "\n";
+    if (!form.text_end.empty() && form.param_close == nl_close && !form.param_open.empty() && !form.fn_close.empty() && !strict)
+        return add_free_text_any(c, {form.param_close + form.param_open, form.param_close + form.fn_close}, "free-text-x-");
+    if (!form.text_end.empty() && form.param_close == nl_close && !form.param_open.empty() && !form.fn_close.empty())
+        // strict: where required parameters follow, the close on its own line followed by "</" is never text, so the
+        // model cannot write a variant of the function close into the value and must go on to the next parameter;
+        // the value also may not end in the close itself. Cost: such a value cannot hold a "</parameter>" line
+        // followed by a line that starts with "</".
+        return add_free_text_any(c, {form.param_close + form.param_open, form.param_close + form.fn_close.substr(0, 2)}, "free-text-s-",
+                                 {nl_close.substr(0, nl_close.size() - 1)});
+    return strict ? std::string() : add_free_text(c, form.text_end);   // other forms: one plain rule, shared
 }
 
 // The object variants of a oneOf/anyOf union, nested unions flattened.
@@ -298,7 +456,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         return "";
     }
     SchemaConverter c;
-    std::string text_rule;
+    std::string text_rule, text_rule_strict;   // strict: used where more required parameters follow
     std::vector<std::string> fns;
     for (size_t ti = 0; ti < tools.items.size(); ++ti) {
         const JsonValue* tool = &tools.items[ti];
@@ -338,7 +496,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + mid) + " " + args + " " + literal(form.fn_close)));
             continue;
         }
-        std::vector<std::string> req_items, opt_items;
+        std::vector<std::string> req_items, opt_items, req_items_strict;
         if (props && props->is(Type::Object)) {
             for (const auto& m : props->members) {
                 const JsonValue* ps = deref(params, &m.second);
@@ -356,6 +514,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 }
                 const JsonValue* ty = ps && ps->is(Type::Object) ? ps->get("type") : nullptr;
                 const JsonValue* en = ps && ps->is(Type::Object) ? ps->get("enum") : nullptr;
+                const auto choices = ps && ps->is(Type::Object) ? string_choice_union(*ps) : std::vector<std::string>{};
                 bool raw = false;
                 std::string value;
                 bool typed = ps && ps->is(Type::Object) &&
@@ -370,6 +529,9 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                         value = c.add_rule(fn_id + "-" + m.first + "-enum", "(" + join(vals, " | ") + ")");
                         raw = true;
                     }
+                } else if (!choices.empty()) {
+                    value = c.add_rule(fn_id + "-" + m.first + "-choices", "(" + join(choices, " | ") + ")");
+                    raw = true;
                 } else if (ty && is_text_type(*ty)) {
                     raw = true;
                 } else if (text_union(ps, params)) {
@@ -378,7 +540,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     raw = true;
                 }
                 if (raw && value.empty()) {
-                    if (text_rule.empty()) text_rule = add_free_text(c, form.text_end);
+                    if (text_rule.empty()) text_rule = free_text_rule(c, form);
                     value = text_rule;
                 }
                 if (!raw) {
@@ -394,8 +556,21 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     err = "tools: " + nm->s + "." + m.first + ": no rule";
                     return "";
                 }
-                (required.count(m.first) ? req_items : opt_items)
-                    .push_back(literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value + " " + literal(form.param_close));
+                const std::string item_rule =
+                    literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value + " " + literal(form.param_close);
+                const bool is_req = required.count(m.first) != 0;
+                if (is_req) {   // the same item with the strict text rule, used where more required parameters follow
+                    std::string item_strict = item_rule;
+                    if (raw && value == text_rule) {
+                        if (text_rule_strict.empty()) text_rule_strict = free_text_rule(c, form, true);
+                        if (text_rule_strict.empty()) text_rule_strict = text_rule;
+                        item_strict = literal(form.param_open + m.first + form.param_mid_text) + " " + text_rule_strict + " " + literal(form.param_close);
+                    }
+                    req_items_strict.push_back(item_strict);
+                    req_items.push_back(item_rule);
+                } else {
+                    opt_items.push_back(item_rule);
+                }
             }
         }
         // As llama.cpp's Qwen3-Coder parser (common/chat-peg-parser.cpp permute, parsers/qwen3-coder.cpp): the required
@@ -404,7 +579,8 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         std::string body;
         const size_t n = req_items.size();
         if (n == 1 || n > opt.max_permute) {
-            for (const std::string& it : req_items) body += it + " ";
+            for (size_t i = 0; i < n; ++i)
+                body += (i + 1 < n ? req_items_strict[i] : req_items[i]) + " ";
         } else if (n > 1) {
             std::vector<std::string> req_rule((size_t) 1 << n);
             for (size_t remaining = 1; remaining < ((size_t) 1 << n); ++remaining) {
@@ -412,7 +588,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 for (size_t i = 0; i < n; ++i) {
                     const size_t bit = (size_t) 1 << i;
                     if (!(remaining & bit)) continue;
-                    alts.push_back(req_items[i] + (remaining & ~bit ? " " + req_rule[remaining & ~bit] : ""));
+                    alts.push_back(remaining & ~bit ? req_items_strict[i] + " " + req_rule[remaining & ~bit] : req_items[i]);
                 }
                 req_rule[remaining] = c.add_rule(fn_id + "-req" + std::to_string(remaining), join(alts, " | "));
             }
@@ -455,6 +631,64 @@ void collect_names(const JsonValue& tools, std::vector<std::string>& names) {
         if (nm && nm->is(Type::String)) names.push_back(nm->s);
     }
 }
+
+// A client may send a schema whose $ref names a $defs entry it dropped (some clients forward properties but not
+// $defs).  The reference cannot resolve; `true` (the empty schema) stands in for it so the tool stays callable,
+// while every other parameter keeps its constraints.  The same for a file or URL reference this build does not
+// read.  (0.7.1's replace_dangling_refs.)
+const JsonValue* deref_pointer(const JsonValue& root, const JsonValue& ref) {
+    if (!ref.is(Type::String) || ref.s.compare(0, 2, "#/") != 0) return nullptr;
+    const std::string& p = ref.s;
+    const JsonValue* cur = &root;
+    size_t i = 2;
+    while (i <= p.size() && cur != nullptr) {
+        size_t j = p.find('/', i);
+        const std::string raw = p.substr(i, j == std::string::npos ? std::string::npos : j - i);
+        std::string tok;
+        for (size_t k = 0; k < raw.size(); ++k) {
+            if (raw[k] == '~' && k + 1 < raw.size() && (raw[k + 1] == '0' || raw[k + 1] == '1')) {
+                tok += raw[++k] == '0' ? '~' : '/';
+            } else {
+                tok += raw[k];
+            }
+        }
+        if (cur->is(Type::Object)) {
+            cur = cur->get(tok);
+        } else if (cur->is(Type::Array)) {
+            if (tok.empty() || tok.find_first_not_of("0123456789") != std::string::npos) return nullptr;
+            const size_t idx = (size_t) std::strtoull(tok.c_str(), nullptr, 10);
+            cur = idx < cur->items.size() ? &cur->items[idx] : nullptr;
+        } else {
+            return nullptr;
+        }
+        if (j == std::string::npos) break;
+        i = j + 1;
+    }
+    return cur;
+}
+
+void drop_dangling_refs(JsonValue& node, const JsonValue& root) {
+    if (node.is(Type::Object)) {
+        const JsonValue* ref = node.get("$ref");
+        if (ref && (!ref->is(Type::String) || deref_pointer(root, *ref) == nullptr)) {
+            node = JsonValue();
+            node.type = JsonValue::Type::Bool;
+            node.b = true;
+            return;
+        }
+        for (auto& m : node.members) drop_dangling_refs(m.second, root);
+    } else if (node.is(Type::Array)) {
+        for (JsonValue& v : node.items) drop_dangling_refs(v, root);
+    }
+}
+
+// the parameters object of each tool is its own $ref document: fix it in place
+void drop_tool_refs(JsonValue& tool) {
+    for (auto& m : tool.members) {
+        if (m.first == "parameters") drop_dangling_refs(m.second, m.second);
+        else if (m.first == "function") drop_tool_refs(m.second);
+    }
+}
 }  // namespace
 
 RequestGrammar grammar_from_request(const std::string& grammar_json, std::string& err) {
@@ -480,17 +714,21 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
                 err = "grammar: json_schema needs a schema";
                 return out;
             }
-            schema = sch->dump();
+            JsonValue fixed = *sch;
+            drop_dangling_refs(fixed, fixed);
+            schema = fixed.dump();
         }
         if (const JsonValue* tools = req.get("tools")) {   // tool calls or the JSON answer, from the first answer token
             if (!tools->is(Type::Array)) {
                 err = "grammar: tools needs an array";
                 return out;
             }
-            collect_names(*tools, out.call_names);
+            JsonValue fixed_tools = *tools;
+            for (JsonValue& t : fixed_tools.items) if (t.is(Type::Object)) drop_tool_refs(t);
+            collect_names(fixed_tools, out.call_names);
             ToolGrammarOptions opt;
             opt.answer_schema = schema;
-            gbnf = tool_call_gbnf(tools->dump(), opt, err);
+            gbnf = tool_call_gbnf(fixed_tools.dump(), opt, err);
         } else {
             gbnf = json_schema_to_gbnf(schema, err);
         }
@@ -519,6 +757,7 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
                 if (nm && nm->is(Type::String) && nm->s == only) list.items.push_back(t);
             }
         }
+        for (JsonValue& t : list.items) if (t.is(Type::Object)) drop_tool_refs(t);
         collect_names(list, out.call_names);
         gbnf = tool_call_gbnf(list.dump(), ToolGrammarOptions{}, err);
         if (!tool_form().trigger_pattern.empty()) out.triggers.patterns = {tool_form().trigger_pattern};

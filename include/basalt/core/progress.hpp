@@ -8,6 +8,7 @@
 #pragma once
 
 #include "basalt/log.hpp"
+#include "basalt/platform/process.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -45,6 +46,8 @@ inline void release_gpu_waits(std::FILE* f) {
 /// Set when a release's GPU did not finish: the CUDA teardown of an ending engine would wait for that work forever,
 /// so an engine ending on an error leaves without it.
 inline std::atomic<bool>& gpu_left_running() { static std::atomic<bool> f{false}; return f; }
+/// The exit status of an engine the watchdog ended: the server's death note names it a stall, not a crash.
+inline constexpr int kStallExit = 70;
 /// Declared after the GPU's owners: a scope left (a return or an exception) with gpu_left_running() set ends the engine
 /// there, before their teardown runs.
 struct GpuLeftRunningExit {
@@ -52,7 +55,8 @@ struct GpuLeftRunningExit {
         if (!gpu_left_running().load()) return;
         basalt::log::error("basalt", "the GPU did not finish its work: ending without the CUDA teardown");
         std::fflush(stdout);
-        std::_Exit(1);
+        std::fflush(basalt::log::stream());
+        basalt::platform::hard_exit(1);
     }
 };
 

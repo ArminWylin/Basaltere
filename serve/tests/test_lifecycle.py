@@ -147,8 +147,10 @@ class Lifecycle(unittest.TestCase):
                     with self.subTest(stream=stream):
                         code, body = self.request("/v1/chat/completions", {**chat, "stream": stream})
                         self.assertEqual(code, 503, body)
-                        self.assertIn("the engine could not be started", body["error"]["message"])
-                        self.assertIn("no-such-engine", body["error"]["message"])
+                        message = body["error"]["message"]
+                        self.assertIn("the engine could not be started", message)
+                        # The POSIX OSError names the path; Windows' does not (WinError 2 text only).
+                        self.assertTrue("no-such-engine" in message or "cannot find the file" in message, message)
                         self.assertIsNone(engine.proc)
                         self.assertFalse(engine.starting)
 

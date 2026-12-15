@@ -1,5 +1,7 @@
 // src/platform/memory.cpp - see include/basalt/platform/memory.hpp.
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/process.hpp"
+#include "basalt/platform/working_set.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -17,6 +19,7 @@
 #include <vector>
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
+#include <psapi.h>    // K32EmptyWorkingSet
 #include <dxgi1_4.h>
 #include <malloc.h>   // _aligned_malloc, _aligned_free, _heapmin
 #else
@@ -52,32 +55,75 @@ void enable_privilege(LPCWSTR name) {
 }  // namespace
 #endif
 
+#if defined(_WIN32)
+namespace {
+/// This process's hard working-set minimum as the regions locked through lock_resident need it: one ledger for all of
+/// them, so a region released gives its room back and the minimum follows the bytes locked now.
+struct WorkingSetQuota {
+    std::mutex mu;
+    bool read = false;       // the process's own minimum and maximum were read
+    bool usable = false;     // and the read succeeded
+    std::string read_note;
+    SIZE_T max0 = 0;
+    DWORD flags0 = 0;
+    WorkingSetLedger ledger;
+};
+WorkingSetQuota& working_set_quota() {
+    static WorkingSetQuota* q = new WorkingSetQuota;
+    return *q;
+}
+
+/// Sets the process minimum the ledger says is due. The minimum goes in as the hard limit while any region is held:
+/// only a hard minimum keeps locked pages from being trimmed back out. Once none is held the process's own flags
+/// return. The maximum stays soft, so the process can still grow past it. Returns what went wrong, else empty.
+/// The caller holds `q.mu`.
+std::string apply_working_set(WorkingSetQuota& q, uint64_t previous) {
+    const uint64_t min = q.ledger.minimum();
+    const SIZE_T max = (std::max)(q.max0, (SIZE_T) (min + WorkingSetLedger::kSlack));
+    const DWORD flags = q.ledger.held() == 0 ? q.flags0 : (QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+    if (SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T) min, max, flags)) return {};
+    q.ledger.refused(previous);
+    return "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (min >> 20)) + " MiB) failed (error " +
+           std::to_string(GetLastError()) + ")";
+}
+
+/// Makes room in the minimum for `bytes` about to be locked. A quota that cannot be raised is reported and the lock
+/// tried anyway: whatever the existing quota covers is still worth having.
+std::string hold_working_set(uint64_t bytes) {
+    WorkingSetQuota& q = working_set_quota();
+    std::lock_guard<std::mutex> lk(q.mu);
+    if (!q.read) {
+        q.read = true;
+        enable_privilege(L"SeIncreaseWorkingSetPrivilege");   // to raise this process's working set
+        enable_privilege(L"SeLockMemoryPrivilege");          // and to lock pages in it
+        SIZE_T min = 0;
+        q.usable = GetProcessWorkingSetSizeEx(GetCurrentProcess(), &min, &q.max0, &q.flags0) != 0;
+        if (q.usable) q.ledger = WorkingSetLedger((uint64_t) min);
+        else q.read_note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
+    }
+    if (!q.usable) return q.read_note;
+    const uint64_t previous = q.ledger.minimum();
+    return q.ledger.hold(bytes) ? apply_working_set(q, previous) : std::string();
+}
+
+/// Gives back the room of `bytes` that were reserved by hold_working_set or locked since.
+void release_working_set(uint64_t bytes) {
+    if (bytes == 0) return;
+    WorkingSetQuota& q = working_set_quota();
+    std::lock_guard<std::mutex> lk(q.mu);
+    if (!q.usable) return;
+    const uint64_t previous = q.ledger.minimum();
+    if (q.ledger.release(bytes)) (void) apply_working_set(q, previous);
+}
+}  // namespace
+#endif
+
 LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) {
     LockResult r;
     if (p == nullptr || bytes == 0) { r.note = "nothing to lock"; return r; }
 #if defined(_WIN32)
-    enable_privilege(L"SeIncreaseWorkingSetPrivilege");   // to raise this process's working set
-    enable_privilege(L"SeLockMemoryPrivilege");          // and to lock pages in it
-    HANDLE self = GetCurrentProcess();
-    SIZE_T min_ws = 0, max_ws = 0;
-    DWORD flags = 0;
-    // Locked pages count against the minimum working set, so it has to grow by the region plus room for the rest of
-    // the process first: VirtualLock can lock no more pages than that minimum holds. A quota that cannot be raised
-    // is reported and the lock tried anyway: whatever the existing quota covers is still worth having.
-    std::string quota_note;
-    if (!GetProcessWorkingSetSizeEx(self, &min_ws, &max_ws, &flags)) {
-        quota_note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
-    } else {
-        const SIZE_T margin = (SIZE_T) 512 << 20;
-        const SIZE_T new_min = min_ws + (SIZE_T) bytes + margin;
-        const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
-        // The minimum goes in as the hard limit: only a hard minimum keeps the locked pages from being trimmed back
-        // out. The maximum stays soft, so the process can still grow past it.
-        if (!SetProcessWorkingSetSizeEx(self, new_min, new_max,
-                                        QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE))
-            quota_note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (new_min >> 20)) +
-                         " MiB) failed (error " + std::to_string(GetLastError()) + ")";
-    }
+    // Locked pages count against the minimum working set: VirtualLock can lock no more pages than it holds.
+    const std::string quota_note = hold_working_set(bytes);
     // Chunked, because one call over the whole region loses everything past the first page that does not fit.
     const uint64_t chunk = progress ? 256ull << 20 : 1ull << 30;
     uint8_t* base = (uint8_t*) p;
@@ -89,6 +135,7 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
                      std::to_string((unsigned long long) (bytes >> 20)) + " MiB (error " +
                      std::to_string(GetLastError()) + ")";
             r.ok = off > 0;   // what it did lock stays locked; the rest of the region is merely pageable
+            release_working_set(bytes - r.locked_bytes);   // the room of what stayed unlocked
             return r;
         }
         r.locked_bytes = off + n;
@@ -130,6 +177,7 @@ void unlock_resident(void* p, uint64_t bytes) {
     const uint64_t chunk = 1ull << 30;
     for (uint64_t off = 0; off < bytes; off += chunk)
         VirtualUnlock((uint8_t*) p + off, (SIZE_T) (bytes - off < chunk ? bytes - off : chunk));
+    release_working_set(bytes);   // the room the lock took in the minimum goes back with it
 #else
     munlock(p, bytes);
 #endif
@@ -458,7 +506,8 @@ void start_memory_watchdog(uint64_t floor_bytes) {
             if (avail > 0 && avail < floor_bytes) {
                 basalt::log::error("basalt", "%s", ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
                                                                    ram_reserve()).c_str());
-                _exit(1);
+                std::fflush(basalt::log::stream());
+                hard_exit(1);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
@@ -501,6 +550,18 @@ MemoryStalls memory_stalls() {
 #endif
 }
 
+uint64_t system_commit_headroom() {
+#if defined(_WIN32)
+    PERFORMANCE_INFORMATION pi{};
+    pi.cb = sizeof pi;
+    if (!GetPerformanceInfo(&pi, sizeof pi)) return 0;
+    if (pi.PageSize == 0 || pi.CommitLimit <= pi.CommitTotal) return 0;
+    return (uint64_t) (pi.CommitLimit - pi.CommitTotal) * (uint64_t) pi.PageSize;
+#else
+    return 0;   // MemAvailable already counts the reclaimable side
+#endif
+}
+
 std::string ram_stop_message(uint64_t avail, uint64_t floor, uint64_t hard, const MemoryStalls& stalls,
                              uint64_t others, uint64_t own) {
     const unsigned long long mib = (unsigned long long) (avail >> 20);
@@ -532,6 +593,14 @@ void release_free_heap() {
 #endif
 }
 
+void trim_working_set() {
+#if defined(_WIN32)
+    // Locked and page-locked pages (the resident experts, the checkpoint pool) stay; the rest goes to the standby or
+    // modified lists, where the OS can hand it to others or write it to the page file. Hot pages fault back cheaply.
+    (void) K32EmptyWorkingSet(GetCurrentProcess());
+#endif
+}
+
 namespace {
 std::atomic<bool> g_guard_on{false};
 std::atomic<RamLevel> g_guard_level{RamLevel::Ok};
@@ -544,6 +613,32 @@ MemoryStalls g_guard_stalls;
 std::mutex g_judge_mu;   // one judgement at a time: the guard's thread, or an unpause
 RamLevel g_judged = RamLevel::Ok;   // the level the last judgement left (under g_judge_mu)
 BelowFloorClock g_below;            // how long the reading has been below the floor (under g_judge_mu)
+BelowFloorClock g_press;            // how long the commit pressure has lasted (under g_judge_mu)
+#if defined(_WIN32)
+uint64_t g_press_paged = 0;         // the process's bytes outside its working set, behind the pressure log
+uint64_t g_press_fill = 0;          // how much those bytes grew over the window: the signal itself
+uint64_t g_press_left = 0;          // the system's commit headroom of the same judgement
+// The standing paged-out total is not pressure: a pageable cache trimmed once sits outside the working set for
+// minutes. The signal is its growth over a ten-second window, sampled at most once a second.
+struct PagedSample { uint64_t ms, bytes; };
+PagedSample g_paged_hist[12];
+size_t g_paged_n = 0;               // samples taken (the last 12 are kept)
+constexpr uint64_t kPagedWindowMs = 10000;
+
+uint64_t paged_fill(uint64_t now_ms, uint64_t paged) {
+    if (g_paged_n == 0 || now_ms - g_paged_hist[(g_paged_n - 1) % 12].ms >= 1000) {
+        g_paged_hist[g_paged_n % 12] = PagedSample{now_ms, paged};
+        ++g_paged_n;
+    }
+    uint64_t oldest = paged;
+    for (size_t i = 0; i < 12 && i < g_paged_n; ++i) {
+        const PagedSample& s = g_paged_hist[(g_paged_n - 1 - i) % 12];
+        if (now_ms - s.ms > kPagedWindowMs) break;
+        oldest = s.bytes;
+    }
+    return paged > oldest ? paged - oldest : 0;
+}
+#endif
 
 // Judges the reading `avail` against the floor: sets the level, counts a drop below the floor, logs a change.
 void guard_judge(uint64_t avail) {
@@ -552,10 +647,25 @@ void guard_judge(uint64_t avail) {
     const uint64_t hard = ram_hard_floor(floor);
     // the stall reading only matters below the floor
     const MemoryStalls stalls = ram_below_floor(avail, floor) ? memory_stalls() : MemoryStalls{};
-    const uint64_t below_ms = g_below.update(
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
-        ram_below_floor(avail, floor));
-    const RamLevel level = ram_level(avail, floor, hard, stalls, below_ms);
+    const uint64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const uint64_t below_ms = g_below.update(now_ms, ram_below_floor(avail, floor));
+    RamLevel level = ram_level(avail, floor, hard, stalls, below_ms);
+#if defined(_WIN32)
+    // Windows keeps no stall share: with little free RAM, the pagefile filling (this process's own bytes leaving its
+    // working set, or the system's commit nearly used up) is the guard's early signal, held for the stall span.
+    uint64_t press_paged = 0, press_left = 0, press_fill = 0;
+    if (avail > 0 && avail < (3ull << 30)) {
+        press_paged = (uint64_t) process_memory().commit_mib << 20;
+        press_left = system_commit_headroom();
+        press_fill = paged_fill(now_ms, press_paged);
+    }
+    g_press_paged = press_paged;
+    g_press_fill = press_fill;
+    g_press_left = press_left;
+    const uint64_t press_ms = g_press.update(now_ms, ram_commit_pressure(avail, press_fill, press_left));
+    if (level == RamLevel::Ok && press_ms >= kRamSustainedMs) level = RamLevel::Low;
+#endif
     const RamLevel was = g_judged;
     {
         std::lock_guard<std::mutex> lock(g_guard_mu);
@@ -565,8 +675,16 @@ void guard_judge(uint64_t avail) {
     if (was == RamLevel::Ok && level != RamLevel::Ok) g_guard_drops.fetch_add(1);
     g_guard_level = level;
     const unsigned long long mib = (unsigned long long) (avail >> 20);
-    if (was == RamLevel::Ok && level != RamLevel::Ok)
+    if (was == RamLevel::Ok && level != RamLevel::Ok && !ram_below_floor(avail, floor)) {
+#if defined(_WIN32)
+        basalt::log::warn("basalt", "RAM low: %llu MiB free, commit pressure (%llu MiB paged out over the window, "
+                          "%llu MiB in all, %llu MiB commit left)", mib, (unsigned long long) (g_press_fill >> 20),
+                          (unsigned long long) (g_press_paged >> 20),
+                          (unsigned long long) (g_press_left >> 20));
+#endif
+    } else if (was == RamLevel::Ok && level != RamLevel::Ok) {
         basalt::log::warn("basalt", "RAM low: %llu MiB free < %llu MiB guard", mib, (unsigned long long) (floor >> 20));
+    }
     if (level == RamLevel::Critical && was != RamLevel::Critical && stalls.known)
         basalt::log::warn("basalt", "RAM critical: %llu MiB free, hard floor %llu MiB, memory stalls some "
                           "%.0f%% full %.0f%%", mib, (unsigned long long) (hard >> 20), stalls.some, stalls.full);
@@ -684,6 +802,7 @@ void ram_guard_pause(bool paused) {
     if (g_guard_paused.load()) {
         std::lock_guard<std::mutex> judge(g_judge_mu);
         g_below = BelowFloorClock{};   // a sleep is not time spent below the floor
+        g_press = BelowFloorClock{};   // nor time under commit pressure
     }
     if (g_guard_paused.exchange(false) && g_guard_on.load()) guard_judge(available_memory());
 }

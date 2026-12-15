@@ -1,35 +1,41 @@
 # Platforms
 
-Linux x64 and Windows x64 with NVIDIA Blackwell (sm_120), and Linux Arm64 with the integrated Blackwell GPU (sm_121) of the DGX
-Spark, described in [arm64](arm64.md). Linux x64 is where the engine is tested and benchmarked. CI builds all three and runs the
-CPU tests on each. The GPU tests and the quality suite need a card.
+Linux x64 and Windows x64 with one NVIDIA GPU of compute capability **8.6, 8.9, 12.0 or 12.1** — Ampere, Ada Lovelace or
+Blackwell — and Linux Arm64 with the integrated Blackwell GPU (sm_121) of the DGX Spark, described in [arm64](arm64.md). A
+build is for exactly one of those four: it is chosen at configure time with `-DCMAKE_CUDA_ARCHITECTURES` and nothing else
+spells the number (see [`docs/ampere-sm86.md`](ampere-sm86.md#1-one-build-one-compute-capability)).
 
-The main card is always sm_120, with one exception in the multi-GPU tier: when built with `-DPEER_ADA=ON`, a second card of sm_89 (Ada) can be a Flash-Next peer that holds and
-computes experts (`gpu-mode peer`, [GPUs](configuration/gpus.md#an-older-peer-card)); every other path and every other
-architecture is Blackwell-only.
+**What this fork verifies:** Windows x64 on `sm_86`, end to end. The other three capabilities build from the same source,
+and the CPU tests run on each in upstream's CI; the GPU paths below `sm_90` are this fork's work and `sm_86` is the one with
+recorded runs.
+
+Two families of kernel cannot exist below `sm_90`: the FP4 / block-scaled tensor-core expert stage (gated off) and
+thread-block clusters (DeepSeek's attention index, which a `sm_86` configure leaves out with a `STATUS` line naming why).
+The `cp.async.bulk.prefetch.L2` read-ahead is guarded: below `sm_90` a `__ldcg` read is the read-ahead instead.
 
 | | Linux | Windows | Linux Arm64 |
 | --- | --- | --- | --- |
 | OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, an integrated sm_121 GPU |
 | Compiler, build | GCC 13+, CMake 3.24+ | MSVC 19.44 (VS 2022), CMake 3.24+, Ninja | GCC 13+, CMake 3.24+ |
 | CUDA, Python | 13, 3.10+ | 13, 3.10+ | 13, 3.10+ |
+| Verified by this fork | build only | **`sm_86`, end to end** | build only |
 
 ## Release archives
 
-Each release carries `basalt-vX.Y.Z-linux-x64.tar.gz`, `basalt-vX.Y.Z-linux-arm64.tar.gz` (the DGX Spark's, built for 12.1) and
-`basalt-vX.Y.Z-windows-x64.zip`: `bin/` (`basalt`, `basalt-bench`,
-`basalt-probe`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `requirements.txt` and the licences.
-They hold no CUDA libraries and no Python environment. Needs:
+Basaltere's release carries `basaltere-vX.Y.Z-win64-sm86.zip`: `bin/` (`basalt.exe`, `basalt-vision.exe`,
+`basalt-bench.exe`, `basalt-probe.exe`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `requirements.txt`,
+`README.md`, `LICENSE`, `THIRD_PARTY_LICENSES`, `CREDITS.md` and `RELEASE_NOTES.md`. It holds no CUDA libraries and no
+Python environment. Needs:
 
-- An NVIDIA driver of the R580 branch or newer. The archives are built with CUDA 13.0.2, whose Linux minimum is 580.95.05; NVIDIA
-  publishes no Windows minimum since 13.0, so use a current driver there.
-  On Linux, 615 builds before 615.71.09 make every reply loop endlessly: if output loops or looks garbled,
-  update the driver before anything else.
-- The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows).
+- An NVIDIA driver of the R580 branch or newer. The Windows binaries are built with CUDA 13.4; NVIDIA publishes no Windows
+  minimum since CUDA 13.0, so use a current driver there. The upstream notes about the R580 Linux minimum (580.95.05) and
+  about 615 builds before 615.71.09 looping apply to Linux, which this fork does not ship a binary for.
+- The CUDA 13 runtime libraries (cudart, cuBLAS) on the library path (`PATH` on Windows), and on Windows the
+  **Microsoft Visual C++ 2015-2022 x64 Redistributable** (`MSVCP140.dll`, `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`).
 - Python 3.10+ with the requirements in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is there:
 
 ```sh
-cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
+cd basaltere-vX.Y.Z-win64-sm86              # unzip the archive first
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 

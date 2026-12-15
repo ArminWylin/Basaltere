@@ -1051,10 +1051,12 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
     return runs;
 }
 
-#elif BASALT_CUDA_CC >= 89
-// Ada Lovelace (sm_89): native mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 over in-place NVFP4 blobs.
+#elif BASALT_CUDA_CC >= 86
+// Ampere (sm_86) and Ada (sm_89): native mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 over in-place NVFP4 blobs.
 // Activations are stored row-major as FP16 (no FP4 double-term quantization); weights unpack E2M1 * UE4M3 directly
 // into FP16 pairs per 16-value sub-block in registers, matching NVFP4 precision with full FP32 accumulation.
+// Everything here is sm_80: f16 MMA, ldmatrix and cp.async. Only the UE4M3 scale widening used the sm_89
+// cvt.rn.f16x2.e4m3x2; ue4m3_f16x2 builds the same exact value from the scale's bits on sm_86.
 constexpr int kAdaBT = 128;          // 2 x kTileTokens (matches plan_blocks_kernel / max_blocks)
 constexpr int kAdaBR = 128;          // 128 weight rows per CTA (64 gate + 64 up for SWIGLU)
 constexpr int kAdaBK = 64;           // 64 K per stage (1 NVFP4 block = 36 B = 4 x k16 MMA steps)
@@ -1093,11 +1095,29 @@ __device__ __forceinline__ uint32_t e2m1_f16_bits(uint32_t q) {
     return s | mag;
 }
 
+// One E4M3 code as f16 bits, exact (every E4M3 value is representable in f16), sign and NaN dropped: the hardware
+// path below strips the sign and maps NaN to 0 with max.f16x2, so a scale is never negative and never NaN.
+__device__ __forceinline__ uint32_t ue4m3_f16_one(uint32_t c) {
+    c &= 0x7Fu;
+    if (c == 0x7Fu) return 0u;                       // NaN (E4M3FN has no inf): the hardware path's max(.,0)
+    const uint32_t e = c >> 3, m = c & 0x7u;
+    if (e != 0u) return ((e + 8u) << 10) | (m << 7); // (1 + m/8) * 2^(e - 7): f16 exponent e - 7 + 15
+    if (m == 0u) return 0u;                          // zero
+    const uint32_t k = (m >= 4u) ? 2u : (m >= 2u ? 1u : 0u);   // subnormal: m * 2^-9, renormalized
+    return ((6u + k) << 10) | ((m - (1u << k)) << (10u - k));
+}
+
 __device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t d;
     asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
         " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(x));
     return d;
+#else
+    // the hardware path's prmt broadcasts the caller's single scale byte into BOTH 16-bit halves
+    const uint32_t s = ue4m3_f16_one(x & 0xFFu);
+    return s | (s << 16);
+#endif
 }
 
 __device__ __forceinline__ uint32_t hmul2_u(uint32_t a, uint32_t b) {
@@ -1243,13 +1263,21 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
     __shared__ int32_t tok_s[kAdaBT];
 
     const int y = blockIdx.y;
-    if (y >= a.blk_off[a.n]) return;
-    int lo = 0, hi = a.n;
-    while (hi - lo > 1) {
-        const int mid = (lo + hi) >> 1;
-        if (a.blk_off[mid] <= y) lo = mid; else hi = mid;
+    int j, tp;
+    if (a.n == 1) {   // one expert: its blocks are the grid's y directly (no table, no binary search)
+        j = 0;
+        tp = y;
+    } else {
+        if (y >= a.blk_off[a.n]) return;
+        int lo = 0, hi = a.n;
+        while (hi - lo > 1) {
+            const int mid = (lo + hi) >> 1;
+            if (a.blk_off[mid] <= y) lo = mid; else hi = mid;
+        }
+        j = lo;
+        tp = y - a.blk_off[lo];
     }
-    const int j = lo, tp = y - a.blk_off[lo], rb = blockIdx.x;
+    const int rb = blockIdx.x;
     const int cnt = a.bounds[j + 1] - a.bounds[j], first = tp * kAdaBT;
     if (first >= cnt) return;
     const int ntiles = first + kTileTokens < cnt ? 2 : 1;
@@ -1401,9 +1429,9 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
 
 }  // namespace
 
-size_t a4_bytes(int64_t rows, int64_t cols, int) { return (size_t) rows * (size_t) cols; }
+size_t a4_bytes(int64_t rows, int64_t cols, int) { return (size_t) rows * (size_t) cols * 2; }   // FP16 planes
 size_t scale_count(int64_t rows, int experts) { return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * kTileTokens; }
-size_t token_bytes(int64_t tokens, int64_t cols) { return (size_t) tokens * (size_t) cols; }
+size_t token_bytes(int64_t tokens, int64_t cols) { return (size_t) tokens * (size_t) cols * 2; }
 
 void plan(const int32_t* bounds, int n, int32_t* tile_off, void* stream) {
     if (n <= 0) return;
@@ -1461,7 +1489,8 @@ void run(const Product& p, void* stream) {
         std::exit(1);
     }
     if (p.n <= 0 || p.blocks <= 0) return;
-    if (p.w_rows % kAdaBR != 0 || p.w_cols % kAdaBK != 0 || p.n > 1024 || (p.ids != nullptr) != p.swiglu || !p.blk_off) {
+    if (p.w_rows % kAdaBR != 0 || p.w_cols % kAdaBK != 0 || p.n > 1024 || (p.ids != nullptr) != p.swiglu ||
+        (p.n > 1 && p.blk_off == nullptr)) {
         basalt::log::error("basalt", "prefill fp4: bad Ada shape [%lld x %lld] n=%d",
                            (long long) p.w_rows, (long long) p.w_cols, p.n);
         std::exit(1);
@@ -1507,9 +1536,85 @@ void run(const Product& p, void* stream) {
     else                         ada_gemm_kernel<false, false><<<grid, kAdaThreads, kAdaSmem, s>>>(a);
     ck(cudaGetLastError(), "ada gemm");
 }
-int run_length(const Group&, int, int64_t) { return 0; }
-void run_experts(const Group&, int, int, void*) {}
-int run_group(const Group&, int64_t, void*) { return 0; }
+int run_length(const Group& g, int i0, int64_t row_cap) {
+    int n = 1;
+    int64_t rows = g.bounds_host[i0 + 1] - g.bounds_host[i0];
+    while (i0 + n < g.n && rows + (g.bounds_host[i0 + n + 1] - g.bounds_host[i0 + n]) <= row_cap) {
+        rows += g.bounds_host[i0 + n + 1] - g.bounds_host[i0 + n];
+        ++n;
+    }
+    return n;
+}
+
+// One expert at a time: the Ada kernel has no multi-expert block table here, and a single expert's blocks are its
+// grid's y.  Gate/up reads the layer's token planes through the row -> token table; H is laid out for this expert,
+// then the down product reads it through the relative bounds.  Dims come from the group (Qwen4exp: 2048 x 512).
+void run_experts(const Group& g, int i0, int n, void* stream) {
+    const int64_t kN = g.n_embd, kFF = g.n_ff;
+    if (kN <= 0 || kFF <= 0 || kN % kAdaBK || (2 * kFF) % kAdaBR || kN % kAdaBR) {
+        basalt::log::error("basalt", "prefill fp4: the Ada group path needs 64-aligned widths (n_embd %lld, n_ff %lld)",
+                           (long long) kN, (long long) kFF);
+        std::exit(1);
+    }
+    const int32_t* bh = g.bounds_host + i0;
+    for (int e = 0; e < n; ++e) {
+        const int32_t* abs = g.bounds_dev + i0 + e;
+        const int64_t r0 = bh[e], nr = bh[e + 1] - bh[e];
+        if (nr <= 0) continue;
+        const int blocks = (int) ((nr + kAdaBT - 1) / kAdaBT);
+        Product gu;
+        gu.blob[0] = g.blob[i0 + e];
+        gu.base = g.blob[i0 + e];
+        gu.w_off = 0;
+        gu.w_rows = 2 * kFF;
+        gu.w_cols = kN;
+        gu.n = 1;
+        gu.a4 = g.a4x;
+        gu.gs = g.gsx;
+        gu.ids = g.ids;
+        gu.tokens = g.tokens;
+        gu.bounds = abs;
+        gu.swiglu = true;
+        gu.tail_off = g.tail_off;
+        gu.dst = g.h - r0 * kFF;   // absolute rows land at H's row 0
+        gu.ld_dst = kFF;
+        gu.max_rows = nr;
+        gu.blocks = blocks;
+        run(gu, stream);
+
+        rebase(abs, 1, g.rel, stream);   // [0, nr]
+        plan(g.rel, 1, g.toh, stream);
+        quantize(g.h, nullptr, g.rel, g.toh, 1, g.a4h, g.gsh, kFF, kFF, nr, stream);
+
+        Product dn;
+        dn.blob[0] = gu.blob[0];
+        dn.base = gu.base;
+        dn.w_off = g.down_off;
+        dn.w_rows = kN;
+        dn.w_cols = kFF;
+        dn.n = 1;
+        dn.a4 = g.a4h;
+        dn.gs = g.gsh;
+        dn.bounds = g.rel;
+        dn.tile_off = g.toh;
+        dn.dst = g.dm + r0 * kN;   // Dm holds the layer's absolute rows
+        dn.ld_dst = kN;
+        dn.max_rows = nr;
+        dn.blocks = blocks;
+        run(dn, stream);
+    }
+}
+
+int run_group(const Group& g, int64_t row_cap, void* stream) {
+    int runs = 0;
+    for (int i0 = 0; i0 < g.n;) {
+        const int n = run_length(g, i0, row_cap);
+        run_experts(g, i0, n, stream);
+        i0 += n;
+        ++runs;
+    }
+    return runs;
+}
 
 #else  // BASALT_CUDA_CC < 89
 }  // namespace

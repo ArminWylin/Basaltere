@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
@@ -71,7 +72,11 @@ void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::Q
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
     const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
-    if (q0.kv_q4) {
+    if (q0.kv_hybrid) {
+        st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
+        st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
+        st.v_q4 = o.take<uint8_t>(rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
+    } else if (q0.kv_q4) {
         st.k_q4 = o.take<uint8_t>(rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
         st.v_q4 = o.take<uint8_t>(rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
     } else if (q0.kv_int8) {
@@ -112,11 +117,19 @@ uint64_t hc_set_bytes(size_t T) {
     a.take<uint16_t>(T * D, ok); a.take<float>(T * HC, ok);
     return a.used;
 }
+constexpr int64_t kSelectSlice = 64;
+uint64_t qsa_attn_bytes(size_t T, int64_t max_blocks, int64_t sel_batch) {
+    const uint64_t rows = (uint64_t) T * (uint64_t) QDIM * sizeof(float);
+    const uint64_t tp = (basalt::kernels::qsa_two_pass_scratch_bytes(sel_batch, max_blocks) + 255ull) & ~255ull;
+    const uint64_t part = basalt::kernels::qsa_block_topk_part_scratch_bytes(
+        std::min<int64_t>((int64_t) T, kSelectSlice), max_blocks);
+    return std::max(rows, tp + part);
+}
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const basalt::kernels::QsaShapes& s) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * (size_t) (2 * QDIM), ok); a.take<float>(T * (size_t) QDIM, ok);
-    a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * (size_t) QDIM, ok); a.take<uint16_t>(T * (size_t) QDIM, ok);
+    a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<uint8_t>(qsa_attn_bytes(T, max_blocks, sel_batch), ok); a.take<uint16_t>(T * (size_t) QDIM, ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
     a.take<float>((size_t) attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
@@ -170,6 +183,7 @@ struct MoeBufs { size_t gu, h, xq, hq; };
 // An NVFP4 pack's prompt experts run on the FP4 tensor cores: the activation planes, token scales and tile tables sit
 // in Xq (the layer's rows) and Hq (one group's H, a group of up to MMQ_GROUP experts).
 bool fp4_pack() {
+    if constexpr (!kFp4Experts) return false;
     static const bool any = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         if (!lay.native) return false;
@@ -189,6 +203,7 @@ size_t fp4_h_bytes(size_t rows) {
 }
 // Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
 bool fp4_every_layer() {
+    if constexpr (!kFp4Experts) return false;
     static const bool all = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const MmqPlan& mp = mmq_plan();
@@ -302,7 +317,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         b.base = base; b.cap = region; b.owned = &m.owned;
         m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * (size_t) (2 * QDIM), ok);
         m.q = b.take<float>(T * (size_t) QDIM, ok); m.idx_raw = b.take<float>(T * 128, ok); m.q_idx = b.take<float>(T * 512, ok);
-        m.attn = b.take<float>(T * (size_t) QDIM, ok); m.attn_h = b.take<uint16_t>(T * (size_t) QDIM, ok);
+        m.attn_bytes = qsa_attn_bytes(T, m.max_blocks, m.sel_batch);
+        m.attn = (float*) b.take<uint8_t>(m.attn_bytes, ok); m.attn_h = b.take<uint16_t>(T * (size_t) QDIM, ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
         m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
         m.attn_scratch = b.take<float>((size_t) m.attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);

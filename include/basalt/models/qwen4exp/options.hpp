@@ -10,6 +10,8 @@ struct Options : CommonOptions {
     Options() { ple_io = "auto"; }   // the n-gram table in RAM when it fits after the experts are placed, else direct
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
+    /// A standalone copy of the PLE rows (tools/convert/extract_ple.py), read around the file cache.  Empty: the pack.
+    std::string ple_file;
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -36,6 +38,12 @@ struct Options : CommonOptions {
     /// page-locked when the driver allows (else locked in the working set), the RAM reserve as headroom, and plain mmap
     /// (with a warning) when even the experts no slot holds do not fit.
     bool resident_pin = false;
+    /// Opt in to the upstream total-RAM sizing of a forced --resident-budget-gib: the copy is pageable, so it may
+    /// reach into the page cache the load drops instead of only the free reading at start.
+    bool resident_nopin = false;
+    /// Opt-in override of the WDDM DXGI pin allowance for --resident-experts/--resident-budget-gib, in GiB.
+    /// 0 keeps the driver's allowance.  Only for testing a pinned copy the DXGI non-local budget under-reports.
+    double pin_budget_gib = 0.0;
     uint64_t resident_headroom = 8ull << 30;
     bool resident_soft = false;
     bool resident_cpu_explicit = false;   // --resident-cpu-experts given by itself (not only implied)
@@ -54,6 +62,9 @@ struct Options : CommonOptions {
     /// Opt-in: the expert cache in physical segments (CUDA virtual memory management), so the serve loop's
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
     bool vram_elastic = false;
+    /// --release-vram-commit, Windows: decommit the eviction backing WDDM charges to the commit for every GPU allocation,
+    /// once loaded and between requests (platform/vram_backing.hpp says what it risks).
+    bool release_vram_commit = false;
     int64_t vram_segment_mib = 512;
     /// Batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;

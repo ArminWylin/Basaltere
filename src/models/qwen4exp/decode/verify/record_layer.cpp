@@ -114,6 +114,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     };
     auto hc_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         HcFusedArgs h;
+        h.n_embd = (int) N;
         h.T = n; h.R = Rt(0); h.R_out = Rt(0); h.apply = apply;
         h.bo_prev = v_.bo_; h.inj_prev = inj_prev;
         h.w_norm = (const float*) wn[half]->data; h.w_down = (const uint16_t*) wd[half]->data;
@@ -170,7 +171,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             if (read_q8) h.xq = v_.xq_;
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
             h.next_early = mid_ok || (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
-                           !is_qsa_layer(g, l) && N == 2560 && n <= kVerifyMaxT &&
+                           !is_qsa_layer(g, l) && dec_gdn_rec_supported((int) N) && n <= kVerifyMaxT &&
                            dec_gdnf_mode() != 0);
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
             if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kVerifyMaxT) {
@@ -341,10 +342,6 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         ra.stats = v_.dm_->wstat;
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
-        if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // batch windows: many rows, many misses
-            ra.stage_src = v_.dm_->stage_src + l * g.n_expert;
-            ra.stage_k = v_.dm_->stage_k;
-        }
         PdlScope pr(false);   // after the router's kernel: a plain launch
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
             glue_ring = ra;
@@ -364,14 +361,6 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             ra.mode = 1;
         }
         if (!glue_on) dec_moe_route(ra, cs);
-        if (ra.stage_src != nullptr) {   // the staged share's copy, beside the ring and CUDA0's own experts
-            cudaEventRecord(v_.dm_->st_fork, cs);
-            cudaStreamWaitEvent(v_.dm_->st_s, v_.dm_->st_fork, 0);
-            PdlScope pst(false);
-            dec_moe_stage(ra, v_.staging_, v_.dm_->stage_stride,
-                          (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l), v_.dm_->stage_blocks, v_.dm_->st_s);
-            cudaEventRecord(v_.dm_->st_join, v_.dm_->st_s);
-        }
     } else if (v_.ar_on()) {
         resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
                       v_.hits_.cache_base, v_.slot_off_d_, (long long) v_.hits_.blob,

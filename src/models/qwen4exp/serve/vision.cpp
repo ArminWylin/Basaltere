@@ -140,12 +140,26 @@ void QfnRuntime::enc_command(const std::string& cmd) {
     // the work that touches the cache starts from a quiet cache and device
     std::string e;
     if (ba_job) { ba_thr.join(); ba_job = false; }
-    if (!ver.wait_commit(e)) { reply_err(e); return; }
+    if (!commit_settle(e) || !ver.wait_commit(e) || !finish_loan_return(true, e)) { reply_err(e); return; }
     apply_pending(true);
     if (!xq_drain()) { reply_err("an adaptive swap failed"); return; }
     if (cudaDeviceSynchronize() != cudaSuccess) { reply_err(std::string("device: ") + cudaGetErrorString(cudaGetLastError())); return; }
     PfPart& p = pf_parts[0];
     if (!p.lent.empty()) { reply_err("a prompt's loan is still out"); return; }
+    // The load released the encoder's pinned host copy (dispatch.cpp): stage it again here, once per server, before any
+    // slot is borrowed.  The section is mapped rather than read into a second 0.84 GiB buffer beside the pack's mapping.
+    // This command already refuses a layer split, so one GPU owns the encoder; a failed read or pin fails this image only.
+    if (!vis_enc.staged()) {
+        basalt::vision::Mmproj mp;
+        std::string merr;
+        if (!mp.open(model_file.range("vision/mmproj"), merr, "qwen3vl_merger", /*prefer_mmap=*/true) ||
+            !vis_enc.stage(mp, true, merr)) {
+            reply_err("the image encoder could not stage its weights: " + merr, true);
+            return;
+        }
+        basalt::log::info("basalt serve", "image encoder: %.0f MiB of weights pinned again for the first image",
+                          (double) vis_enc.weights_bytes() / 1048576.0);
+    }
     const int64_t k = serve_loans::cache_slots_for(*p.cache, vis_enc.arena_bytes(tokens));
     // the room: the cache's tail down to the first slot whose expert has no RAM copy to refill it from (never
     // less than the prompt path's loan region, which always has one)

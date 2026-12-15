@@ -82,6 +82,20 @@ int weights(Context& context) {
     if (!wt.load(pack_files, arena, pool_bytes, err, skip.empty() ? nullptr : &skip, true, context.reads)) {
         return fatal_start_error(err);
     }
+    // A 0.6/0.7 pack has no row for a hyper-connection matrix it keeps in hc_fp8: give the GR mixer the row its
+    // 8-bit copy is adopted into (shape only, no bytes), the way a repacked file's zero-byte stubs do.
+    if (!hc8_names.empty()) {
+        const auto& all = basalt::core::hc8_all();
+        for (const std::string& n : hc8_names) {
+            if (wt.find(n) != nullptr) continue;
+            const auto it = all.find(n);
+            if (it == all.end()) {
+                basalt::log::error("basalt generate", "hc8: no copy and no row for %s", n.c_str());
+                return 1;
+            }
+            wt.add_placeholder(n, (int64_t) it->second.cols, (int64_t) it->second.rows);
+        }
+    }
     // every tensor's shape and engine form against what the kernels read (skipped rows keep their metadata)
     if (!basalt::core::check_all(wt, g, err)) {
         return fatal_start_error(o.model + ": " + err);

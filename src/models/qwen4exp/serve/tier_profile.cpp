@@ -114,6 +114,7 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
             if (i < rank_new.size() && rank_new[i] == (int32_t) q.size()) rank_new[i] = (int32_t) r;
         }
     }
+    if (!commit_settle(e)) return false;
     if (!ver.wait_commit(e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "PROBE adapt: an adaptive swap failed"; return false; }

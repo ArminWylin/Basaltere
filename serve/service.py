@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import json
 import ctypes
 import inspect
 import subprocess
@@ -15,13 +16,15 @@ from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineSta
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
-from serve.frontend import ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
+from serve.frontend import (ChatTemplate, Event, OutputParser, effort_kwargs, images_of, mark_think_literals,
+                            media_of, unmark_think_literals)
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
 from serve.models import Dialect, dialect_for
 from serve.prompt import CTX_SLACK, REPLY_KEY, PromptText, overflow_error, room_error
-from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_strings
+from serve.markup import TOOL_RETRY_MIN_ROOM, ToolMarkupHold, dead_markup_tail, markup_names, tool_retry_note
+from serve.util.text import IM_END, Detokenizer, StopMatcher, control_literals, stop_strings
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused, ImageSources
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_REQUEST_BYTES, Vision
 from serve.api.grammar import grammar_spec, unenforced
@@ -327,7 +330,7 @@ class Service:
             self.booting = True
             try:
                 self.load()
-            except (EngineDied, GpuBusy):
+            except (EngineDied, EngineStuck, GpuBusy):
                 pass                                    # kept in boot_error by ensure_loaded
             finally:
                 self.booting = False
@@ -347,7 +350,7 @@ class Service:
             self._ensure_loaded()
             if self.on_loaded is not None:
                 self.on_loaded()
-        except (EngineDied, GpuBusy) as e:
+        except (EngineDied, EngineStuck, GpuBusy) as e:
             if self.booting:                            # the requests queued behind it get this, not a second try
                 self.boot_error = e if isinstance(e, EngineStartError) else EngineStartError(str(e))
             raise
@@ -448,6 +451,35 @@ class Service:
                 self.vram_worker = threading.Thread(target=self._vram_worker, daemon=True)
                 self.vram_worker.start()
             return {"status": "pending", "reserve_mib": self.vram_queued["reserve_mib"], "replaced": replaced}
+
+    def trim(self, wait: float = 2.0) -> dict:
+        """POST /v1/trim: the engine moves its parked and live conversations to the disk tier and gives back the RAM
+        it can without a reload. Runs between requests only; with one running the engine trims itself when RAM runs
+        low, so this reports busy instead of queueing."""
+        if not hasattr(self.engine, "trim"):
+            raise ValueError("this engine cannot trim its memory")
+        if not self.loaded():
+            return {"status": "not loaded"}
+        if getattr(self.engine, "asleep", False) is True:
+            return {"status": "asleep"}
+        busy = {"status": "busy", "note": "a request is running; the engine trims itself if RAM runs low"}
+        if not self.fifo.acquire(timeout=wait):
+            return busy
+        ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
+        if ctl is not None and not ctl.acquire(timeout=wait):
+            self.fifo.release()
+            return busy
+        try:
+            with self.status_lock:
+                if self.live_reqs or self.status.get("busy"):
+                    return busy
+            got = self.engine.trim()
+            print(f"[server] trim: {got.get('before_mib')} -> {got.get('after_mib')} MiB free", flush=True)
+            return {"status": "ok", **got}
+        finally:
+            if ctl is not None:
+                ctl.release()
+            self.fifo.release()
 
     def _apply_vram(self, wait: float) -> dict | None:
         """Apply the queued resize if the turn and the control lines come free within `wait` seconds and no request
@@ -1499,6 +1531,14 @@ class Service:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**self.sampling_defaults, **req_values}
         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
+        declared = [t.get("name") for t in tools or [] if t.get("name")]
+        # The answer's text from a call opener at the start of a line is held until the reply shows whether it was a
+        # call, so a reply that ends in call markup the parser did not read can be written again (once) in its place.
+        # The retry's note is written in the Qwen chat form, so only that dialect arms it.
+        hold = ToolMarkupHold(armed=(bool(declared) and isinstance(parser, OutputParser) and not force
+                                     and getattr(self.dialect, "name", "") in ("qwen4", "qwen")))
+        markup_retried = None                          # the retry's report for the done line
+        parser_done = False                            # the retry finished the parser early
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
         thinking_n = 0                                 # tokens written while thinking
@@ -1507,9 +1547,9 @@ class Service:
         stops = StopMatcher(stop_list) if stop_list else None
 
         def cut(evs):
-            """The events with the answer text cut at a stop string."""
+            """The events with the answer text cut at a stop string, and the answer's own call markup held back."""
             if stops is None:
-                return evs
+                return hold.push(evs)
             out = []
             for ev in evs:
                 if stops.hit is not None:
@@ -1523,7 +1563,7 @@ class Service:
                 if held:
                     out.append(Event("content", held))
                 out.append(ev)
-            return out
+            return hold.push(out)
         has_grammar = isinstance((sampling or {}).get(GRAMMAR_KEY), dict)
         one_call = self.dialect.forced_call_ends_reply and bool(force) and force.rstrip().endswith(">")     # a named choice: the reply is that one call
         opening = []                                    # without thinking the prompt ends with the forced opening:
@@ -1688,6 +1728,7 @@ class Service:
                         try:
                             # a held-back tool argument can leave the stream silent for long: ping after a quiet spell
                             last_out = time.monotonic()
+                            call_sig, call_rep = None, 0   # the last tool call, and identical repeats in a row (#1795)
                             for t in gen:
                                 # The engine settles a text prompt's output cap before its first token. It answers
                                 # with the cap of this pass: only a number below what the pass asked for is a clip
@@ -1765,8 +1806,22 @@ class Service:
                                         with self.status_lock:
                                             st["reused"] = min(int(run_last["reused"]), len(ids))
                                 last_print = self._progress(last_print, st=st)
+                                repeated_call = False
                                 for ev in evs:
+                                    if ev.kind == "tool_call":
+                                        sig = (ev.call.name, json.dumps(ev.call.arguments, sort_keys=True))
+                                        if sig == call_sig:
+                                            call_rep += 1
+                                        else:
+                                            call_sig, call_rep = sig, 1
+                                        if call_rep >= 3:   # the same call over and over: keep the first, end the pass
+                                            finish = "stop"
+                                            repeated_call = True
+                                            break
                                     yield "event", ev
+                                if repeated_call:
+                                    print("[server] the model repeated one identical tool call; ending the reply", flush=True)
+                                    break
                                 if evs:
                                     last_out = time.monotonic()
                                 elif time.monotonic() - last_out >= KEEPALIVE_S:
@@ -1881,6 +1936,46 @@ class Service:
                                 asked = not over
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
+                        if (hold.armed and not cancel.is_set() and not (wrap or opens or ended_thinking or resumed)
+                                and parser.state == "content" and (stops is None or stops.hit is None)):
+                            # The reply may end in tool-call markup the parser read as no call (a name that is no tool,
+                            # a block cut off, a block inside a code fence the reply left open).  Read the rest of the
+                            # output here, as the end would: a whole call there goes out as one; a reply that ends in
+                            # markup that is no call is written again, once, in place of it.
+                            for ev in cut(parser.finish()):
+                                yield "event", ev
+                            parser_done = True
+                            dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
+                            if dead is not None:
+                                names = [x for x in markup_names(hold.text) if x not in declared]
+                                kind = "rejected" if names else dead[1]
+                                note = tool_retry_note(kind, names[:3], declared)
+                                extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
+                                                        + "\n<|im_start|>assistant\n thinking\n\n</think>\n\n",
+                                                        parse_special=True)
+                                if max_new - n - len(extra) >= TOOL_RETRY_MIN_ROOM:
+                                    for ev in hold.split(dead[0]):   # its prose before that block goes out as it is
+                                        yield "event", ev
+                                    dropped = hold.drop()
+                                    hold.armed = False          # one retry: its own reply goes out as it is written
+                                    markup_retried = {"reason": kind, "chars": len(dropped), "names": names[:3]}
+                                    print(f"[server] the reply ended in tool-call markup that is no call ({kind}"
+                                          + (f": {', '.join(names[:3])}" if names else "")
+                                          + f"; {len(dropped)} characters held back): writing the reply's end again"
+                                          " once", flush=True)
+                                    max_new -= len(extra)       # the note is prompt: the reply keeps its room
+                                    base_len = len(prompt.ids()) if isinstance(prompt, PromptText) else len(prompt)
+                                    prompt = prompt + seg + extra
+                                    reply_at = base_len if reply_at is None else reply_at
+                                    sampling = {**(sampling or {}), REPLY_KEY: reply_at}
+                                    if has_grammar:             # the note and its opening are prompt: the grammar starts after
+                                        sampling = {**(sampling or {}), GPROMPT_KEY: len(prompt)}
+                                    parser = self.dialect.parser(False, tools, stream_tools=stream_tools)
+                                    detok, tail = Detokenizer(self.tok), ""
+                                    closed_early, force, budget = True, None, None
+                                    parser_done, finish = False, "length"
+                                    continue
+                            break
                         if not (wrap or opens or ended_thinking or resumed) or cancel.is_set():
                             break
                         # budget reached or turn ended in thinking: close it and continue; the next prompt extends this
@@ -2061,7 +2156,7 @@ class Service:
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-        last_evs = cut(parser.finish())
+        last_evs = [] if parser_done else cut(parser.finish())
         if stops is not None and stops.hit is not None and finish == "length":
             finish = "stop"
         if lp_channels is not None:
@@ -2071,6 +2166,8 @@ class Service:
                 yield "logprobs", item
         for ev in last_evs:
             yield "event", ev
+        for ev in hold.release():                          # the reply's own end: nothing held back any more
+            yield "event", ev
         if stops is not None and stops.hit is None and stops.held:
             yield "event", Event("content", stops.flush())     # the held tail was not a stop string
         # prompt_tokens: the engine's count, now known; a text prompt's length before the engine reads it is an estimate
@@ -2078,6 +2175,14 @@ class Service:
                 "timings": timings, "reasoning_tokens": thinking_n, "prompt_tokens": len(ids)}
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
+        if markup_retried is not None:
+            done["tool_markup_retry"] = markup_retried
+        if hold.armed and declared:                        # the reply the client got ends in markup that is no call
+            tail_markup = dead_markup_tail(hold.reply_text())
+            if tail_markup is not None:
+                done["unread_tool_markup"] = {"reason": tail_markup[1],
+                                              "chars": len(hold.reply_text()) - tail_markup[0],
+                                              "names": markup_names(hold.reply_text()[tail_markup[0]:])[:3]}
         yield "done", done
 
 

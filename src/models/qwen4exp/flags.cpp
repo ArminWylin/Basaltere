@@ -31,6 +31,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--ple-io") o.ple_io = args.next("--ple-io");
     else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(args.next("--ple-row-cache"));
     else if (a == "--ple-inflight") o.ple_inflight = std::atoi(args.next("--ple-inflight"));
+    else if (a == "--ple-file") o.ple_file = args.next("--ple-file");
     else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(args.next("--ple-delay-us"));
     else if (a == "--kv") o.kv = args.next("--kv");
     else if (a == "--kv-resident") o.kv_resident = std::atoll(args.next("--kv-resident"));
@@ -52,6 +53,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
     }
     else if (a == "--vram-elastic") o.vram_elastic = true;
+    else if (a == "--release-vram-commit") o.release_vram_commit = true;
     else if (a == "--vram-segment-mib") o.vram_segment_mib = std::atoll(args.next("--vram-segment-mib"));
     else if (a == "--prefill-until") o.prefill_until = std::atoll(args.next("--prefill-until"));
     else if (a == "--dump-final-r") o.dump_final_r = args.next("--dump-final-r");
@@ -70,6 +72,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--adapt-every") { o.adapt_every = std::atoi(args.next("--adapt-every")); o.adapt_every_given = true; }
     else if (a == "--adapt-decay") { o.adapt_decay = (float) std::atof(args.next("--adapt-decay")); o.adapt_decay_set = true; }
     else if (a == "--prefill-cpu-share") o.prefill_cpu_share = std::atof(args.next("--prefill-cpu-share"));
+    else if (a == "--pcie-frac") o.pcie_frac = std::atof(args.next("--pcie-frac"));
     else if (a == "--relaxed-drafting") {   // the value is optional: a number in (0, 1] when one follows
         o.relaxed_drafting = kRelaxedDraftingDefault;
         if (args.peek() != nullptr) {
@@ -133,6 +136,8 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--mmap-experts") o.mmap_experts = true;
     else if (a == "--shared-expert-arena") o.shared_expert_arena = args.next("--shared-expert-arena");
     else if (a == "--resident-cpu-experts") o.resident_cpu_experts = o.resident_cpu_explicit = true;
+    else if (a == "--resident-nopin") o.resident_nopin = true;
+    else if (a == "--pin-budget-gib") o.pin_budget_gib = std::atof(args.next("--pin-budget-gib"));
     else if (a == "--resident-experts") {
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
         o.resident_headroom = 0;
@@ -166,7 +171,8 @@ std::optional<int> finish_flags(Options& o) {
     }
     if (o.diag_batch_check) o.serve = true;   // the batch slots exist in the serving engine, which runs the check
     if (o.resident_budget_given) {   // the resident mode with a RAM budget
-        o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
+        o.mmap_experts = o.resident_cpu_experts = true;
+        o.resident_pin = !o.resident_nopin;   // --resident-nopin: pageable, sized from total RAM
         o.resident_headroom = 0;
     }
     char effect[128];

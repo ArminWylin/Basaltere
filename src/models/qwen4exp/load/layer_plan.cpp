@@ -105,6 +105,17 @@ int layer_plan(Context& context) {
                               n.ends_with(".hc_ffn_down.weight") || n.ends_with(".hc_ffn_up.weight"));
             if (blk || n == "output_hc_down.weight" || n == "output_hc_up.weight") hc8_names.insert(n);
         });
+        // A 0.6/0.7 pack indexes none of these rows (it keeps the matrices in hc_fp8): take the names from the 8-bit
+        // copies built at open.  There is nothing to skip, and the loader gives each name a shape-only row.
+        if (hc8_names.empty()) {
+            for (const auto& entry : basalt::core::hc8_all()) {
+                const std::string& n = entry.first;
+                if (n.ends_with(".hc_attn_down.weight") || n.ends_with(".hc_attn_up.weight") ||
+                    n.ends_with(".hc_ffn_down.weight") || n.ends_with(".hc_ffn_up.weight") ||
+                    n == "output_hc_down.weight" || n == "output_hc_up.weight")
+                    hc8_names.insert(n);
+            }
+        }
         for (const std::string& n : hc8_names) skip.insert(n);
     }
     uint64_t pool_bytes = 0;

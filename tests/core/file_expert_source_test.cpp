@@ -222,7 +222,7 @@ void test_file_cache_keep() {
     using basalt::core::FileCache;
     using basalt::core::file_cache_floor;
     using basalt::core::file_cache_keep;
-    using basalt::core::kMinFileCacheBytes;
+    using basalt::core::kDefaultMinFileCacheBytes;
     using basalt::core::ram_tier_room;
     constexpr uint64_t kGiB = 1ull << 30;
     const FileCache flash{(uint64_t) (1.6 * kGiB), 3584ull << 20};   // a layer's experts, one prompt chunk's reads
@@ -230,25 +230,25 @@ void test_file_cache_keep() {
     const uint64_t keep = file_cache_keep(avail, reserve, true, want, flash);
     const uint64_t room = ram_tier_room(avail, reserve + keep, true);
     require(room < want, "a third of the experts stay in the file");
-    require(keep >= kMinFileCacheBytes && keep >= flash.prompt_file_bytes, "the file cache keeps a prompt chunk's reads");
+    require(keep >= kDefaultMinFileCacheBytes && keep >= flash.prompt_file_bytes, "the file cache keeps a prompt chunk's reads");
     require(file_cache_floor(want - room, want, flash) <= keep, "the floor for what is left in the file is kept");
     require(keep < 6 * kGiB, "the floor is a prompt chunk and two layers' file share, not more");
     // all of it fits: nothing is read from the file, nothing is kept
     require(file_cache_keep(avail, reserve, true, 40 * kGiB, flash) == 0, "a tier that holds every expert keeps no cache");
     require(file_cache_floor(0, want, flash) == 0, "no file reads, no floor");
     // small layers and no prompt reads: the minimum
-    require(file_cache_keep(avail, reserve, false, want, FileCache{kGiB / 4, 0}) == kMinFileCacheBytes,
+    require(file_cache_keep(avail, reserve, false, want, FileCache{kGiB / 4, 0}) == kDefaultMinFileCacheBytes,
             "the file cache keeps at least its minimum");
     // everything in the file (no RAM above the reserve): the whole largest layer twice and a chunk
     require(file_cache_floor(want, want, FileCache{4 * kGiB, kGiB}) == 9 * kGiB + 2, "two whole layers and a chunk");
 }
 
 void test_plan_reserve() {
-    using basalt::core::kPostPlanHostBytes;
+    using basalt::core::kDefaultPostPlanHostBytes;
     using basalt::core::plan_reserve;
     using basalt::core::ram_tier_room;
     constexpr uint64_t kGiB = 1ull << 30;
-    require(plan_reserve(2 * kGiB) == 2 * kGiB + kPostPlanHostBytes, "the plan leaves the reserve and the late allowance");
+    require(plan_reserve(2 * kGiB) == 2 * kGiB + kDefaultPostPlanHostBytes, "the plan leaves the reserve and the late allowance");
     require(plan_reserve(0) == 0, "a guard that is off leaves nothing");
     // a tier sized against plan_reserve() still has the guard's line free after the engine takes its late memory, where one
     // sized against the reserve alone ends on it
@@ -256,8 +256,8 @@ void test_plan_reserve() {
     const uint64_t on_line = avail - ram_tier_room(avail, reserve, false);
     const uint64_t with_allowance = avail - ram_tier_room(avail, plan_reserve(reserve), false);
     require(on_line == reserve, "sized by the reserve alone, the tier leaves exactly the guard's line");
-    require(with_allowance - kPostPlanHostBytes >= reserve, "with the allowance, the late memory does not reach the guard");
-    require(ram_tier_room(kPostPlanHostBytes, plan_reserve(reserve), true) == 0, "RAM below the plan's reserve leaves no room");
+    require(with_allowance - kDefaultPostPlanHostBytes >= reserve, "with the allowance, the late memory does not reach the guard");
+    require(ram_tier_room(kDefaultPostPlanHostBytes, plan_reserve(reserve), true) == 0, "RAM below the plan's reserve leaves no room");
 }
 
 void test_ram_tier_room() {

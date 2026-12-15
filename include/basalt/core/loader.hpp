@@ -18,6 +18,8 @@
 
 #include <cstdint>
 #include <functional>
+
+#include "basalt/core/row_scale.hpp"
 #include <memory>
 #include <string>
 #include <utility>
@@ -60,6 +62,10 @@ struct LoadItem {
     int device = 0;
     Conv conv = Conv::Copy;
     uint64_t count = kOut;           ///< bytes the bar counts for the item (0: counted elsewhere)
+    /// Set when the destination's bytes are a 0.6/0.7 pack's row-scale int8 plane (see row_scale.hpp): the loader
+    /// reads that plane in chunks and converts them as it goes, so such a pack needs no converted copy anywhere —
+    /// neither a 1.9 GiB cache file nor 1.9 GiB of RAM.  `bytes` is then the OUTPUT size, and `off`/`file` unused.
+    const RowScaleSource* row_scale = nullptr;
 };
 
 /// An ordered list of items over a set of files.

@@ -215,6 +215,25 @@ class ChannelRules(unittest.TestCase):
 
 
 class Responses(unittest.TestCase):
+    def test_a_long_answer_is_materialized_once(self):
+        # The deltas are buffered and joined once (a per-token `+=` and deepcopy is quadratic on a long answer); a
+        # mid-stream snapshot and the close must both see the text so far.
+        asm = Assembler({}, "m", 3, {}, False)
+        events = asm.start()
+        parts = [f"p{i:04d} " * 8 for i in range(400)]
+        for i, part in enumerate(parts):
+            events += asm.feed(Event("content", part))
+            if i in (0, 99, 200, 398):
+                msg = [o for o in asm.snapshot()["output"] if o["type"] == "message"][0]
+                self.assertEqual(msg["content"][0]["text"], "".join(parts[:i + 1]))
+        events += asm.finish({"finish": "stop", "completion_tokens": len(parts)})
+        out = [o for o in events[-1]["response"]["output"] if o["type"] == "message"][0]
+        self.assertEqual(out["content"][0]["text"], "".join(parts))
+        self.assertEqual("".join(e["delta"] for e in events if e["type"] == "response.output_text.delta"),
+                         "".join(parts))
+        self.assertEqual([e for e in events if e["type"] == "response.output_text.done"][0]["text"], "".join(parts))
+        self.assertEqual(len([e for e in events if e["type"] == "response.output_text.delta"]), len(parts))
+
     def test_request(self):
         self.assertIsNone(requested_logprobs({}))
         self.assertIsNone(requested_logprobs({"top_logprobs": 3}))       # OpenAI sends them only when included

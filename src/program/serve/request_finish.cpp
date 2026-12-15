@@ -76,9 +76,14 @@ Flow Request::complete() {
         uint64_t avail = 0, floor = 0;
         basalt::platform::MemoryStalls stalls;
         (void) basalt::platform::ram_guard_level(&avail, &floor, &stalls);
-        // what the engine grew by since it was ready, and what the rest of the drop in free RAM went to
-        const uint64_t rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
-        const uint64_t own = rss > runtime_.ready_rss ? rss - runtime_.ready_rss : 0;
+        // what the engine grew by since it was ready, and what the rest of the drop in free RAM went to.  The working
+        // set shrinks when the OS trims it under pressure, so the private bytes outside it count as the engine's own
+        // too (#2212: a trimmed engine was blaming other programs for its own growth).
+        const basalt::platform::ProcessMemory mem = basalt::platform::process_memory();
+        const uint64_t rss = (uint64_t) mem.rss_mib << 20;
+        const uint64_t commit = (uint64_t) mem.commit_mib << 20;
+        const uint64_t now_own = rss + commit, ready_own = runtime_.ready_rss + runtime_.ready_commit;
+        const uint64_t own = now_own > ready_own ? now_own - ready_own : 0;
         const uint64_t drop = runtime_.ready_avail > avail ? runtime_.ready_avail - avail : 0;
         const std::string msg = basalt::platform::ram_stop_message(avail, floor, basalt::platform::ram_hard_floor(floor),
                                                                    stalls, drop > own ? drop - own : 0, own);

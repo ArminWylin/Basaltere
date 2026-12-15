@@ -59,6 +59,7 @@ class Flags(unittest.TestCase):
         self.assertNotIn("creationflags", seen["kw"])
         self.assertTrue(callable(seen["kw"]["preexec_fn"]))
 
+    @unittest.skipUnless(lifeline.LINUX, "PR_SET_PDEATHSIG and process groups are Linux")
     def test_the_child_setup_makes_a_group_sets_the_death_signal_and_chains(self):
         calls = []
         then = mock.Mock()
@@ -70,6 +71,7 @@ class Flags(unittest.TestCase):
                                  ("prctl", (lifeline.PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0))])
         then.assert_called_once_with()
 
+    @unittest.skipUnless(lifeline.LINUX, "PR_SET_PDEATHSIG and process groups are Linux")
     def test_a_parent_that_already_died_kills_the_child(self):
         with mock.patch.object(os, "setpgid"), mock.patch.object(lifeline, "_prctl"), \
                 mock.patch.object(os, "getppid", return_value=1), mock.patch.object(os, "kill") as kill:
@@ -159,3 +161,66 @@ class ServerKilled(unittest.TestCase):
         self.assertNotEqual(info["group"], info["server_group"])
         proc.kill()
         proc.wait()
+
+
+WIN_SERVER = textwrap.dedent("""
+    import json, os, sys, time
+    sys.path.insert(0, {root!r})
+    from serve.engine import lifeline
+    child = lifeline.popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    print(json.dumps({{"server": os.getpid(), "child": child.pid}}), flush=True)
+    time.sleep(600)
+""")
+
+
+@unittest.skipUnless(lifeline.WINDOWS, "Windows job object")
+class ServerTerminatedWindows(unittest.TestCase):
+    """A real server process starts a sleeper the way the engine is started; TerminateProcess on the server must take
+    the child with it (the kill-on-close job).  This is the guarantee behind a server crash, a watchdog kill and a
+    closed console: no cleanup code in the server runs, yet no engine may survive and keep VRAM or the model's RAM."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.script = Path(self.temp.name) / "server.py"
+        self.script.write_text(WIN_SERVER.format(root=str(ROOT)), encoding="utf-8")
+        self.child = None
+        self.addCleanup(self._reap)
+
+    def _reap(self):
+        if self.child:
+            subprocess.run(["taskkill", "/F", "/PID", str(self.child)], capture_output=True)
+
+    @staticmethod
+    def alive(pid: int) -> bool:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        h = k32.OpenProcess(0x00100000 | 0x00001000, False, pid)   # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = wintypes.DWORD()
+            return bool(k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+
+    def test_the_child_dies_when_the_server_is_terminated(self):
+        proc = subprocess.Popen([sys.executable, str(self.script)], stdout=subprocess.PIPE, text=True)
+        try:
+            info = json.loads(proc.stdout.readline())
+            self.child = info["child"]
+            self.assertTrue(self.alive(self.child))
+            proc.kill()                       # TerminateProcess: no cleanup code in the server runs
+            proc.wait(timeout=10)
+            end = time.monotonic() + 5.0
+            while time.monotonic() < end and self.alive(self.child):
+                time.sleep(0.05)
+            self.assertFalse(self.alive(self.child), "the child outlived the server")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+            proc.stdout.close()

@@ -5,7 +5,12 @@
 namespace basalt::models::qwen4exp::serve {
 
 Flow QfnRequest::complete_begin() {
-    // the last commit (set_commit_async): the session is complete before anything reads or copies it
+    // the last commit (set_commit_async, or a batch window's beside the drafts): the session is complete before
+    // anything reads or copies it
+    if (!runtime_.commit_settle(runtime_.err)) {
+        std::printf("ERR %s\n", runtime_.err.c_str());
+        return Flow::error;
+    }
     if (!runtime_.ver.wait_commit(runtime_.err) || (runtime_.pipe_on && !runtime_.ver_b.wait_commit(runtime_.err))) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
@@ -29,6 +34,13 @@ Flow QfnRequest::complete_begin() {
                      runtime_.drive.d.peer == nullptr ? "" : (", peer GPU " + fmt2((d1.peer - ds0.peer) / (w * L)) +
                                                      " (the pool waits " + fmt2((d1.peer_wait - ds0.peer_wait) / w) +
                                                      " ms/window for it)").c_str());
+        // Inside the CPU tier: the wait for SSD-read expert bytes and the kernels that multiply them, per window.
+        // Timing only (the sections are timed in expert_dispatch.cpp); the rest is dispatch overhead.
+        const double fw = (double) w;
+        basalt::log::info("basalt decode CPU tier", "%.2f ms/window = fetch %.2f (SSD read wait) + dot %.2f "
+                             "(CPU expert kernels) + %.2f (job collection, peer rows, batch release)",
+                     (d1.run - ds0.run) / fw, (d1.fetch - ds0.fetch) / fw, (d1.dot - ds0.dot) / fw,
+                     ((d1.run - ds0.run) - (d1.fetch - ds0.fetch) - (d1.dot - ds0.dot)) / fw);
         const std::string evr = basalt::core::decode_events().report();
         if (!evr.empty()) basalt::log::raw("%s\n", evr.c_str());
         const std::string pr = runtime_.ver.profile_report();

@@ -27,6 +27,8 @@ void usage() {
                  "                       auto (Qwen4's default): ram once the experts are placed, when the RAM left holds the table above the reserve, else direct\n"
                  "  --ple-row-cache N    bounded cache of fetched rows, 90 B each (default 1048576; 0 = off)\n"
                  "  --ple-inflight N     outstanding SSD reads (default 256)\n"
+                 "  --ple-file PATH      a standalone copy of the table's rows (tools/convert/extract_ple.py), read\n"
+                 "                       unbuffered around the file cache; empty = the pack (Windows reads it cached)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
                  "  --kv fp16|int8       KV storage: int8 codes + fp16 scale per 64 values, half the\n"
                  "                       VRAM; default fp16\n"
@@ -35,7 +37,7 @@ void usage() {
                  "  --kv q4_0           4-bit K/V after a Hadamard rotation: half of int8's memory,\n"
                  "                       slightly lower precision\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
-                 "                       (vs int8's 1,056); not with --kv-resident\n"
+                 "                       (vs int8's 1,056)\n"
                  "  --kv fp8             compressed-attention caches (their default): FP8 window rows and FP4\n"
                  "                       compressed rows and index keys, rounded as the model's reference; fp16 keeps\n"
                  "                       them unrounded. Each model takes its own --kv values (docs/models)\n"
@@ -96,6 +98,10 @@ void usage() {
                  "  --conversation-cache-min-free-mib N  --serve: physical RAM floor when parking (default 2560)\n"
                  "  --ram-reserve-mib N  RAM left free for the rest of the system (default 2048); the expert tiers leave\n"
                  "                       it and the --serve RAM guard holds it (0 = keep nothing, guard off)\n"
+                 "  --file-cache-floor-mib N  RAM kept for the OS file cache while experts stay in the file (default\n"
+                 "                       4096; 0 = only the layer/prompt reads, for an all-RAM expert set)\n"
+                 "  --post-plan-host-mib N  host memory a RAM tier assumes the engine takes after sizing it (default\n"
+                 "                       2048; 0 = none, for an aggressive all-RAM expert set)\n"
                  "  --conversation-cache-min-tokens N  --serve: park only conversations of at least N tokens (default 0 = park every one)\n"
                  "  --conversation-cache-disk-mib N  --serve: park conversations on disk, at most N MiB, and read them back\n"
                  "                       when a prompt starts with one, also after a restart (default 0 = off)\n"
@@ -104,6 +110,9 @@ void usage() {
                  "  --vram-elastic       --serve (opt-in): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"
+                 "  --release-vram-commit  --serve, Windows: give back the system commit WDDM charges for every GPU\n"
+                 "                       allocation (its eviction backing), once loaded and between requests; if another\n"
+                 "                       program then pushes the engine's VRAM out, the engine can hang\n"
                  "  --batch N / --slots N  --serve (opt-in): up to N requests decode together in batch slots (2..64; a model\n"
                  "                       that batches fewer slots refuses the start, naming its limit),\n"
                  "                       each slot with its own session (VRAM like the main one; with --kv-resident\n"
@@ -199,6 +208,10 @@ void usage() {
                  "  --prefill-cpu-share F  share of the streamed prompt experts the CPU computes, 0 to 1 (default\n"
                  "                       0.6; 0 = the GPU streams them all).  Fixed, so the output is the same\n"
                  "                       from run to run; a weaker CPU may prefer a lower value\n"
+                 "  --pcie-frac F        share of the decode's missed experts the GPU reads over PCIe instead\n"
+                 "                       of the CPU computing them, 0 to 1 (default: probed from the\n"
+                 "                       host->device bandwidth, 0.55 at a 20 GB/s link and less below it).\n"
+                 "                       Fixed, so the output is the same from run to run\n"
                  "  --adapt-swaps N      most experts a round swaps into the main GPU (default 96; 0 = off). On a\n"
                  "                       server without a layer split, a round after one that found twice as many\n"
                  "                       misses swaps four times as many, and the RAM copy keeps 4 N free places\n"
@@ -229,7 +242,12 @@ void usage() {
                  "  --resident-budget-gib N  the resident mode with at most N GiB of experts in RAM (hottest first;\n"
                  "                       auto when not set: what fits);\n"
                  "                       a budget that would leave less than the RAM floor free is refused, naming\n"
-                 "                       the largest safe value.\n", (long long) basalt::program::kDefaultContext);
+                 "                       the largest safe value.\n"
+                 "  --resident-nopin     with --resident-budget-gib: a pageable copy sized from total physical RAM\n"
+                 "                       (a container's cap lowering it), not only the free reading at start.\n"
+                 "  --pin-budget-gib N   opt-in: override the WDDM DXGI pin allowance for a pinned resident copy;\n"
+                 "                       a driver refusal still fails the start.\n",
+                 (long long) basalt::program::kDefaultContext);
 }
 
 }  // namespace basalt::program::cli

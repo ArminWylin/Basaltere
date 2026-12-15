@@ -7,6 +7,7 @@ of its reply, a request whose thinking is off also says "think": false (Service.
 grammar that request sends {"kind": "text", "calls": <tools offered>, "think": false}."""
 from __future__ import annotations
 
+import copy
 import json
 
 from serve.frontend import tool_choice_of
@@ -45,7 +46,13 @@ def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format) 
         answer = {"kind": "json_object"}
     if not tools:
         return answer
-    calls = [_as_function(t) for t in tools]
+    calls = [copy.deepcopy(_as_function(t)) for t in tools]
+    for call in calls:
+        fn = call["function"]
+        if not fn.get("strict"):
+            params = fn.setdefault("parameters", {})
+            if isinstance(params, dict) and "additionalProperties" not in params:
+                params["additionalProperties"] = True
     kind_tc, forced_name = tool_choice_of(tool_choice)
     if answer and kind_tc == "auto":
         return dict(answer, tools=calls)

@@ -45,10 +45,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the window's rows each
     // - row-wise identical arithmetic
     const bool qb = n > 1 && !st.kv_q4;
-    // the K norm + RoPE, the INT8 (or a resident FP16 batch window's) appends, the tail snapshot and the
+    // the K norm + RoPE, the INT8 or FP16 (resident or streamed) appends, the tail snapshot and the
     // indexer appends of the group's rows in one launch, the same bits
-    const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && st.kv_mode == 0;
-    const bool fused_pre = (st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4 &&
+    const bool fp16_ok = !st.kv_int8 && st.kv_mode <= 1;
+    const bool fused_pre = (st.kv_int8 || fp16_ok) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4 &&
                            qsa_dec_fused_supported(s);
     // --kv q4_0 in the same prelude: the rotation and the Q4_0 pack live in that launch, so the layer stops paying
     // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. Mode 0 only; a streamed q4_0
@@ -73,7 +73,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const QsaSegTable seg_tab{v_.batch_rec_ ? v_.d_qslots_[(size_t) qi] : nullptr, v_.d_qrows_, v_.d_qsegs_, (int) n, (int) n};
     auto kv_post = [&](const QsaDecKvPost& a, cudaStream_t q) {
         if (v_.batch_rec_) qsa_dec_kv_post_seg(a, seg_tab, (int) n, s, rope_scaling(), st.kv_int8, q);
-        else qsa_dec_kv_post(a, n, s, rope_scaling(), q);
+        else qsa_dec_kv_post(a, n, s, rope_scaling(), q, st.kv_int8 || st.kv_q4);
     };
     auto q_post_args = [&] {
         QsaDecQPost qp;
@@ -186,10 +186,13 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         for (int t = 0; t < T; ++t) {
                                     const int32_t* step_t = v_.step_ + t * kStepCount;
             if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
+                const KvHostPools hk = kv_hybrid_k_host(st.host);
+                const KvHostPools hv = kv_hybrid_v_host(st.host);
                 kv_append_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, step_t,
-                                  v_.kcur_ + t * NKV * HD, v_.kcur_ + t * NKV * HD, s, cs, nullptr);
+                                  v_.kcur_ + t * NKV * HD, v_.kcur_ + t * NKV * HD, s, cs,
+                                  st.host.present() ? &hk : nullptr);
                 kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, v_.vcur_ + t * NKV * HD,
-                                  v_.vcur_ + t * NKV * HD, s, cs, nullptr);
+                                  v_.vcur_ + t * NKV * HD, s, cs, st.host.present() ? &hv : nullptr);
             } else if (st.kv_q4)
                 kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, v_.kcur_ + t * NKV * HD,
                                   v_.vcur_ + t * NKV * HD, s, cs, &st.host);
@@ -257,11 +260,15 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     bool attn_q8 = false;   // the merge wrote the q8_1 rows
     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
         qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
-        qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+        if (!(v_.topk_part_ != nullptr &&
+              qsa_block_topk_part(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_,
+                                  v_.topk_part_, v_.topk_part_bytes_, cs)))
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
         stamp(cur_step, 11);
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
-        if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
+        if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs, st.kv_int8);
         stamp(cur_step, 12);
+        gated_merge = true;
         attn_q8 = true;
         qsa_dec_attn_seg(v_.qcur_, seg_tab, st.kv_int8, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs,
                          v_.qfull_, v_.attn32_, v_.xq_);
@@ -273,8 +280,10 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                              v_.max_blocks_, s, v_.scores_, cs, -1, true);
         }
         PdlScope pt(pdl);   // after the scores kernel
-        qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
-                       v_.sel_, cs);
+        if (!(v_.topk_part_ != nullptr &&
+              qsa_block_topk_part(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_,
+                                  v_.topk_part_, v_.topk_part_bytes_, cs)))
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
     }
     stamp(cur_step, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)
@@ -284,8 +293,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // staged chunks and the gate in the merge, the same bits. A `--kv q4_0` cache has rotated keys, so its merge
     // cannot gate: the merge reads the attention output in the rotated domain, and the gate is a function of the
     // un-rotated one. It takes the same chunks and the caller gates after the rotation.
-    gated_merge = !st.kv_rot && !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
-    chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
+    gated_merge = !st.kv_rot && !st.kv_hybrid && qsa_dec_attn_fused_route(pools, s);
+    chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_fused_route(pools, s));
     attn_q8 = gated_merge;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
     if (chunk_attn)

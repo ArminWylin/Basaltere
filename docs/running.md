@@ -146,6 +146,20 @@ wait for it, so steady traffic cannot hold it off. A later POST replaces a queue
 `GET /v1/status` shows `vram.pending` (the queued reserve, or `null`), `vram.applied` and `vram.error` (the engine refused
 the queued one).
 
+## Trimming RAM: `POST /v1/trim`
+
+`POST /v1/trim` (body `{}`) asks the engine to give RAM back without a reload: parked conversations and the live one go to
+the disk tier (`--conversation-cache-disk-mib`), the mapped experts view and the pooled checkpoint blocks are released, the
+free heap returns to the OS, and on Windows the working set's unlocked pages are trimmed (the page-locked resident experts
+and checkpoint pool stay). Idle, it answers `200 {"status": "ok", "before_mib": N, "after_mib": M}` (free RAM). While a
+request runs it answers `409 {"status": "busy"}` and does nothing; the engine trims itself then, as below. Not loaded or
+asleep: `200` with that status.
+
+When the RAM guard judges the RAM critical during a request, the engine runs the same give-backs first and lets the request
+run on for up to 30 s while the OS pages the trimmed memory out; the request stops only if the RAM is still critical after
+that, or falls below the hard floor. While idle, a drop below the guard's floor trims at once rather than at the next
+request's admission.
+
 ## Memory floors
 
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
@@ -180,10 +194,14 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 | --- | --- | --- | --- |
 | `off` | none | none | |
 | GPU number | sidecar `bin/basalt-vision` on that card | a slice of its expert cache | GPU encode |
-| `dynamic` | inside the engine, on the main GPU | none at rest (some pinned RAM) | GPU encode |
+| `dynamic` | inside the engine, on the main GPU | none at rest (the weights are staged for the warm-up and released after the load) | GPU encode |
 | `cpu` | sidecar on the CPU | none | much slower |
 
 `dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after.
+With `dynamic` the engine stages the projector's weights into pinned host memory for the load-time warm-up and the
+loan/window sizing, then releases them: a text-only server holds no vision RAM.  The first image (or video) reads them
+again from the model file's `vision/mmproj` section, mapped, and keeps them for the images after that - so keep the model
+file available and unchanged while the engine runs.  The first image therefore costs a few seconds more than the next.
 Hy4-flash reads images with `dynamic` only: its main-card expert slots go back for the request's pictures and fill again as after a
 prompt. Gemma 4
 reads images with `dynamic` only, from the room it keeps free beside its caches. Which

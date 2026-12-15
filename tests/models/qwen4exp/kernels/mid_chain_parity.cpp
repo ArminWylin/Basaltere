@@ -132,6 +132,11 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--hold") == 0) hold_ms = std::atoi(argv[i + 1]);
     K::hc_fused_init();
     K::mid_chain_init();
+#if BASALT_CUDA_CC < 90
+    // The mid chain is the sm_90+ TMA fusion; below that the engine runs hc_fused + dense_tc instead.
+    std::printf("mid_chain_parity: the mid chain is sm_90+ (TMA) only\n");
+    return 77;
+#endif
     if (!K::hc_fused_supported()) { std::printf("mid_chain_parity: no fused hc read on this device\n"); return 77; }
     std::mt19937 rng(17);
     std::normal_distribution<float> nd(0.f, 1.f);

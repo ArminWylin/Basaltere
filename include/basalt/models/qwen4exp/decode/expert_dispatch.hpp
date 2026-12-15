@@ -114,6 +114,9 @@ struct ExpertDispatch {
     /// (the PCIe share, kind 1) or on another GPU (kind 2).  In neither cache_hits nor cache_refused.
     int64_t offload_entries = 0;
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
+    /// Inside `ms_run`: the wait for SSD-read expert bytes (`fetch`) and the CPU kernels that multiply them (`dot`).
+    /// The remainder is "dispatch overhead": job collection, the peer's rows, the batch release.  Timing only.
+    double ms_fetch = 0, ms_dot = 0;
     /// Decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off), which the driver
     /// uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;

@@ -71,14 +71,17 @@ int resident_load(Context& context) {
             const uint64_t avail = basalt::platform::host_available_memory(hm) ? hm.available : 0;
             // With async DirectDecode active, off-RAM decode reads stay in a fixed scratch ring rather than faulting
             // mapped pages into the working set; keep 512 MiB headroom above plan_reserve (which already includes
-            // kPostPlanHostBytes = 2 GiB for prompt VRAM-lend homes, CUDA graphs, and post-load buffers).
+            // the host margin, 2 GiB by default, for prompt VRAM-lend homes, CUDA graphs, and post-load buffers).
             const uint64_t cache_keep = src.direct_decode_active()
                                             ? (512ull << 20)
                                             : basalt::core::file_cache_keep(avail, resident_headroom, o.resident_pin,
                                                                             complement, *context.file_cache);
             resident_headroom += cache_keep;
             uint64_t room = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
-            if (o.resident_pin && src.direct_decode_active()) {
+            // Only clamp to the CUDA pin budget when physical RAM already falls short of the complement (i.e. some
+            // experts must stay on SSD anyway). When physical RAM fits the full complement, FileExpertSource pins what
+            // fits in the CUDA pin budget and locks the remainder via VirtualLock so zero experts spill to SSD.
+            if (o.resident_pin && src.direct_decode_active() && room < complement) {
                 uint64_t pin_lim = 0;
                 std::string pin_why;
                 constexpr uint64_t kPinRuntimeReserve = 1024ull << 20;
@@ -86,27 +89,48 @@ int resident_load(Context& context) {
                     const uint64_t pin_cap = pin_lim > kPinRuntimeReserve ? pin_lim - kPinRuntimeReserve : 0;
                     if (pin_cap < room) room = pin_cap;
                 }
+                if (o.pin_budget_gib > 0.0) {
+                    // Opt-in: the DXGI non-local allowance under-reports on some WDDM setups (shared GPU memory used
+                    // by other apps).  Test a larger pinned copy; a driver refusal still fails the start cleanly.
+                    const uint64_t asked = (uint64_t) (o.pin_budget_gib * 1073741824.0);
+                    const uint64_t pin_cap = asked > kPinRuntimeReserve ? asked - kPinRuntimeReserve : 0;
+                    room = pin_cap;
+                    basalt::log::warn("basalt generate", "--pin-budget-gib %.2f overrides the DXGI allowance (%s); "
+                                         "the pinned copy may be refused by the driver",
+                                     o.pin_budget_gib, pin_why.c_str());
+                }
+            }
+            uint64_t room_eff = room;
+            if (o.resident_budget > 0 && !o.resident_pin) {
+                // --resident-nopin: a forced pageable copy may reach into the page cache the load drops, so it is
+                // sized from total physical RAM (a container's cap lowering it), not the free reading at start.
+                basalt::platform::HostMemory hm_total;
+                const bool have_hm = basalt::platform::host_available_memory(hm_total);
+                const uint64_t total = basalt::platform::total_physical_memory();
+                const uint64_t cgroup = have_hm ? hm_total.cgroup_limit : ~0ull;
+                const uint64_t phys_total = std::min(total > 0 ? total : avail, cgroup);
+                room_eff = std::max(room, basalt::core::ram_tier_room(phys_total, resident_headroom, false));
             }
             const uint64_t budget_eff = o.resident_budget > 0
                                             ? o.resident_budget
                                             : (src.direct_decode_active() ? room : auto_resident_bytes);
             if (o.resident_budget == 0 && src.direct_decode_active() && room > 0 && room < complement)
                 plan_budget = room;
-            const uint64_t copy = std::min({budget_eff, complement, room});
+            const uint64_t copy = std::min({budget_eff, complement, room_eff});
             const uint64_t file_bytes = complement - copy;
             if (avail > 0 && file_bytes > 0) {
                 constexpr double kGiB = 1073741824.0;
-                if (o.resident_budget > 0 && o.resident_budget > room) {
+                if (o.resident_budget > 0 && o.resident_budget > room_eff) {
                     return fatal_start_error(
                         "--resident-budget-gib " + gib_text(o.resident_budget) + " too high: " + gib_text(avail) +
                         " GiB free, " + gib_text(resident_headroom) + " GiB reserve, file cache and the driver's page "
                         "tracking; max " +
-                        gib_text(room));
+                        gib_text(room_eff));
                 }
                 basalt::log::info("basalt generate", "RAM floor %.1f GiB (%.1f file cache) of %.1f GiB free, %.1f GiB "
-                                     "experts on SSD, RAM copy <= %.1f GiB", (double) (avail - room) / kGiB,
+                                     "experts on SSD, RAM copy <= %.1f GiB", (double) (avail > room_eff ? avail - room_eff : 0) / kGiB,
                                   (double) cache_keep / kGiB, (double) avail / kGiB, (double) file_bytes / kGiB,
-                                  (double) (o.resident_budget > 0 ? std::min(o.resident_budget, room) : room) / kGiB);
+                                  (double) (o.resident_budget > 0 ? std::min(o.resident_budget, room_eff) : room) / kGiB);
             } else if (avail > 0 && file_bytes == 0 && src.direct_decode_active()) {
                 src.release_direct_decode();
             }

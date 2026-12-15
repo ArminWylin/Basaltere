@@ -187,6 +187,22 @@ inline constexpr double kStallFullPct = 40.0;
 /// How long a request that arrives below the guard's floor waits for RAM to come back before it starts.
 inline constexpr uint64_t kRamAdmitWaitMs = 30000;
 
+/// Whether the commit pressure reads as low RAM: with little physical RAM free (`avail` > 0 and under `free_low`),
+/// the pagefile is filling when this process added `paged_fill` bytes outside its working set over the last window,
+/// or the system has under `headroom_low` of commit left (`headroom` 0: no reading). Windows keeps no stall figures,
+/// so this is the guard's early signal there. The signal is the fill, not the standing total: a pageable expert cache
+/// trimmed once sits outside the working set unchanged for minutes (the 8.5 GiB daily run holds 2.3 GiB free with
+/// 6 GiB outside the set), and that is not pressure; a pagefile that grows is (the 20:43:02 stall).
+inline bool ram_commit_pressure(uint64_t avail, uint64_t paged_fill, uint64_t headroom,
+                                uint64_t free_low = 3ull << 30, uint64_t paged_high = 256ull << 20,
+                                uint64_t headroom_low = 512ull << 20) {
+    if (avail == 0 || avail >= free_low) return false;
+    return paged_fill >= paged_high || (headroom > 0 && headroom < headroom_low);
+}
+
+/// The system's commit headroom in bytes (commit limit - commit total; 0 where the OS gives no reading).
+uint64_t system_commit_headroom();
+
 /// Prompt tokens past the live conversation up to which a request only continues it (the server's wrap-up after a
 /// thinking budget) rather than starting a turn of its own.
 inline constexpr int64_t kRamContinueTokens = 256;
@@ -260,6 +276,12 @@ uint64_t ram_guard_drops();
 void ram_guard_pause(bool paused);
 /// Hands the heap's free pages back to the OS (best effort).
 void release_free_heap();
+/// Windows: moves the process's unlocked pages out of its working set (locked and page-locked memory stays), so the
+/// OS can give them to other programs or page them out. Elsewhere a no-op.
+void trim_working_set();
+/// How long a request keeps running after a trim at RamLevel::Critical before the guard stops it, as long as the
+/// reading stays above the hard floor: the trim's give-backs and the page file get time to bring RAM back.
+inline constexpr uint64_t kRamTrimGraceMs = 30000;
 /// A mapped file view the guard gives back (drop_mapped_view) when a reading comes within 1 GiB of its floor, then
 /// reads again; see reclaim_due for when it gives back again.
 /// Windows keeps a view's pages in the process once read and does not count them as available, where Linux counts

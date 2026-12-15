@@ -59,8 +59,10 @@ public:
     /// validated GGUF parse (PleTable::open checks the table exactly fills the file from there).
     /// A worker thread submits and reaps reads, so `issue` costs the caller no ReadFile calls.
     /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
+    /// `mapped_elsewhere`: false only for a standalone table file this process never maps or reads cached; only then
+    /// does Windows keep FILE_FLAG_NO_BUFFERING on (a mapped/cached pack otherwise serializes its unbuffered reads).
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES);
+              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES, bool mapped_elsewhere = true);
     /// Opens the table through a read-only memory map (`--ple-io ram`) instead of unbuffered SSD reads. With `lock`
     /// true, calls `lock_ram()` immediately; with `lock` false, maps the range so callers can account for `ram_bytes()`
     /// while sizing other host tiers and call `lock_ram()` afterwards. `issue` copies straight from the map.
@@ -74,6 +76,8 @@ public:
     /// Exchanges the two readers' whole state (files, worker, staged table). No read may be in flight in either.
     void swap(PleReader& other) noexcept;
     bool is_open() const;
+    /// Whether the direct reader bypasses the OS file cache (false for a cached/mapped pack on Windows).
+    bool bypasses_cache() const;
     /// Whether `lock_ram` locked every page of the table in RAM. False in direct mode or when locking was incomplete.
     bool locked() const;
     /// Table bytes held in RAM by `open_ram` (0 in direct mode or when closed).

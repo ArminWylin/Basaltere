@@ -1,6 +1,21 @@
 # Building and testing
 
-The build commands are in the [README](../README.md). Windows: [platforms](platforms.md).
+The build commands are in the [README](../README.md#option-b--build-from-source). Windows: [platforms](platforms.md).
+What a build is for: [Ampere `sm_86`](ampere-sm86.md#1-one-build-one-compute-capability).
+
+**The compute capability is chosen at configure time** and is one value, `86`, `89`, `120` or `121`:
+
+```sh
+cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS=qwen4exp
+```
+
+It sets `BASALT_CUDA_CC`, which every architecture gate, kernel choice and message reads. `cuobjdump --list-elf bin/basalt`
+should report only that capability. A build below `sm_90` leaves `deepseek41` out (its attention index needs thread-block
+clusters) and gates the FP4 expert stage and `cp.async.bulk.prefetch` read-ahead off; the configure and the start log say so.
+
+> **Visual Studio and `.cu` header dependencies.** MSBuild's CUDA integration does not track headers for `.cu` sources, so an
+> edit to a `.cuh` can leave a stale object behind. Touch the affected `.cu` files or build with `--clean-first`. Ninja and
+> `make` track them.
 
 ## What is in the repository
 
@@ -25,9 +40,14 @@ all: its C++ and CUDA sources, its kernels and its tests are skipped, which is m
 | Qwen3.8-Flash-Next | `qwen4exp` |
 | DeepSeek-V4.1-Flash | `deepseek41` |
 | Qwen3.8-27B | `qwen35` |
+| Qwen3.6-35B-A3B-MTP | `qwen35moe` |
 | Hy4-flash | `hy4flash` |
 | Inkling 2 Mini | `inkling2` |
 | ERNIE-5.5-Flash | `ernie55` |
+| Gemma 4 | `gemma4` |
+| Ling-3.2-Air | `bailingmoe3` |
+
+Which of them a `sm_86` build contains, and which are verified: [the model matrix](../README.md#model-status).
 
 ```sh
 cmake -S . -B build -DBASALT_MODELS=qwen4exp                  # Flash-Next only

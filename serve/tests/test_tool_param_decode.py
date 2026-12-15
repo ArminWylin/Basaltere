@@ -52,6 +52,12 @@ class ParseToolCall(unittest.TestCase):
         self.assertEqual(self.arg("n", "5"), 5)
         self.assertEqual(self.arg("free", "[1, 2]"), [1, 2])
 
+    def test_a_bare_type_union_keeps_a_date_and_decodes_a_number(self):
+        # the grammar writes this union raw (#2301): a JSON number decodes back, a date stays text
+        self.assertEqual(self.arg("mixed", "2026-12-10"), "2026-12-10")
+        self.assertEqual(self.arg("mixed", "5"), 5)
+        self.assertEqual(self.arg("mixed", "x"), "x")
+
     def test_two_parameters(self):
         body = ("<function=write_note>\n<parameter=path>\nnotes/x.txt\n</parameter>\n"
                 "<parameter=one>\n42\n</parameter>\n</function>")

@@ -356,9 +356,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
     }
     const auto c3 = std::chrono::steady_clock::now();
+    // Split the CPU tier's own section: the wait for file bytes vs the kernels that multiply them (timing only).
+    double fetch_ms = 0, dot_ms = 0;
+    auto since = [](std::chrono::steady_clock::time_point a) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+    };
     if (direct_ssd && any_cpu) {
         if (n_ram_jobs > 0) {
+            const auto t_dot = std::chrono::steady_clock::now();
             d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], ram_jobs, n_ram_jobs);
+            dot_ms += since(t_dot);
         }
         if (n_ssd > 0) {
             int done_ssd = 0;
@@ -366,7 +373,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const uint8_t* ready_blob[16];
             ExpertJobMulti run_buf[16];
             while (done_ssd < n_ssd) {
+                const auto t_fetch = std::chrono::steady_clock::now();
                 const int got = d.src->poll_ssd_batch(ssd_batch, true, ready_idx, ready_blob, 16);
+                fetch_ms += since(t_fetch);   // blocked on the NVMe read
                 if (got <= 0) break;
                 int nb = 0;
                 for (int r = 0; r < got; ++r) {
@@ -384,13 +393,19 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     jb.blob = ready_blob[r];
                     run_buf[nb++] = jb;
                 }
-                if (nb > 0) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], run_buf, nb);
+                if (nb > 0) {
+                    const auto t_dot = std::chrono::steady_clock::now();
+                    d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], run_buf, nb);
+                    dot_ms += since(t_dot);
+                }
                 done_ssd += got;
             }
             d.src->release_ssd_batch(ssd_batch);
         }
     } else if (njobs > 0) {
+        const auto t_dot = std::chrono::steady_clock::now();
         d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs);
+        dot_ms += since(t_dot);
     }
     if (d.peer != nullptr && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
@@ -408,6 +423,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_actq += ms(c1, c2);
     d.ms_jobs += ms(c2, c3);
     d.ms_run += ms(c3, c4);
+    d.ms_fetch += fetch_ms;
+    d.ms_dot += dot_ms;
     for (int64_t i = 0; i < n_tok * k; ++i) {
         const int64_t e = ids[i];
         if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;

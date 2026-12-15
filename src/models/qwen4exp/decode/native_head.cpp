@@ -3,6 +3,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/pack_compat07.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
@@ -85,6 +86,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         LoadItem it;   // read in the caller's pass; finish() rewrites the rows once they have landed
         it.file = reads.file(gguf.path());
         it.off = gguf.data_start() + tensor->offset;
+        if (gguf.tensor_is_memory(*tensor)) { it.from = gguf.tensor_data(*tensor); it.off = 0; }
+        if (const auto* rs = pack07_row_scale(gguf.path(), tensor->name)) { it.off = 0; it.row_scale = rs; }
         it.bytes = bytes;
         it.dev = weights;
         it.device = dev;
@@ -202,6 +205,8 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         LoadItem it;   // the table, read in the caller's pass
         it.file = reads.file(gguf.path());
         it.off = gguf.data_start() + t->offset;
+        if (gguf.tensor_is_memory(*t)) { it.from = gguf.tensor_data(*t); it.off = 0; }
+        if (const auto* rs = pack07_row_scale(gguf.path(), t->name)) { it.off = 0; it.row_scale = rs; }
         it.bytes = bytes_;
         if (cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
             // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts

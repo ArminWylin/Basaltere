@@ -2,6 +2,8 @@
 #include "state.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/platform/process.hpp"
+#include "basalt/platform/system.hpp"
 
 namespace basalt::program::serve {
 
@@ -10,9 +12,12 @@ void Runtime::start_guard() {
     guard_floor = basalt::platform::ram_reserve();
     if (guard_floor > 0) basalt::platform::start_ram_guard(guard_floor);
     disk_floor = guard_floor + (1ull << 30);
-    // what a stop's error compares against, to tell the engine's own growth from other programs'
+    // what a stop's error compares against, to tell the engine's own growth from other programs'.  On Windows the
+    // working set alone lies once the OS trims it under pressure, so the private bytes outside it count too (#2212).
     ready_avail = basalt::platform::available_memory();
-    ready_rss = (uint64_t) basalt::platform::process_memory().rss_mib << 20;
+    const basalt::platform::ProcessMemory ready_mem = basalt::platform::process_memory();
+    ready_rss = (uint64_t) ready_mem.rss_mib << 20;
+    ready_commit = (uint64_t) ready_mem.commit_mib << 20;
     shed_drop = 0;
 }
 
@@ -33,14 +38,41 @@ void Runtime::shed_if_low() {
             basalt::log::info("basalt serve", "RAM guard: %zu parked conversations (%zu MiB) leave RAM, %zu of them "
                               "to disk", parked, freed >> 20, to_disk);
     }
-    if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
-        basalt::log::info("basalt serve", "RAM guard: freed %zu MiB of checkpoint blocks kept for reuse",
-                          pooled >> 20);
+    const long long got = trim_ram();
+    basalt::log::info("basalt serve", "RAM guard: memory given back, %lld MiB free now (%+lld MiB)",
+                      (long long) (basalt::platform::available_memory() >> 20), got);
+}
+
+long long Runtime::trim_ram() {
     const uint64_t before = basalt::platform::available_memory();
+    basalt::platform::ram_guard_reclaim_now();   // the mapped experts view, whatever the reading
+    if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
+        basalt::log::info("basalt serve", "trim: freed %zu MiB of checkpoint blocks kept for reuse", pooled >> 20);
     basalt::platform::release_free_heap();
+    basalt::platform::trim_working_set();
     const uint64_t after = basalt::platform::available_memory();
-    basalt::log::info("basalt serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
-                      (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
+    return ((long long) after - (long long) before) / (1ll << 20);
+}
+
+std::pair<long long, long long> Runtime::trim(bool deep, const char* why) {
+    const long long before = (long long) (basalt::platform::available_memory() >> 20);
+    size_t parked = 0, to_disk = 0, freed = 0, live = 0;
+    if (conversations) {
+        parked = conversations->size();
+        freed = conversations->clear();
+        for (auto& sc : conversations->take_spilled())
+            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+                disk.put(std::move(sc), kDiskQueueCap))
+                ++to_disk;
+    }
+    // between requests the live conversation also goes to the disk tier, so a restart resumes it from there
+    if (deep && disk.enabled()) live = spill_to_disk(false, SIZE_MAX);
+    const long long got = trim_ram();
+    const long long after = (long long) (basalt::platform::available_memory() >> 20);
+    basalt::log::info("basalt serve", "trim (%s): %zu parked conversations (%zu MiB) left RAM, %zu to disk, %zu live "
+                      "written to disk; %lld MiB free now (%+lld MiB, %+lld MiB from the give-backs)", why, parked,
+                      freed >> 20, to_disk, live, after, after - before, got);
+    return {before, after};
 }
 
 void Runtime::ckd_finish() {
@@ -179,7 +211,8 @@ int Runtime::run_requests() {
             if (basalt::core::gpu_left_running().load()) {   // the teardown would wait for the stuck window forever
                 basalt::log::error("basalt serve", "the GPU did not finish a released window: ending without the CUDA teardown");
                 std::fflush(stdout);
-                std::_Exit(1);
+                std::fflush(basalt::log::stream());
+                basalt::platform::hard_exit(1);
             }
             return 1;
         }
@@ -204,7 +237,8 @@ int Runtime::shutdown() {
     if (basalt::core::gpu_left_running().load()) {   // the teardown would wait for unconfirmed GPU work forever
         basalt::log::error("basalt serve", "the GPU did not confirm earlier work: ending without the CUDA teardown");
         std::fflush(stdout);
-        std::_Exit(1);
+        std::fflush(basalt::log::stream());
+        basalt::platform::hard_exit(1);
     }
     // the conversations this process holds go to the disk tier before it ends
     if (disk.enabled()) {

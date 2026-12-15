@@ -30,7 +30,8 @@ add_library(platform STATIC
   ${BASALT_CMAKE_ROOT}/src/platform/file.cpp ${BASALT_CMAKE_ROOT}/src/platform/memory.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/direct_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
-  ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp)
+  ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
+  ${BASALT_CMAKE_ROOT}/src/platform/vram_backing.cpp)
 target_include_directories(platform PUBLIC ${BASALT_CMAKE_ROOT}/include)
 # dlopen (DynLib) lives in libdl before glibc 2.34
 target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})
@@ -41,7 +42,9 @@ endif()
 
 # The .basalt reader (host-only like `platform`): the engine's `core` and the vision programs, which open a section in
 # place, link the one copy.
-add_library(model_file STATIC ${BASALT_CMAKE_ROOT}/src/core/model_file.cpp)
+add_library(model_file STATIC ${BASALT_CMAKE_ROOT}/src/core/model_file.cpp
+                                 ${BASALT_CMAKE_ROOT}/src/core/pack_compat07.cpp
+                                 ${BASALT_CMAKE_ROOT}/src/core/bf16_q8_0.cpp)
 target_include_directories(model_file PUBLIC ${BASALT_CMAKE_ROOT}/include)
 target_link_libraries(model_file PUBLIC platform warnings)
 

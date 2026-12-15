@@ -352,6 +352,12 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
 struct VirtualGguf {
     std::map<std::string, MetaValue> meta;
     std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the file
+    // When set, the tensor bytes are this memory's (offsets into it) instead of the file's: a reader that
+    // materialized tensors the file does not hold (pack_compat07) points them here.  `keep` owns it (a mapping of
+    // the conversion cache, or a vector) and outlives the view.
+    const uint8_t* blob = nullptr;
+    uint64_t blob_bytes = 0;
+    std::shared_ptr<const void> keep;
 };
 
 inline std::map<std::string, std::shared_ptr<const VirtualGguf>>& gguf_virtual_registry() {
@@ -362,6 +368,9 @@ inline std::map<std::string, std::shared_ptr<const VirtualGguf>>& gguf_virtual_r
 inline void gguf_register_virtual(const std::string& path, std::shared_ptr<const VirtualGguf> v) {
     gguf_virtual_registry()[path] = std::move(v);
 }
+
+/// Bytes of a tensor's payload from its shape and block geometry (defined below the class).
+inline uint64_t tensor_payload_bytes(const TensorInfo& t);
 
 class GgufFile {
 public:
@@ -403,7 +412,18 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    /// Whether this tensor's bytes are the registered view's in-memory buffer instead of the file's — true for the
+    /// tensors a compatibility reader materialized (pack_compat07), so a load can copy from `tensor_data` rather
+    /// than read the file at the tensor's offset.
+    bool tensor_is_memory(const TensorInfo& t) const {
+        if (virt_ == nullptr || virt_->blob == nullptr) return false;
+        const uint64_t bytes = tensor_payload_bytes(t);
+        return t.offset <= virt_->blob_bytes && bytes <= virt_->blob_bytes - t.offset;
+    }
+    const uint8_t* tensor_data(const TensorInfo& t) const {
+        if (virt_ != nullptr && virt_->blob != nullptr) return virt_->blob + t.offset;
+        return base_ + data_start_ + t.offset;
+    }
 
 private:
     void open() {
@@ -426,6 +446,7 @@ private:
         const auto it = reg.find(path_);
         if (it != reg.end()) {
             virtual_ = true;
+            virt_ = it->second;
             meta_ = it->second->meta;
             tensors_ = it->second->tensors;
             version_ = 3;
@@ -438,6 +459,7 @@ private:
     void close() {
         map_.reset();
         base_ = nullptr;
+        virt_.reset();
     }
 
     void parse() {
@@ -487,6 +509,7 @@ private:
     uint32_t version_ = 0;
     platform::MappedFile map_;
     bool virtual_ = false;
+    std::shared_ptr<const VirtualGguf> virt_;   // the registered view, when this file has one
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
 };

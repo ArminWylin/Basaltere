@@ -1444,7 +1444,7 @@ class RestartRaces(unittest.TestCase):
         t = threading.Thread(target=send_bdone)
         t.start()
         cancel = threading.Event()
-        f = e._release_slot_when_done(0, stream=42, wait_s=0.02, cancel=cancel)
+        f = e._release_slot_when_done(0, prompt_size=32, wait_s=0.02, cancel=cancel)
         t.join(5)
         self.assertIsNotNone(f)
         self.assertFalse(e.slot_busy[0])

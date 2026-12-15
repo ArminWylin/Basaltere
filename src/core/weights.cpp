@@ -407,6 +407,22 @@ const WeightRef* WeightTable::find(const std::string& name) const {
     return it == table_.end() ? nullptr : &it->second;
 }
 
+bool WeightTable::add_placeholder(const std::string& name, int64_t ne0, int64_t ne1) {
+    if (table_.count(name) != 0) return false;
+    WeightRef wr;
+    wr.data = nullptr;
+    wr.resident = false;
+    // a hyper-connection matrix the pack keeps only in hc_fp8 is bf16 in a repacked file, and every reader that
+    // looks at the form expects exactly that: the 8-bit copy replaces only the bytes, never the kind.
+    wr.elements = ne0 * (ne1 > 0 ? ne1 : 1);
+    wr.bytes = (uint64_t) wr.elements * 2;
+    wr.ne0 = ne0;
+    wr.ne1 = ne1;
+    wr.kind = WeightKind::Bf16InF32;
+    table_[name] = wr;
+    return true;
+}
+
 bool WeightTable::rebind(const std::string& name, const void* data) {
     const auto it = table_.find(name);
     if (it == table_.end() || data == nullptr) return false;

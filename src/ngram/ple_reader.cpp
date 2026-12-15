@@ -373,12 +373,12 @@ PleReader::~PleReader() {
 }
 
 bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-                     uint64_t cache_rows, std::string& err, uint32_t row_bytes) {
+                     uint64_t cache_rows, std::string& err, uint32_t row_bytes, bool mapped_elsewhere) {
     close();
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
-    // the table is a section of the model file, which the expert source maps and the loaders read
-    if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
+    // A pack the expert source maps is read cached on Windows; a standalone table file is read around the cache.
+    if (!impl_->file.open(path, err, 0, mapped_elsewhere)) return false;
     impl_->row_bytes = row_bytes;
     if (table_offset + n_rows * (uint64_t) row_bytes > impl_->file.size()) {
         err = "PleReader: the table extends past the end of " + path;
@@ -523,6 +523,7 @@ void PleReader::close() {
 }
 
 bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open(); }
+bool PleReader::bypasses_cache() const { return impl_->file.is_open() && impl_->file.bypasses_cache(); }
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 bool PleReader::locked() const { return impl_->locked; }
 uint64_t PleReader::ram_bytes() const { return impl_->ram_mode ? impl_->n_rows * (uint64_t) impl_->row_bytes : 0; }

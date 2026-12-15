@@ -35,6 +35,7 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
             win[(size_t) t] = (int32_t) runtime_.cur[(size_t) (q + t)];
             nxt[(size_t) t] = (int32_t) runtime_.cur[(size_t) (q + t + 1)];
         }
+        if (!runtime_.finish_loan_return(!runtime_.ver.loan_cpu_misses(), e)) return false;
         runtime_.drive.d.layers = 0;
         runtime_.drive.d.experts = 0;
         runtime_.drive.d.failed = false;
@@ -42,14 +43,16 @@ bool QfnRequest::read_windows(int64_t a, int64_t b, std::string& e) {
             if (runtime_.drive.d.failed && runtime_.drive.d.fail) e = runtime_.drive.d.fail;
             return false;
         }
+        if (runtime_.loan_return_.state.active()) ++runtime_.loan_return_.windows;
         if (!runtime_.ver.commit(T, e) ||
             (runtime_.mtp_on && !runtime_.mtp.prefill(runtime_.ver.final_R_all(), nxt.data(), T, q, e)) ||
             (runtime_.dflash2_on && !runtime_.dflash2.commit_verify(T, q, runtime_.main_stream, e))) return false;
         q += T;
         runtime_.pp_reached = q;
     }
-    // the batched prompt path (other streams), checkpoints and snapshots may follow: the last commit first
-    if (!runtime_.ver.wait_commit(e)) return false;
+    // the batched prompt path (other streams), checkpoints and snapshots may follow: the last commits first, a batch
+    // window's that ran beside the drafts before the solo one it overlaps
+    if (!runtime_.commit_settle(e) || !runtime_.ver.wait_commit(e)) return false;
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - runtime_.pp_t0).count();
     std::printf("PP %lld %lld %.0f %.1f\n", (long long) b, (long long) runtime_.pp_total, ms,
                 ms > 0.0 ? 1000.0 * (double) (b - runtime_.pp_from) / ms : 0.0);

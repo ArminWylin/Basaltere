@@ -1,5 +1,6 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include "basalt/core/diag.hpp"
+#include "basalt/core/pack_compat07.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
@@ -20,6 +21,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     std::string& ppl_out = o.ppl_out;
     basalt::core::ModelSources srcs;
     basalt::core::ModelFile model_file;
+    bool compat_hc8 = false;   // a 0.6/0.7 pack: the hc8 table is built from hc_fp8 at open, not read from the file
     {
         std::string merr;
         if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr)) {
@@ -28,8 +30,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         basalt::core::model_sources(model_file, srcs);
         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
         o.native_shards = {o.model};
+        // A 0.6/0.7 pack has no hc8 section: its hyper-connection matrices live in hc_fp8 (E4M3 codes, one BF16
+        // scale a row) and the 8-bit copies this engine's GR mixer reads are built from them at open.
+        compat_hc8 = basalt::core::pack07_present(model_file);
+        if (compat_hc8 && !basalt::core::pack07_hc8(model_file, merr))
+            return fatal_start_error(merr);
         if (srcs.dense.empty() || srcs.dense_index.empty() || srcs.experts.empty() || srcs.experts_layout.empty() ||
-            srcs.hc8.empty()) {
+            (!compat_hc8 && srcs.hc8.empty())) {
             return fatal_start_error(o.model + " lacks the dense, dense.index, experts, experts.layout or hc8 section");
         }
         const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
@@ -66,12 +73,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                   key.empty() ? "this model" : key.c_str());
             }
         }
-        // the 8-bit hyper-connection copies
-        std::map<std::string, basalt::core::Hc8Copy> table;
-        if (!basalt::core::hc8_read(srcs.hc8, table, merr)) {
-            return fatal_start_error(o.model + ": " + merr);
+        // the 8-bit hyper-connection copies (a 0.6/0.7 pack's table was built from hc_fp8 above)
+        if (!compat_hc8) {
+            std::map<std::string, basalt::core::Hc8Copy> table;
+            if (!basalt::core::hc8_read(srcs.hc8, table, merr)) {
+                return fatal_start_error(o.model + ": " + merr);
+            }
+            basalt::core::hc8_set_table(std::move(table));
         }
-        basalt::core::hc8_set_table(std::move(table));
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);
     const basalt::core::ExpertFiles expert_files = basalt::core::ExpertFiles::from(srcs);

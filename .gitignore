@@ -1,16 +1,42 @@
+# Build trees and compiler output
 build*/
+/dist/
 /bin/
-pack/
-logs/
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.exp
+*.ilk
+/.ccache/
+
+# Model weights and packs: never committed (they are tens of GiB)
+/models/
+/packs/
+/mtp/
+*.basalt
+*.gguf
+
+# Per-machine routing profiles, local configuration and launchers
+/profiles/
+basalt_config*.json
+*.bat
+
+# Run output, logs and release scratch
 *.log
+*.totals.json
 *.nsys-rep
 *.ncu-rep
+/archive/
+/bench/
+loader_test_bar.txt.after
+
+# Python
 __pycache__/
 .pytest_cache/
 *.pyc
 /.venv/
-/models/
-/packs/
-/mtp/
-/.ccache/
+
+# Editors and OS
 .DS_Store

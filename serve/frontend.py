@@ -930,10 +930,35 @@ def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[li
     return tools, CALL_START + (f"\n<function={name}>\n" if name else "\n<function=")
 
 
+def _is_string_choice_union(schema: dict) -> bool:
+    """Match schema.cpp's finite string choices that can be written as raw tool text (#2000/#2039)."""
+    forms = schema.keys() & {"oneOf", "anyOf"}
+    if len(forms) != 1 or schema.keys() - {"oneOf", "anyOf", "title", "description"}:
+        return False
+    form = next(iter(forms))
+    branches = schema[form]
+    if not isinstance(branches, list) or not branches:
+        return False
+    seen = set()
+    for branch in branches:
+        if (not isinstance(branch, dict) or branch.keys() - {"type", "enum", "const", "title", "description"}
+                or branch.get("type", "string") != "string" or ("enum" in branch) == ("const" in branch)):
+            return False
+        values = branch["enum"] if "enum" in branch else [branch["const"]]
+        if not isinstance(values, list) or not values:
+            return False
+        for value in values:
+            if (not isinstance(value, str) or not value or any(ord(c) < 32 or c in "\x7f<" for c in value)
+                    or (form == "oneOf" and value in seen)):
+                return False
+            seen.add(value)
+    return True
+
+
 def _text_kinds(schema) -> tuple[bool, bool]:
-    """(text, null) for a parameter schema: whether the grammar lets the model write it as raw text (type "string",
-    a type list naming "string", or an anyOf/oneOf/one-branch allOf of plain strings and null), and whether null is
-    one of its types."""
+    """(text, null) for a parameter schema: whether the grammar lets the model write it as raw text (finite string
+    choices, type "string", a type list naming "string", or an anyOf/oneOf/one-branch allOf of plain strings and
+    null), and whether null is one of its types."""
     if not isinstance(schema, dict):
         return False, False
     t = schema.get("type")
@@ -943,6 +968,8 @@ def _text_kinds(schema) -> tuple[bool, bool]:
         return "string" in t, "null" in t
     if t is not None or any(k in schema for k in ("enum", "const", "properties", "items")):
         return False, False
+    if _is_string_choice_union(schema):
+        return True, False
     union = [schema[k] for k in ("anyOf", "oneOf", "allOf") if isinstance(schema.get(k), list)]
     if len(union) != 1 or not union[0] or ("allOf" in schema and len(union[0]) != 1):
         return False, False
@@ -1516,8 +1543,36 @@ class OutputParser(CodeTracker):
         while True:
             if self.state == "reasoning":
                 i = self.buf.find(THINK_END)
+                # A tool call written INSIDE the thinking (#1391): a complete call before </think> closes the
+                # thinking at its opener and is read as a call, so it is not trapped in reasoning_content.  While it
+                # is incomplete the text from the opener on is held (the reasoning before it streams); if the
+                # thinking ends first the opener was prose and the normal path below reads it as reasoning.
+                if self.schemas:
+                    j = self.buf.find(CALL_START)
+                    if j >= 0 and (i < 0 or j < i):
+                        body = self.buf[j + len(CALL_START):]
+                        end = call_end(body, final=final)
+                        if end >= 0:
+                            if j:
+                                out.append(self._reasoning(self.buf[:j]))
+                            self.buf = body
+                            self.state, self.lead = "call", False
+                            self._reset_scan()
+                            self._call_has_end, self._call_tail = True, ""
+                            continue
+                        if i < 0:
+                            if final:                    # the generation ended inside a broken call: reasoning text
+                                out.append(self._reasoning(self.buf))
+                                self.buf = ""
+                                return out
+                            if j:
+                                out.append(self._reasoning(self.buf[:j]))
+                                self.buf = self.buf[j:]
+                            return out
                 if i < 0:
-                    keep = self._hold(self.buf, (THINK_END,))
+                    # hold a partial </think> and, with tools offered, a partial <tool_call> (a call written in
+                    # the thinking is rescued above once it closes)
+                    keep = self._hold(self.buf, (THINK_END, CALL_START) if self.schemas else (THINK_END,))
                     if len(self.buf) > keep:
                         out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]

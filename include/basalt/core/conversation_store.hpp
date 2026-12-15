@@ -127,5 +127,10 @@ private:
 uint64_t conversation_store_hash(const void* data, size_t n, uint64_t seed);
 /// `seed` hashed on with a file's size and samples of its bytes: what names the model file in a store's identity.
 uint64_t conversation_store_hash_file(const std::string& path, uint64_t seed);
+/// `seed` hashed on with a file's size and **every one of its bytes**, in 1 MiB chunks: an identity must not miss a byte
+/// of what it names.  `conversation_store_hash_file` samples 16 windows of 64 KiB, so in a file large enough for the
+/// gaps the bytes between windows go unhashed (and its last window can stop short of the end) - fine for the model file,
+/// not for a control vector whose contents steer every row of a saved state (upstream KurrynDev13/Basalt-Ada `c816a9283`).
+uint64_t conversation_store_hash_file_full(const std::string& path, uint64_t seed);
 
 }  // namespace basalt::core

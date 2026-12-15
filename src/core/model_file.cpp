@@ -2,6 +2,8 @@
 // hc8 table.  Host only.  See the header.
 #include "basalt/core/model_file.hpp"
 
+#include "basalt/core/pack_compat07.hpp"
+
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -416,6 +418,17 @@ bool ModelFile::register_gguf_view(std::string& err) const {
             }
         view->tensors.push_back(std::move(ti));
     }
+    // a 0.6/0.7 pack holds its projections as row-scale int8 and its head the same way: materialize the Q8_0
+    // tensors the readers expect, in memory (see pack_compat07.hpp).  Nothing is written to the model file.
+    if (pack07_present(*this)) {
+        std::vector<TensorInfo> extra;
+        std::string cerr;
+        if (!pack07_dense_tensors(*this, extra, cerr)) {
+            err = cerr;
+            return false;
+        }
+        for (auto& t : extra) view->tensors.push_back(std::move(t));   // their bytes are made while they load
+    }
     gguf_register_virtual(path_, std::move(view));
     return true;
 }
@@ -446,6 +459,8 @@ std::map<std::string, Hc8Copy>& hc8_table() {
 }  // namespace
 
 void hc8_set_table(std::map<std::string, Hc8Copy> table) { hc8_table() = std::move(table); }
+
+const std::map<std::string, Hc8Copy>& hc8_all() { return hc8_table(); }
 
 const Hc8Copy* hc8_find(const std::string& name, int rows, int cols) {
     const auto it = hc8_table().find(name);

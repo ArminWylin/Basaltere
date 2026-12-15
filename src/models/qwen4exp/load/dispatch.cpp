@@ -220,6 +220,15 @@ int dispatch(Context& context) {
             .tier_spill = tier_spill,
             .report_expert_tiers = report_expert_tiers,
         };
+        // The encoder's pinned host image was only needed to warm the product library up and to keep the loan/window
+        // sizing honest, and the tiers are sized by now.  Give the 0.84 GiB back: text-only serving then holds no vision
+        // RAM, and the first image stages the weights again from the model file's section, mapped (upstream 758b14a7b).
+        // A failed restage fails that one image, never the text path.
+        if (o.vision_in_engine) {
+            vis_enc.release_staging();
+            basalt::log::info("basalt serve", "image encoder: the %.0f MiB pinned host copy is released until the first image",
+                              (double) vis_enc.weights_bytes() / 1048576.0);
+        }
         return basalt::models::qwen4exp::serve::run(context);
     }
 

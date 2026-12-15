@@ -283,11 +283,19 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         delete impl_->file;
         impl_->file = nullptr;
         impl_->data = nullptr;
-        if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err,
-                                impl_->rb)) {
+        // A standalone table copy is never mapped, so Windows keeps NO_BUFFERING on and its reads run in parallel;
+        // the pack itself stays mapped by the expert source and is therefore read cached (issue #57).
+        const bool sidecar = !io.path.empty();
+        const std::string& read_path = sidecar ? io.path : gguf_path;
+        const uint64_t read_off = sidecar ? 0 : table_offset;
+        if (!impl_->reader.open(read_path, read_off, n_rows, io.max_inflight, io.cache_rows, err,
+                                impl_->rb, /*mapped_elsewhere=*/!sidecar)) {
             close();
             return false;
         }
+        if (sidecar)
+            basalt::log::info("basalt", "PLE table: direct from %s (standalone copy, %s)", read_path.c_str(),
+                              impl_->reader.bypasses_cache() ? "unbuffered" : "cached");
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
         impl_->n_rows = n_rows;
     }

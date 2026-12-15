@@ -50,8 +50,10 @@ gpu-mode split: GPU 1 (RTX 5060 Ti) would hold nothing: its share ...
 gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be sm_120
 ```
 
-- The main card must be sm_120. Split and tensor need every card sm_120. Peer also takes an sm_89 card in a `-DPEER_ADA=ON` build,
-  and only for a model whose `GpuModes::peer_ada` is true (its peer kernels are among those that build compiles for sm_89).
+- The main card must be the compute capability this build is for (`sm_86`, `sm_89`, `sm_120` or `sm_121`; see
+  [platforms](../platforms.md)). Split and tensor need every card the same capability. Peer also takes an sm_89 card in a
+  `-DPEER_ADA=ON` build, and only for a model whose `GpuModes::peer_ada` is true (its peer kernels are among those that build
+  compiles for sm_89).
 - A part that does not fit its card is refused with its numbers (what it needs, what is free) and the settings to lower
   (`gpu-share`, `max-context`, `parallel`). A peer that would hold nothing is refused, with `use gpu 0`.
 - A visible card `gpu` does not name is no error: when `gpu` is unset every model warns once at start, in the CLI, the server and

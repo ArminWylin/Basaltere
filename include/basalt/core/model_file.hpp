@@ -154,6 +154,8 @@ struct Hc8Copy {
 void hc8_set_table(std::map<std::string, Hc8Copy> table);
 /// The loaded copy of `name` when its shape is rows x cols, else nullptr.
 const Hc8Copy* hc8_find(const std::string& name, int rows, int cols);
+/// Every loaded copy, by name (empty before the table is set).
+const std::map<std::string, Hc8Copy>& hc8_all();
 
 /// Reads a table from a range (the `hc8` section of a .basalt).
 bool hc8_read(const FileRange& r, std::map<std::string, Hc8Copy>& out, std::string& err);

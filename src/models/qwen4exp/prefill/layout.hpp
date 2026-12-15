@@ -60,6 +60,15 @@ struct MmqPlan {
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
 constexpr int64_t FP4_MIN_TOKENS = 1024;
+// The NVFP4 expert stage (moe_fp4.cu's f16-MMA path).  sm_86 had no group kernel: the Ada branch implemented only
+// the flat product API, so run_group() was a no-op.  v4 adds Ada run_experts, the FP16 plane sizes and the gather's
+// token-plane index: 1289 tokens answer "Paris" and 36K content matches MMQ, but it is SLOWER (394 vs 426 pp at
+// 1289; 1313 vs 1334 pp at 36K) because each expert is its own launch.  MMQ stays the sm_86 path.
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+constexpr bool kFp4Experts = false;
+#else
+constexpr bool kFp4Experts = true;
+#endif
 // The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
 // chunk.
 constexpr int64_t kPeerSlowRows = 2559;

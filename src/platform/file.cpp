@@ -154,6 +154,16 @@ std::string temp_dir() {
     return s.empty() ? std::string(".") : s;
 }
 
+std::string user_cache_dir() {
+    wchar_t dir[MAX_PATH * 2];
+    const DWORD cap = (DWORD) (sizeof dir / sizeof dir[0]);
+    const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", dir, cap);
+    if (n == 0 || n >= cap) return temp_dir();          // no profile (a service account, a stripped environment)
+    std::string s = to_utf8(dir);
+    while (s.size() > 3 && (s.back() == '\\' || s.back() == '/')) s.pop_back();
+    return s.empty() ? temp_dir() : s + "\\.cache";
+}
+
 int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
     if (fd < 0) return -1;   // asking the CRT for a negative descriptor's handle stops the process here
     bool direct = false;
@@ -321,6 +331,13 @@ std::string module_path() {
 
 std::string temp_dir() {
     return "/tmp";
+}
+
+std::string user_cache_dir() {
+    const char* xdg = std::getenv("XDG_CACHE_HOME");
+    if (xdg != nullptr && *xdg != 0) return xdg;
+    const char* home = std::getenv("HOME");
+    return home != nullptr && *home != 0 ? std::string(home) + "/.cache" : temp_dir();
 }
 
 int64_t pread(int fd, void* dst, size_t n, uint64_t off) {

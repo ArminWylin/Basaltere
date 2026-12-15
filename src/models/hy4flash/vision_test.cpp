@@ -2,7 +2,7 @@
 // the processor's smart_resize, and the rotary positions of a prompt with pictures against the reference's get_rope_index.
 // Host only. The reference values come from transformers' hy_v4_vl (image_processing_pil_hy_v4_vl.smart_resize and
 // modeling_hy_v4_vl.get_rope_index, run on CPU on the same token runs; 900 is a picture's pad, 5 text) and Pillow 12.3.0
-// (Image.resize of assets/basalt-lockup-light.png converted to RGB). usage: hy4flash_vision_test [picture.png]
+// (Image.resize of tests/data/lockup-light.png converted to RGB). usage: hy4flash_vision_test [picture.png]
 #include "models/hy4flash/vision.hpp"
 
 #include "basalt/vision/mrope_positions.hpp"

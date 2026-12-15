@@ -4,6 +4,36 @@
 
 namespace basalt::core {
 
+namespace {
+/// An f16 (the 8-bit copies' scale format) as float, and a float as bf16 (round to nearest even): the two
+/// conversions the widen below needs, kept here rather than pulled from a kernel header.
+float h2f(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    int exp = (int) ((h >> 10) & 0x1Fu);
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (mant == 0) return sign ? -0.0f : 0.0f;
+        int e = -14;
+        while ((mant & 0x400u) == 0) { mant <<= 1; --e; }
+        mant &= 0x3FFu;
+        bits = sign | ((uint32_t) (e + 127) << 23) | (mant << 13);
+    } else if (exp == 0x1F) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((uint32_t) (exp - 15 + 127) << 23) | (mant << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+uint16_t f2bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+}  // namespace
+
 using namespace mtp_detail;
 
 namespace {
@@ -356,9 +386,28 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             const int LR = (int) g.hc_lr, D = (int) (g.hc * g.n_embd), HCn = (int) g.hc;
             for (const char* p : {"attn_hyper_connection.", "mlp_hyper_connection.", "hyper_connection_mixer."}) {
                 const std::string s(p);
-                // the copies of the matrices the blob still holds in bf16, from the model file's table
+                // The copies of the matrices the blob still holds in bf16, from the model file's table.  A 0.6/0.7
+                // pack holds the six input_mix matrices only in hc_fp8: widen the 8-bit copy into a bf16 row here so
+                // the read, the prefetch and the table all see the matrix the way they do in a repacked file.
+                auto widen = [&](const std::string& n, int rows, int cols) -> const uint16_t* {
+                    if (bf16(n.c_str()) != nullptr) return bf16(n.c_str());
+                    const basalt::core::Hc8Copy* c = basalt::core::hc8_find("mtp." + n, rows, cols);
+                    if (c == nullptr) return nullptr;
+                    std::vector<uint16_t> row((size_t) rows * cols);
+                    const int8_t* q = c->q();
+                    const uint16_t* sc = c->s();
+                    const int srow = (int) c->srow;
+                    for (int r = 0; r < rows; ++r)
+                        for (int j = 0; j < cols; ++j) {
+                            const float scv = h2f(sc[(size_t) r * srow + j / 32]);
+                            const float v = scv * (float) q[(size_t) r * cols + j];
+                            row[(size_t) r * cols + j] = f2bf(v);
+                        }
+                    synth_[n] = std::move(row);
+                    return synth_[n].data();
+                };
                 auto prepare = [&](const std::string& n, int rows, int cols) {
-                    const uint16_t* w = bf16(n.c_str());
+                    const uint16_t* w = widen(n, rows, cols);
                     if (w == nullptr || hc8_table_adopt("mtp." + n, w, rows, cols, plan) != nullptr) return true;
                     err = "mtp: no 8-bit copy of " + n;
                     return false;

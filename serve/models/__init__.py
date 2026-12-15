@@ -84,7 +84,10 @@ def dialect_for(arch: str | None) -> Dialect:
     if arch == "bailingmoe3":
         from serve.models.bailingmoe3 import BailingMoe3
         return BailingMoe3()
-    if arch in ("qwen4exp", "qwen35", "qwen35moe", None):
+    if arch in ("qwen35", "qwen35moe", None):
         from serve.models.qwen import Qwen
         return Qwen()
+    if arch == "qwen4exp":
+        from serve.models.qwen4 import Qwen4
+        return Qwen4()
     raise ValueError(f"no dialect for architecture {arch!r}")

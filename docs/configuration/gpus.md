@@ -14,8 +14,10 @@ in `basalt` itself, in `basalt-bench` and in `basalt-probe`.
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
   GPU 0 is the main card. When `CUDA_VISIBLE_DEVICES` is set, the numbers count within its list.
-- The main card must be Blackwell (sm_120). A later card must be sm_120 too, except a peer card of sm_89 (Ada) in a build with
-  `-DPEER_ADA=ON` ([older peer card](#an-older-peer-card)).
+- The main card must be the compute capability this build is for (`sm_86`, `sm_89`, `sm_120` or `sm_121`; see
+  [platforms](../platforms.md)). A later card must be the same capability, except a peer card of sm_89 (Ada) in a build with
+  `-DPEER_ADA=ON` ([older peer card](#an-older-peer-card)). In this fork that means a `sm_86` build takes `sm_86` cards;
+  `gpu-mode peer` and `split` below `sm_90` are untested (see [the release notes](../../RELEASE_NOTES.md#honest-limits)).
 - A number past the visible cards or a card listed twice stops the start with an error.
 - **Idle cards:** with `gpu` unset and more cards visible, every model warns once at start (`GPU 1 (RTX 5060 Ti) unused; to use
   more cards set gpu (0,1 or all) and gpu-mode`), in the CLI, the server and the bench. It is a warning, not an error. Naming a
@@ -122,16 +124,16 @@ another program may be using the card) and its experts shrink by the same amount
 
 ## An older peer card
 
-One older architecture can be built for the peer's kernels: sm_89 (Ada), beside an sm_120 main card, with the `-DPEER_ADA=ON` build
-flag (off by default to keep build times down). Without it, or for any other pre-Blackwell card, the card is refused at the start.
-What such a peer does:
+One older architecture can be built for the peer's kernels: sm_89 (Ada), beside a main card of the build's own capability, with
+the `-DPEER_ADA=ON` build flag (off by default to keep build times down). Without it, or for any other card than the build's
+capability, the card is refused at the start. What such a peer does:
 
 - It holds experts and computes their rows in every decode window with the standard-CUDA kernels (Q8_1/Q2_0 and the GGUF i-quant
   rows, dp4a arithmetic). It reads its experts' share of a prompt chunk under the slower-card rule (chunks up to 2,559 rows).
 - It does not run the main card's work: the dense weights, the KV cache, the drafter, TMA and the FP4 tensor-core expert kernels stay
-  on the Blackwell card, so an NVFP4 pack's FP4 experts are main-card only.
-- Only Flash-Next's peer kernels are built for it; the other models refuse an sm_89 card. Split and tensor need sm_120 cards
-  (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
+  on the main card, so an NVFP4 pack's FP4 experts are main-card only (and below `sm_90` the FP4 stage is off entirely).
+- Only Flash-Next's peer kernels are built for it; the other models refuse an sm_89 card. Split and tensor need cards of the
+  build's own capability (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
 
 Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three or four cards are
 welcome ([community](../community.md)).

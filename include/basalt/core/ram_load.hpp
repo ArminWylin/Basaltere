@@ -77,12 +77,14 @@ inline uint64_t pin_mapping_bytes(uint64_t pinned) { return pinned / 512; }
 /// Host memory an engine takes after its RAM tier has read the free RAM: the CUDA runtime's own host memory for the graphs it
 /// captures, the first request's buffers, the second card's context.  The tier's plan leaves it free beside the reserve; the
 /// serving RAM guard still holds the reserve alone, so the settled free RAM is above the guard and not on it.  Without it a
-/// box with little RAM would start at or below its guard.
-inline constexpr uint64_t kPostPlanHostBytes = 2ull << 30;
+/// box with little RAM would start at or below its guard.  `--post-plan-host-mib` moves it (0 uses no margin).
+inline constexpr uint64_t kDefaultPostPlanHostBytes = 2ull << 30;
+inline uint64_t g_post_plan_host_bytes = kDefaultPostPlanHostBytes;
+inline void set_post_plan_host_bytes(uint64_t bytes) { g_post_plan_host_bytes = bytes; }
 
 /// The reserve a RAM tier is sized against: the free RAM the user asked for (`reserve`, the guard's line) and the
 /// allowance for what the engine takes after the sizing.  0 (the guard off) leaves nothing, as asked.
-inline uint64_t plan_reserve(uint64_t reserve) { return reserve > 0 ? reserve + kPostPlanHostBytes : 0; }
+inline uint64_t plan_reserve(uint64_t reserve) { return reserve > 0 ? reserve + g_post_plan_host_bytes : 0; }
 
 /// The bytes a RAM tier or copy of experts may take with `avail` bytes available: everything above `reserve`, less the
 /// driver's tracking of its pages when it is `pinned`.  Every model sizes its tier with this, after it has allocated
@@ -115,18 +117,21 @@ struct FileCache {
     uint64_t prompt_file_bytes = 0;
 };
 
-/// The least RAM left to the OS file cache while any expert is read from the file.
-inline constexpr uint64_t kMinFileCacheBytes = 4ull << 30;
+/// The least RAM left to the OS file cache while any expert is read from the file.  `--file-cache-floor-mib` moves it
+/// (0 keeps none: only the layer and prompt reads below are funded).
+inline constexpr uint64_t kDefaultMinFileCacheBytes = 4ull << 30;
+inline uint64_t g_min_file_cache_bytes = kDefaultMinFileCacheBytes;
+inline void set_file_cache_floor_bytes(uint64_t bytes) { g_min_file_cache_bytes = bytes; }
 
 /// The file cache's floor while `file_bytes` of `want_bytes` experts are read from the file: one prompt chunk's reads
-/// and the file-held share of two layers (the one computed and the one read ahead), at least kMinFileCacheBytes; 0
+/// and the file-held share of two layers (the one computed and the one read ahead), at least the configured floor; 0
 /// when nothing is read from the file.  Pages evicted before their layer is over are read again at drive speed, and
 /// with swap the reclaim moves the rest of the system out instead.
 inline uint64_t file_cache_floor(uint64_t file_bytes, uint64_t want_bytes, const FileCache& c) {
     if (file_bytes == 0) return 0;
     const double share = want_bytes > file_bytes ? (double) file_bytes / (double) want_bytes : 1.0;
     const uint64_t pass = c.prompt_file_bytes + 2 * ((uint64_t) ((double) c.layer_bytes * share) + 1);
-    return pass > kMinFileCacheBytes ? pass : kMinFileCacheBytes;
+    return pass > g_min_file_cache_bytes ? pass : g_min_file_cache_bytes;
 }
 
 /// The RAM a tier sized by ram_tier_room(avail, reserve, pinned) also leaves free, toward `want_bytes` of experts: 0

@@ -1,6 +1,7 @@
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/pack_compat07.hpp"
 #include <cstdlib>
 #include "basalt/core/weights.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -203,8 +204,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             if (number && !split_numbers.insert(number->u).second) {
                 err = "native dense: duplicate split shard number"; return false;
             }
+            // A 0.6/0.7 pack's row-scale tensors have no span in the file: their bytes are made while they load, so
+            // they take part in neither the duplicate-offset nor the overlap walk below.
             std::vector<uint64_t> offsets;
-            for (const auto& tensor : gguf.tensors()) offsets.push_back(tensor.offset);
+            for (const auto& tensor : gguf.tensors())
+                if (pack07_row_scale(gguf.path(), tensor.name) == nullptr) offsets.push_back(tensor.offset);
             std::sort(offsets.begin(), offsets.end());
             if (std::adjacent_find(offsets.begin(), offsets.end()) != offsets.end()) {
                 err = "native dense: tensor payload offsets overlap"; return false;
@@ -213,6 +217,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             // an ignored tensor must not overlap the native matrix that follows it.
             const uint64_t payload = gguf.file_size() - gguf.data_start();
             for (const auto& tensor : gguf.tensors()) {
+                if (pack07_row_scale(gguf.path(), tensor.name) != nullptr) continue;   // no file span: see above
                 int block_elements = 0, block_bytes = 0;
                 uint64_t elements = 1;
                 if (tensor.shape.empty() || !basalt::block_geometry(tensor.type, block_elements, block_bytes) ||
@@ -280,6 +285,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 LoadItem it;
                 it.file = file_plan.file(gguf.path());
                 it.off = gguf.data_start() + tensor.offset;
+                if (gguf.tensor_is_memory(tensor)) { it.from = gguf.tensor_data(tensor); it.off = 0; }
+                if (const auto* rs = pack07_row_scale(gguf.path(), tensor.name)) { it.off = 0; it.row_scale = rs; }
                 it.bytes = bytes;
                 it.dev = where;
                 it.device = load_dev;

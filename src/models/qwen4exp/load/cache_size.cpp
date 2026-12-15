@@ -100,7 +100,7 @@ int cache_size(Context& context) {
         // the draft layer's head and logits are allocated when it binds, after this, so they come out of the reserve
         const basalt::core::NativeHead& draft_head = multi_gpu ? mtp_head : native_head;
         const int64_t mtp_bind = (!o.mtp.empty() && draft_head.loaded())
-                                     ? (int64_t) mtp.bind_bytes(draft_head.row_bytes(), draft_head.type(), n_vocab) : 0;
+                                     ? (int64_t) mtp.bind_bytes(draft_head.row_bytes(), draft_head.type(), n_vocab, g.n_embd) : 0;
         // a server allocates its verify window after the cache is sized: its arena as init lays it out for the serve's
         // window rows, and beside it the streams, the plan and the batch slots' window state, come out of the reserve too,
         // so the free VRAM after loading is the reserve itself

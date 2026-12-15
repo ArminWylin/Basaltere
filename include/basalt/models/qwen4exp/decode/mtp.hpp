@@ -102,7 +102,7 @@ public:
     void kv_restore(int64_t upto);
     /// The VRAM bind() will allocate for a native head of `head_row_bytes` per vocabulary row: the draft logits and
     /// the draft head over rt/draft_vocab.bin's subset.  The expert cache is sized before bind(), so it reserves this.
-    uint64_t bind_bytes(uint64_t head_row_bytes, int head_type, int64_t n_vocab) const;
+    uint64_t bind_bytes(uint64_t head_row_bytes, int head_type, int64_t n_vocab, int64_t n_embd) const;
     /// The main model's embedding and head, and the verify window's final residuals (T rows, hc*n_embd each).
     bool bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err);
 
@@ -264,6 +264,9 @@ private:
         const void* dev = nullptr;   ///< set: the tensor lives here instead of in dense_ (an 8-bit copy)
     };
     std::vector<Tensor> tensors_;
+    /// Rows the pack does not hold in mtp/dense at all (a 0.6/0.7 pack keeps the six input_mix matrices only in
+    /// hc_fp8): their bf16 form, dequantized from the 8-bit copy at load, keyed by the mtp name.
+    std::map<std::string, std::vector<uint16_t>> synth_;
     static bool parse_index(const FileRange& index, std::vector<Tensor>& out, std::string& err);
     static bool is_hc8_matrix(const Tensor& t);
     uint8_t* dense_ = nullptr;

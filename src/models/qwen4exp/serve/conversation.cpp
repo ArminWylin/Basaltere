@@ -33,7 +33,10 @@ bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss,
 
 /// The identity parked conversations on disk are written under (conversation_store.hpp): the model file
 /// (its size and samples of its bytes) and the settings that change a state's bytes - the K/V type, the rope, the draft
-/// layer, the image encoder, control vectors.  A file of another identity is never restored.
+/// layer, the image encoder, control vectors.  A file of another identity is never restored.  A control vector's
+/// **contents** join it too, hashed whole: its bytes steer every row the saved state holds, and the sampled helper the
+/// model file uses leaves bytes between its windows unhashed in a file that large (upstream KurrynDev13/Basalt-Ada
+/// `c816a9283`).
 uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g) {
     using basalt::core::conversation_store_hash;
     char num[512];
@@ -42,7 +45,9 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
                   o.rope.beta_fast, o.rope.beta_slow, o.cvec_first, o.cvec_last, o.cvec_mode, o.cvec_single);
     std::string text = std::string("basalt conversation state kv ") + o.kv + " rope " +
                        o.rope.type + num + " mtp " + o.mtp + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
-    for (const auto& [path, scale] : o.cvec_files) text += " cvec " + path + " " + std::to_string(scale);
+    for (const auto& [path, scale] : o.cvec_files)
+        text += " cvec " + path + " " + std::to_string(scale) + " " +
+                std::to_string(basalt::core::conversation_store_hash_file_full(path, 7));
     uint64_t h = conversation_store_hash(text.data(), text.size(), 1);
     const int64_t geo[] = {g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_v_heads, g.n_head_kv,
                            g.head_dim, g.idx_key_dim, g.n_expert, g.n_ff};

@@ -71,6 +71,12 @@ std::string install_root();
 /// Linux. Never empty; where the OS cannot name one it says ".".
 std::string temp_dir();
 
+/// The directory for this user's caches, with no trailing separator: `%USERPROFILE%\.cache` on Windows (the same root
+/// `serve/engine/modelfile.py` puts a model's cache under, so everything a run leaves behind sits in one tree),
+/// `$XDG_CACHE_HOME` or `$HOME/.cache` elsewhere.  `temp_dir()` when the OS names no home, because a cache that is
+/// wiped on reboot is still better than none.
+std::string user_cache_dir();
+
 /// Reads up to `n` bytes at the absolute offset `off` into `dst`, without moving any file position. Returns the
 /// bytes read (0 at the end of the file), or -1 on failure - Linux sets errno as pread(2) does, Windows reports it
 /// by the return value alone.

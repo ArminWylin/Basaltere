@@ -74,7 +74,9 @@ class Parsing(unittest.TestCase):
     def test_reasoning_comes_back_from_our_encrypted_content_and_foreign_tokens_are_ignored(self):
         enc = ENCRYPTED_PREFIX + base64.b64encode(json.dumps({"text": "hidden"}).encode()).decode()
         for item, want in (({"encrypted_content": enc, "summary": []}, "hidden"),
-                           ({"encrypted_content": "gAAAAAB-someone-elses", "summary": []}, None)):
+                           ({"encrypted_content": "gAAAAAB-someone-elses", "summary": []}, None),
+                           # a summary-only client (Codex desktop) gets its thinking back from the summary channel
+                           ({"summary": [{"type": "summary_text", "text": "from the summary"}]}, "from the summary")):
             msgs = input_messages({"input": [{"role": "user", "content": "q"}, {"type": "reasoning", **item},
                                              {"role": "assistant", "content": "a"}]})
             self.assertEqual(msgs[1].get("reasoning_content"), want)
@@ -224,7 +226,7 @@ class OverHttp(Server):
         rs, msg = r["output"]
         self.assertEqual(rs["type"], "reasoning")
         self.assertEqual(rs["content"], [{"type": "reasoning_text", "text": "Read it.\n"}])
-        self.assertEqual(rs["summary"], [])
+        self.assertEqual(rs["summary"], [{"type": "summary_text", "text": "Read it.\n"}])
         self.assertNotIn("encrypted_content", rs)
         self.assertEqual(msg["type"], "message")
         self.assertEqual(msg["content"][0]["text"], "The file says before.")
@@ -244,7 +246,10 @@ class OverHttp(Server):
         self.assertGreater(deltas_r, 0)
         self.assertGreater(deltas_t, 0)
         self.assertEqual(types, ["response.created", "response.in_progress",
-                                 "response.output_item.added", *["response.reasoning_text.delta"] * deltas_r,
+                                 "response.output_item.added", "response.reasoning_summary_part.added",
+                                 *["response.reasoning_text.delta", "response.reasoning_summary_text.delta"]
+                                 * deltas_r,
+                                 "response.reasoning_summary_text.done", "response.reasoning_summary_part.done",
                                  "response.reasoning_text.done", "response.output_item.done",
                                  "response.output_item.added", "response.content_part.added",
                                  *["response.output_text.delta"] * deltas_t,
