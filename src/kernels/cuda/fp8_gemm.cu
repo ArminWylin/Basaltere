@@ -174,12 +174,19 @@ __device__ __forceinline__ void ada_ldsm4(unsigned& r0, unsigned& r1, unsigned& 
 __device__ __forceinline__ void ada_ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
 }
+// The FP8 tensor core is sm_89 and up: Ampere has no E4M3 MMA at all. The product is compiled out below it and the
+// launch functions refuse the call, so no sm_86 binary can reach a silently empty accumulator.
 __device__ __forceinline__ void ada_mma_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
                                              unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void) c0; (void) c1; (void) c2; (void) c3;
+    (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+#endif
 }
 __device__ __forceinline__ void ada_cp16z(void* dst, const void* src, int n) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(ada_su(dst)), "l"(src), "r"(n) : "memory");
@@ -327,12 +334,20 @@ __global__ void __launch_bounds__(kAdaNt) fp8_a8_gemm_ada_kernel(const __grid_co
 template <AdaFp8Mode Mode>
 void launch_ada_gemm(const Fp8A8Gemm& g, void* y, cudaStream_t s, const float* beta = nullptr,
                      const float* routed = nullptr) {
+#if BASALT_CUDA_CC < 89
+    // sm_86 has no FP8 tensor core: refuse loudly rather than write an empty product (the model layer never selects the
+    // FP8 rows on this arch; see qwen4exp/prefill/layer.cpp).
+    (void) g; (void) y; (void) s; (void) beta; (void) routed;
+    basalt::log::error("basalt", "fp8 gemm: the FP8 tensor core needs sm_89 or higher");
+    std::abort();
+#else
     const int tok_tiles = (g.tokens + kAdaBt - 1) / kAdaBt;
     const int row_tiles = Mode == AdaFp8Mode::SwiGlu ? ((g.rows / 2 + kAdaBr / 2 - 1) / (kAdaBr / 2))
                                                      : ((g.rows + kAdaBr - 1) / kAdaBr);
     const AdaFp8Args args{g.x, g.x_scales, g.w, g.w_scales, y, beta, routed, g.rows, g.k, g.tokens, tok_tiles};
     fp8_a8_gemm_ada_kernel<Mode><<<tok_tiles * row_tiles, kAdaNt, 0, s>>>(args);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
+#endif  // BASALT_CUDA_CC < 89
 }
 #endif  // BASALT_CUDA_CC >= 120
 }  // namespace
