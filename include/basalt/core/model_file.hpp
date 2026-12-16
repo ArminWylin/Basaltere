@@ -198,5 +198,7 @@ void hc8_add(const Hc8Copy& copy);
 /// hc_fp8_read, which then leaves its own table empty so every caller takes the int8 route.  True and untouched on a
 /// build with FP8, and on a pack without the section.
 bool hc_fp8_to_hc8_table(const ModelFile& mf, std::string& err);
+/// Whether that ran: the table holds copies this build decoded, so nothing else may place them.
+bool hc8_synthesized();
 
 }  // namespace basalt::core
