@@ -205,6 +205,9 @@ struct CommonOptions {
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = model::flag_default::prompt_cache_root;
+    /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary).  A
+    /// later request that shares that prefix resumes from it; the read takes one where a chunk ends.
+    int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
     /// --serve: the token that opens a chat turn (the pack's own, or --turn-token).  The last one in a prompt is where the chat's
     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.
     int64_t turn_token = model::flag_default::turn_token;
