@@ -11,6 +11,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
+#include <memory>
 #include <cmath>
 #include <string>
 #include <tuple>
@@ -55,16 +56,8 @@ bool hc8_place_from_fp8(WeightTable& wt, LoadPlan& reads, std::string& err) {
         }
         ++placed;
     }
-    // the injection matrices stay BF16 in the arena, and the copy is made from that device matrix in place: the read
-    // passes the very pointer the copy is keyed by (hc8_prepare).  No RAM table entry is needed, and the copy is
-    // optional - a read without it uses the BF16 matrix.
-    for (const auto& [name, ref] : wt.all()) {
-        if (!name.ends_with("_inject.weight") || name.find(".hc_") == std::string::npos || ref.data == nullptr) continue;
-        if (ref.ne1 > 0 && ref.ne0 > 0 && ref.ne1 <= (1 << 20) && ref.ne0 <= (1 << 20)) {
-            basalt::kernels::hc8_prepare((const uint16_t*) ref.data, (int) ref.ne1, (int) ref.ne0);
-            ++placed;
-        }
-    }
+    // the injection matrices are not in hc_fp8: their copies were quantized from the pack's own BF16 rows and are
+    // adopted by prepare_hc8 like a pack with an hc8 section (hc8_table_adopt, keyed by the arena's BF16 pointer).
     if (placed != 0)
         basalt::log::info("basalt hc8", "%zu hyper-connection matrices placed from the hc_fp8 rows, %.0f MiB of "
                            "8-bit copies in VRAM", placed, (double) basalt::kernels::hc8_bytes() / 1048576.0);
