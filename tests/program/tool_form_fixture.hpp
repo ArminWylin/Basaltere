@@ -13,7 +13,9 @@ inline void set_test_tool_form() {
     f.param_open = "<parameter=";
     f.param_mid_text = f.param_mid_value = ">\n";
     f.param_close = "\n</parameter>\n";
+    f.param_close_empty = "</parameter>\n";
     f.text_end = "</parameter>";
+    f.free_text_end = f.text_end;
     f.trigger = "<tool_call>";
     basalt::program::grammar::set_tool_form(f);
 }

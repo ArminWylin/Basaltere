@@ -355,27 +355,88 @@ std::vector<std::string> utf8_chars(const std::string& s) {
 
 // Text that never contains the closing tag: a KMP automaton over the tag's characters, one rule per matched length.
 // The tag's last character is the one move the automaton refuses.
-std::string add_free_text(SchemaConverter& c, const std::string& tag) {
+// Free text between a parameter's header and its close.  `tag` is what ends the text: any occurrence of it is
+// excluded (the strict rule).  `literal_ok` (Qwen): the tag is form.text_end = "</parameter>" while the close is
+// "\n</parameter>\n", so the model may write a literal tag inside a value (the parser reads it as text unless the
+// next tag follows): the tag is excluded only when the next non-whitespace character is '<' (the next <parameter= or
+// </function>), which is what the parser takes as the close.  A tag followed by text, or ending the value, is free
+// text.
+std::string add_free_text(SchemaConverter& c, const std::string& tag, bool literal_ok) {
     const std::vector<std::string> chars = utf8_chars(tag);
-    size_t n = chars.size();
+    const size_t n = chars.size();
     std::set<std::string> alpha(chars.begin(), chars.end());
     std::string excluded;
     for (const std::string& a : alpha) excluded += a.size() == 1 ? hex_escape((unsigned char) a[0]) : a;
-    for (size_t i = 0; i < n; ++i) {
-        std::vector<std::string> alts;
-        for (const std::string& a : alpha) {
-            std::vector<std::string> seen(chars.begin(), chars.begin() + (std::ptrdiff_t) i);
-            seen.push_back(a);
-            size_t k = (std::min)(seen.size(), n);
-            while (k > 0 && !std::equal(chars.begin(), chars.begin() + (std::ptrdiff_t) k, seen.end() - (std::ptrdiff_t) k)) --k;
-            if (k == n) continue;
-            alts.push_back(literal(a) + " free-text-" + std::to_string(k));
+    if (!literal_ok) {
+        for (size_t i = 0; i < n; ++i) {
+            std::vector<std::string> alts;
+            for (const std::string& a : alpha) {
+                std::vector<std::string> seen(chars.begin(), chars.begin() + (std::ptrdiff_t) i);
+                seen.push_back(a);
+                size_t k = (std::min)(seen.size(), n);
+                while (k > 0 && !std::equal(chars.begin(), chars.begin() + (std::ptrdiff_t) k, seen.end() - (std::ptrdiff_t) k)) --k;
+                if (k == n) continue;
+                alts.push_back(literal(a) + " free-text-" + std::to_string(k));
+            }
+            alts.push_back("[^" + excluded + "] free-text-0");
+            alts.push_back("\"\"");
+            c.add_rule("free-text-" + std::to_string(i), join(alts, " | "));
         }
-        alts.push_back("[^" + excluded + "] free-text-0");
-        alts.push_back("\"\"");
-        c.add_rule("free-text-" + std::to_string(i), join(alts, " | "));
+        return "free-text-0";
     }
-    return "free-text-0";
+    // KMP: fail[i] = length of the longest proper prefix of chars that is also a suffix of chars[0..i)
+    std::vector<size_t> fail(n + 1, 0);
+    for (size_t i = 1; i < n; ++i) {
+        size_t k = fail[i];
+        while (k > 0 && chars[i] != chars[k]) k = fail[k];
+        if (chars[i] == chars[k]) ++k;
+        fail[i + 1] = k;
+    }
+    const auto step = [&](size_t i, const std::string& c) {
+        size_t k = i;
+        while (k > 0 && chars[k] != c) k = fail[k];
+        if (chars[k] == c) ++k;
+        return k;
+    };
+    // the whitespace the parser's lstrip() skips: tab, LF, VT, FF, CR, space
+    const std::string ws = "\\x09\\x0A\\x0B\\x0C\\x0D\\x20";
+    const std::string ws_cls = "[" + ws + "]";
+    auto emit = [&](const std::string& name, size_t i, bool leading) {
+        std::vector<std::string> alts;
+        std::string stay0;
+        for (const std::string& a : alpha) {
+            const size_t k = step(i, a);
+            if (k == n) {
+                if (!leading) alts.push_back(literal(a) + " free-text-n");
+            } else if (k >= 1) {
+                alts.push_back(literal(a) + (leading ? " free-text-l" : " free-text-") + std::to_string(k));
+            } else {
+                stay0 += a.size() == 1 ? hex_escape((unsigned char) a[0]) : a;
+            }
+        }
+        if (leading && i == 0) {   // only whitespace so far: a tag here would make the value a bare tag
+            alts.push_back(ws_cls + " free-text-l0");
+            alts.push_back("[^" + excluded + ws + "] free-text-0");
+        } else {
+            alts.push_back("[^" + excluded + "] free-text-0");
+        }
+        if (!stay0.empty()) alts.push_back("[" + stay0 + "] free-text-0");
+        alts.push_back("\"\"");
+        c.add_rule(name, join(alts, " | "));
+    };
+    // after a whole tag: whitespace stays here, '<' would close, anything else is free text again
+    {
+        std::vector<std::string> alts;
+        alts.push_back(ws_cls + " free-text-n");
+        alts.push_back("[^<" + ws + "] free-text-0");
+        alts.push_back("\"\"");
+        c.add_rule("free-text-n", join(alts, " | "));
+    }
+    for (size_t i = 0; i < n; ++i) {
+        emit("free-text-" + std::to_string(i), i, false);
+        emit("free-text-l" + std::to_string(i), i, true);
+    }
+    return "free-text-l0";
 }
 
 // The object variants of a oneOf/anyOf union, nested unions flattened.
@@ -519,6 +580,9 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
     }
     SchemaConverter c;
     if (!form.json_args) c.set_excluded_string_tag(form.text_end);
+    // a form whose close carries a prefix the value can hold (Qwen: text_end "</parameter>" inside a close that a
+    // newline precedes) lets a literal tag inside a value through unless the next tag follows (free_text_end)
+    const bool literal_tag = !form.free_text_end.empty();
     std::string text_rule;
     std::vector<std::string> fns;
     for (size_t ti = 0; ti < tools.items.size(); ++ti) {
@@ -641,7 +705,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     raw = true;
                 }
                 if ((raw || mixed_split) && value.empty()) {
-                    if (text_rule.empty()) text_rule = add_free_text(c, form.text_end);
+                    if (text_rule.empty()) text_rule = add_free_text(c, form.text_end, literal_tag);
                     if (raw) value = text_rule;
                 }
                 if (!raw) {
@@ -659,13 +723,16 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     return "";
                 }
                 const std::string& pclose = raw ? tclose : form.param_close;
+                const std::string hdr = literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value));
+                const bool short_empty = raw && !form.param_close_empty.empty();
                 const std::string item_rule =
                     mixed_split
                         ? "(" + literal(form.param_open + m.first + form.param_mid_text) + " " + text_rule + " " + literal(tclose) +
                               " | " + literal(form.param_open + m.first + form.param_mid_value) + " " + value + " " +
                               literal(form.param_close) + ")"
-                        : literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value + " " +
-                              literal(pclose);
+                        : short_empty
+                              ? hdr + " (" + value + " " + literal(pclose) + " | " + literal(form.param_close_empty) + ")"
+                              : hdr + " " + value + " " + literal(pclose);
                 const bool is_req = required.count(m.first) != 0;
                 (is_req ? req_items : opt_items).push_back(item_rule);
                 all_items.push_back({m.first, item_rule, is_req});
@@ -719,7 +786,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                                         // json_schema.cpp, a "properties" key (even {}) keeps it closed
         }
         if (extra && (extra_raw || extra_split)) {
-            if (text_rule.empty()) text_rule = add_free_text(c, form.text_end);
+            if (text_rule.empty()) text_rule = add_free_text(c, form.text_end, literal_tag);
             if (extra_raw) extra_value = text_rule;    // an untyped addition takes free text, like an untyped parameter
         }
         auto make_extra_param = [&]() {
@@ -731,10 +798,12 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                                       extra_value + " " + literal(form.param_close) + ")");
             }
             const std::string& pclose = extra_raw ? tclose : form.param_close;
+            const std::string ehdr = literal(form.param_open) + " " + name + " " +
+                                     literal(extra_raw ? form.param_mid_text : form.param_mid_value);
+            const bool eshort = extra_raw && !form.param_close_empty.empty();
             return c.add_rule(fn_id + "-extra-param",
-                              literal(form.param_open) + " " + name + " " +
-                                  literal(extra_raw ? form.param_mid_text : form.param_mid_value) + " " + extra_value + " " +
-                                  literal(pclose));
+                              eshort ? ehdr + " (" + extra_value + " " + literal(pclose) + " | " + literal(form.param_close_empty) + ")"
+                                     : ehdr + " " + extra_value + " " + literal(pclose));
         };
         // As llama.cpp's Qwen3-Coder parser (common/chat-peg-parser.cpp permute, parsers/qwen3-coder.cpp): the required
         // parameters in any order, each once (one rule per set still to write; past max_permute they keep the declared
