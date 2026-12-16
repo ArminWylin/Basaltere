@@ -191,10 +191,12 @@ target_include_directories(serve_shared PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAK
 target_include_directories(basalt_bench_objects PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(basalt_bench_objects PUBLIC engine_session platform warnings ${CMAKE_DL_LIBS})
 basalt_embed_manifest(basalt-bench)
+# Relative paths: an absolute one would put the builder's directory tree into the binary's .rdata.  The bench
+# resolves them against the source tree it is run from (bin/basalt-bench beside bin/basalt).
 target_compile_definitions(basalt_bench_objects PRIVATE
-  BASALT_BENCH_ENGINE="$<TARGET_FILE:basalt>"
-  BASALT_BENCH_DEVICE="$<TARGET_FILE:basalt-device>"
-  BASALT_BENCH_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/data/bench"
-  BASALT_BENCH_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  BASALT_BENCH_ENGINE="bin/$<TARGET_FILE_NAME:basalt>"
+  BASALT_BENCH_DEVICE="bin/$<TARGET_FILE_NAME:basalt-device>"
+  BASALT_BENCH_FIXTURES="data/bench"
+  BASALT_BENCH_SOURCE_DIR="."
   BASALT_BENCH_BUILD_TYPE="$<CONFIG>"
   BASALT_BENCH_CUDA="${CMAKE_CUDA_COMPILER_VERSION}")
