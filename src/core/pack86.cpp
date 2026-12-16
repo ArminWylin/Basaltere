@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -122,6 +123,66 @@ bool json_u64(const Json* j, uint64_t& out) {
 
 bool hc8_synthesized() { return g_synthesized; }
 
+/// The BF16 injection rows of `index_sec`/`data_sec` as hc8 copies: the names ending with `suffix` (the draft layer's
+/// take the "mtp." prefix the reads use).  False with `err` on a malformed row.
+bool add_inject_copies(const ModelFile& mf, const char* index_sec, const char* data_sec, const char* suffix,
+                       const char* name_prefix, std::map<std::string, Hc8Copy>& table, std::string& err) {
+    std::vector<uint8_t> text;
+    std::string ierr;
+    if (!mf.read(index_sec, text, ierr)) return true;   // a pack without that index: nothing to add
+    const FileRange data = mf.range(data_sec);
+    if (data.empty()) { err = mf.path() + ": " + data_sec + " is missing"; return false; }
+    std::istringstream in(std::string((const char*) text.data(), text.size()));
+    std::string line;
+    std::vector<uint8_t> raw;
+    std::vector<float> values;
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream ls(line);
+        std::vector<std::string> tok;
+        for (std::string t; ls >> t;) tok.push_back(std::move(t));
+        std::string name;
+        int kind = 0;
+        int64_t ne0 = 0, ne1 = 0;
+        uint64_t src_off = 0;
+        if (tok.size() >= 9 && tok[1].find_first_not_of("0123456789") == std::string::npos) {
+            // dense.index: name file kind src_off src_bytes dst_off dst_bytes ne0 ne1 ...
+            name = tok[0];
+            kind = std::stoi(tok[2]);
+            src_off = std::stoull(tok[3]);
+            ne0 = std::stoll(tok[7]);
+            ne1 = std::stoll(tok[8]);
+        } else if (tok.size() >= 6) {
+            // mtp/dense.index: name type rows cols off bytes
+            name = tok[0];
+            kind = (tok[1] == "bf16" || tok[1] == "BF16") ? 4 : 0;
+            ne1 = std::stoll(tok[2]);
+            ne0 = std::stoll(tok[3]);
+            src_off = std::stoull(tok[4]);
+        } else {
+            continue;
+        }
+        if (kind != 4) continue;   // BF16 rows only
+        if (name.size() < std::strlen(suffix) ||
+            name.compare(name.size() - std::strlen(suffix), std::strlen(suffix), suffix) != 0)
+            continue;
+        if (ne0 <= 0 || ne1 <= 0 || ne0 % kG32 || ne0 > 1 << 20 || ne1 > 1 << 20) continue;
+        raw.resize((size_t) (ne0 * ne1 * 2));
+        if (!read_range_at(data, src_off, raw.data(), raw.size(), err)) return false;
+        values.resize((size_t) (ne0 * ne1));
+        for (size_t i = 0; i < values.size(); ++i)
+            values[i] = bf16_to_f32(((const uint16_t*) raw.data())[i]);
+        Hc8Copy copy;
+        copy.name = std::string(name_prefix) + name;
+        copy.rows = (uint32_t) ne1;
+        copy.cols = (uint32_t) ne0;
+        copy.srow = (uint32_t) ((((uint64_t) ne0 / kG32) + 7) & ~uint64_t(7));
+        quantize_hc8(values, ne1, ne0, copy.data);
+        table.emplace(copy.name, std::move(copy));
+    }
+    return true;
+}
+
 bool hc_fp8_to_hc8_table(const ModelFile& mf, std::string& err) {
     const Json* rec = mf.meta().get("hc_fp8");
     if (rec == nullptr) return true;
@@ -173,6 +234,12 @@ bool hc_fp8_to_hc8_table(const ModelFile& mf, std::string& err) {
         err = mf.path() + ": meta.hc_fp8 lists no matrix";
         return false;
     }
+    // The injection matrices stay BF16 in the dense arena, so their copies are quantized from their own rows in the
+    // pack: the reads look them up by name in this table (hc8_table_adopt) and copy them from RAM beside the arena's
+    // BF16 rows.  (Quantizing after the load instead would read the arena before its reads have landed.)
+    if (!add_inject_copies(mf, "dense.index", "dense", "_inject.weight", "", table, err)) return false;
+    if (!add_inject_copies(mf, "mtp/dense.index", "mtp/dense", "block_inject_weight.weight", "mtp.", table, err))
+        return false;
     basalt::log::info("basalt hc8", "%zu hyper-connection matrices decoded from the hc_fp8 rows (%.0f MiB of 8-bit "
                        "copies), nothing written",
                        table.size(), (double) [&] {
