@@ -42,6 +42,34 @@ const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows
     return key;
 }
 
+bool hc8_place_from_fp8(WeightTable& wt, LoadPlan& reads, std::string& err) {
+    size_t placed = 0;
+    for (const auto& [name, c] : hc8_all()) {
+        if (name.rfind("mtp.", 0) == 0) continue;   // the draft layer's copies: mtp/load.cpp places its own
+        if (wt.find(name) != nullptr) continue;     // the pack's own matrix, or one already placed
+        const void* key = hc8_table_adopt(name, nullptr, (int) c.rows, (int) c.cols, reads);
+        if (key == nullptr || !wt.add_hc8(name, (int64_t) c.cols, (int64_t) c.rows, key)) {
+            err = "hc8: no 8-bit copy of " + name + " from the pack's hc_fp8 rows";
+            return false;
+        }
+        ++placed;
+    }
+    // the injection matrices stay BF16 in the arena, and the copy is made from that device matrix in place: the read
+    // passes the very pointer the copy is keyed by (hc8_prepare).  No RAM table entry is needed, and the copy is
+    // optional - a read without it uses the BF16 matrix.
+    for (const auto& [name, ref] : wt.all()) {
+        if (!name.ends_with("_inject.weight") || name.find(".hc_") == std::string::npos || ref.data == nullptr) continue;
+        if (ref.ne1 > 0 && ref.ne0 > 0 && ref.ne1 <= (1 << 20) && ref.ne0 <= (1 << 20)) {
+            basalt::kernels::hc8_prepare((const uint16_t*) ref.data, (int) ref.ne1, (int) ref.ne0);
+            ++placed;
+        }
+    }
+    if (placed != 0)
+        basalt::log::info("basalt hc8", "%zu hyper-connection matrices placed from the hc_fp8 rows, %.0f MiB of "
+                           "8-bit copies in VRAM", placed, (double) basalt::kernels::hc8_bytes() / 1048576.0);
+    return true;
+}
+
 namespace {
 // a copy's bytes on a device: the codes, padded to 256 bytes, then the BF16 row scales
 uint64_t fp8_codes_room(const HcFp8Copy& c) { return ((uint64_t) c.rows * c.cols + 255) & ~255ull; }
@@ -155,6 +183,9 @@ bool Verifier::prepare_hc8(const WeightTable& wt, const ModelGeometry& g, LoadPl
     for (const Hc8Tensor& t : tensors) {
         const WeightRef* r = wt.find(t.name);
         if (r == nullptr || r->data == nullptr) continue;   // not held on this device
+        const int8_t* q = nullptr;
+        const uint16_t* sc = nullptr;
+        if (basalt::kernels::hc8_lookup(r->data, &q, &sc)) continue;   // its copy is already made (hc8_place_from_fp8)
         if (hc8_table_adopt(t.name, (const uint16_t*) r->data, t.rows, t.cols, reads) == nullptr) {
             err = "hc8: no 8-bit copy of " + t.name;
             return false;

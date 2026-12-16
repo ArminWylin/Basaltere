@@ -581,6 +581,10 @@ const Hc8Copy* hc8_find(const std::string& name, int rows, int cols) {
     return &it->second;
 }
 
+const std::map<std::string, Hc8Copy>& hc8_all() { return hc8_table(); }
+
+void hc8_add(const Hc8Copy& copy) { hc8_table()[copy.name] = copy; }
+
 bool hc8_read(const FileRange& r, std::map<std::string, Hc8Copy>& out, std::string& err) {
     out.clear();
     Hc8Header h{};
@@ -661,7 +665,14 @@ bool hc_fp8_read(const ModelFile& mf, std::string& err) {
         t[name] = HcFp8Copy{r.path, (uint32_t) rows->u64(), (uint32_t) cols->u64(), r.offset + codes->u64(),
                             r.offset + scales->u64()};
     }
+#if BASALT_CUDA_CC < 89
+    // Ampere has no FP8 tensor core. The rows become the 8-bit copies this arch reads (pack86.cpp) and this table stays
+    // empty, so every caller takes the int8 route instead of the FP8 kernels.
+    t.clear();
+    return hc_fp8_to_hc8_table(mf, err);
+#else
     return true;
+#endif
 }
 
 const HcFp8Copy* hc_fp8_find(const std::string& name, int rows, int cols) {
