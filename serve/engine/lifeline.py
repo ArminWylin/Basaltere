@@ -83,6 +83,17 @@ def _child_setup(parent: int, then=None):
 
 _job = None
 _job_lock = threading.Lock()
+_job_warned = False
+
+
+def _warn_job(msg: str) -> None:
+    """One line per server, not one per engine start: a start that is not contained is worth knowing about."""
+    global _job_warned
+    if _job_warned:
+        return
+    _job_warned = True
+    print(f"[server] warning: the engine is not in the kill-on-close job ({msg}); a crash of the server may leave "
+          "it running", file=sys.stderr, flush=True)
 
 
 def _contain(child: subprocess.Popen) -> bool:
@@ -107,19 +118,30 @@ def _contain(child: subprocess.Popen) -> bool:
         k32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
         k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
         k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        k32.IsProcessInJob.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(ctypes.c_int))
         with _job_lock:
             if _job is None:
                 job = k32.CreateJobObjectW(None, None)  # no security attributes: the handle is not inherited
                 if not job:
+                    _warn_job(f"CreateJobObject failed, error {ctypes.get_last_error()}")
                     return False
                 info = Limits()
                 info.LimitFlags = 0x2000                # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
                 if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                    _warn_job(f"SetInformationJobObject failed, error {ctypes.get_last_error()}")
                     k32.CloseHandle(job)
                     return False
                 _job = job
-        return bool(k32.AssignProcessToJobObject(_job, int(child._handle)))
-    except (AttributeError, OSError, ValueError):
+        if not k32.AssignProcessToJobObject(_job, int(child._handle)):
+            _warn_job(f"AssignProcessToJobObject failed, error {ctypes.get_last_error()}")
+            return False
+        inside = ctypes.c_int()
+        if not k32.IsProcessInJob(int(child._handle), _job, ctypes.byref(inside)) or not inside.value:
+            _warn_job("IsProcessInJob does not see the child")   # assigned, but not where the kill would reach it
+            return False
+        return True
+    except (AttributeError, OSError, ValueError) as e:
+        _warn_job(f"{type(e).__name__}: {e}")
         return False
 
 
