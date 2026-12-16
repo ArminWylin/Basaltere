@@ -43,6 +43,7 @@ const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows
 }
 
 bool hc8_place_from_fp8(WeightTable& wt, LoadPlan& reads, std::string& err) {
+    if (!hc8_synthesized()) return true;   // the pack's own copies: the paths below place them, as they always did
     size_t placed = 0;
     for (const auto& [name, c] : hc8_all()) {
         if (name.rfind("mtp.", 0) == 0) continue;   // the draft layer's copies: mtp/load.cpp places its own
