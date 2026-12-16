@@ -14,6 +14,9 @@ struct ToolForm {
     std::string fn_close_empty;
     std::string param_open, param_mid_text, param_mid_value, param_close;   ///< param_open NAME param_mid_* VALUE param_close
     std::string param_close_text;                     ///< optional close for text/string parameters (defaults to param_close)
+    /// An alternative close for an empty raw-text value (Qwen: "</parameter>\n" without the close's leading newline:
+    /// the parser reads "<parameter=P>\n</parameter>" as an empty value too)
+    std::string param_close_empty;
     std::string param_sep;                            ///< optional separator between parameters (e.g. "," for Gemma 4)
     std::string text_end;                             ///< what ends a parameter's free text
     /// Optional, for a model that writes each call as a message of its own: what ends one call's message and opens the next

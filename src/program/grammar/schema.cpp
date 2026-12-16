@@ -669,14 +669,17 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     return "";
                 }
                 const std::string& pclose = raw ? tclose : form.param_close;
+                const std::string hdr = literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value));
+                const bool short_empty = raw && !form.param_close_empty.empty();
                 const std::string item_rule =
                     mixed_split
                         ? "(" + literal(form.param_open + m.first + form.param_mid_text) + " " +
                               (split_mids ? text_rule : object_text_rule) + " " + literal(tclose) +
                               " | " + literal(form.param_open + m.first + form.param_mid_value) + " " + value + " " +
                               literal(form.param_close) + ")"
-                        : literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value + " " +
-                              literal(pclose);
+                        : short_empty
+                              ? hdr + " (" + value + " " + literal(pclose) + " | " + literal(form.param_close_empty) + ")"
+                              : hdr + " " + value + " " + literal(pclose);
                 const bool is_req = required.count(m.first) != 0;
                 if (is_req) {   // the same item with the strict text rule, used where more required parameters follow
                     std::string item_strict = item_rule;
@@ -686,11 +689,14 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                         if (strict_rule.empty()) strict_rule = free_text_rule(c, form.text_end, form.param_close,
                                                                             form.param_open, form.fn_close, true, reserve_object);
                         if (strict_rule.empty()) strict_rule = reserve_object ? object_text_rule : text_rule;
+                        const std::string s_hdr = literal(form.param_open + m.first + form.param_mid_text);
                         item_strict = mixed_split
-                            ? "(" + literal(form.param_open + m.first + form.param_mid_text) + " " + strict_rule + " " + literal(tclose) +
+                            ? "(" + s_hdr + " " + strict_rule + " " + literal(tclose) +
                                   " | " + literal(form.param_open + m.first + form.param_mid_value) + " " + value + " " +
                                   literal(form.param_close) + ")"
-                            : literal(form.param_open + m.first + form.param_mid_text) + " " + strict_rule + " " + literal(pclose);
+                            : short_empty
+                                  ? s_hdr + " (" + strict_rule + " " + literal(pclose) + " | " + literal(form.param_close_empty) + ")"
+                                  : s_hdr + " " + strict_rule + " " + literal(pclose);
                     }
                     req_items_strict.push_back(item_strict);
                 }
@@ -758,10 +764,12 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                                       extra_value + " " + literal(form.param_close) + ")");
             }
             const std::string& pclose = extra_raw ? tclose : form.param_close;
+            const std::string ehdr = literal(form.param_open) + " " + name + " " +
+                                     literal(extra_raw ? form.param_mid_text : form.param_mid_value);
+            const bool eshort = extra_raw && !form.param_close_empty.empty();
             return c.add_rule(fn_id + "-extra-param",
-                              literal(form.param_open) + " " + name + " " +
-                                  literal(extra_raw ? form.param_mid_text : form.param_mid_value) + " " + extra_value + " " +
-                                  literal(pclose));
+                              eshort ? ehdr + " (" + extra_value + " " + literal(pclose) + " | " + literal(form.param_close_empty) + ")"
+                                     : ehdr + " " + extra_value + " " + literal(pclose));
         };
         // As llama.cpp's Qwen3-Coder parser (common/chat-peg-parser.cpp permute, parsers/qwen3-coder.cpp): the required
         // parameters in any order, each once (one rule per set still to write; past max_permute they keep the declared
