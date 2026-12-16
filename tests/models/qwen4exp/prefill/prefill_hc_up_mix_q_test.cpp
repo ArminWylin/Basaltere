@@ -8,6 +8,7 @@
 //   3. unless --no-bench: us per call and GB/s of the rows moved.
 //
 //     build/prefill_hc_up_mix_q_test [--no-bench]
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 
@@ -232,8 +233,12 @@ int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
     basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
+    // gr_up_mix_f8 runs on the E4M3 tensor core (sm_89+); on an earlier build the engine never takes that path (a
+    // pack's hc_fp8 rows are decoded into hc8 copies instead), so only the int8 form is checked there
+    const bool f8 = basalt::core::kCudaCC >= 89;
+    if (!f8) std::printf("gr_up_mix_f8: FP8 tensor core needs sm_89+; skipped on this build\n");
     for (const int64_t T : {int64_t{1000}, int64_t{8192}}) {
-        check_case(true, T, bench && T == 8192);
+        if (f8) check_case(true, T, bench && T == 8192);
         check_case(false, T, bench && T == 8192);
     }
     if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
