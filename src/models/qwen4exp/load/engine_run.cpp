@@ -66,7 +66,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // 8-bit copies (hc8)
         if (!basalt::core::hc_fp8_read(model_file, merr)) return fatal_start_error(o.model + ": " + merr);
         const bool hc_fp8 = basalt::core::hc_fp8_loaded();
-        if (srcs.dense.empty() || srcs.dense_index.empty() || (!hc_fp8 && srcs.hc8.empty()) ||
+        // a build with no FP8 tensor core decodes hc_fp8 into the 8-bit copies at open (core/pack86.cpp), so the
+        // load has its copies even though the pack carries no hc8 section
+        const bool hc8_copies = !srcs.hc8.empty() || !basalt::core::hc8_all().empty();
+        if (srcs.dense.empty() || srcs.dense_index.empty() || (!hc_fp8 && !hc8_copies) ||
             (!dense_pack && (srcs.experts.empty() || srcs.experts_layout.empty()))) {
             return fatal_start_error(o.model + (dense_pack ? " lacks the dense, dense.index or hc8 section"
                                                            : " lacks the dense, dense.index, experts, experts.layout or hc8 section"));
@@ -127,7 +130,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 }
             }
         }
-        if (!hc_fp8) {   // the 8-bit hyper-connection copies
+        if (!hc_fp8 && !srcs.hc8.empty()) {   // the 8-bit hyper-connection copies, from the pack's own section
             std::map<std::string, basalt::core::Hc8Copy> table;
             if (!basalt::core::hc8_read(srcs.hc8, table, merr)) {
                 return fatal_start_error(o.model + ": " + merr);
