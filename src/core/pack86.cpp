@@ -21,6 +21,10 @@
 namespace basalt::core {
 namespace {
 
+/// Whether this process's hc8 table was decoded from hc_fp8 (not read from the pack's own hc8 section): only then may
+/// hc8_place_from_fp8 place copies, so a pack that carries them is never touched twice.
+bool g_synthesized = false;
+
 constexpr int kG32 = 32;   // hc8's group: one f16 scale per 32 values
 
 /// E4M3 (bias 7, no infinities; 0x7F and 0xFF are NaN) as float32, built once.
@@ -116,6 +120,8 @@ bool json_u64(const Json* j, uint64_t& out) {
 
 }  // namespace
 
+bool hc8_synthesized() { return g_synthesized; }
+
 bool hc_fp8_to_hc8_table(const ModelFile& mf, std::string& err) {
     const Json* rec = mf.meta().get("hc_fp8");
     if (rec == nullptr) return true;
@@ -175,6 +181,7 @@ bool hc_fp8_to_hc8_table(const ModelFile& mf, std::string& err) {
                            return n;
                        }() / 1048576.0);
     hc8_set_table(std::move(table));
+    g_synthesized = true;
     return true;
 }
 
