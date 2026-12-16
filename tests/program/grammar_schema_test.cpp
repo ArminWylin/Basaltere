@@ -107,9 +107,14 @@ static void test_tools() {
     CHECK(call_ok(g, head + city + metric + "<parameter=days>\n-3\n</parameter>\n</function>\n</tool_call>"));
     CHECK(call_ok(g, head + city + metric + "<parameter=unit>\nc\n</parameter>\n</function>\n</tool_call>"));
     CHECK(call_ok(g, head + city + metric + "<parameter=tags>\n[\"a\", \"b\"]\n</parameter>\n</function>\n</tool_call>"));
-    // a string may hold anything but the closing tag, newlines and angle brackets included
+    // a string may hold anything but the close, newlines and angle brackets included
     CHECK(call_ok(g, head + "<parameter=city>\nline 1\nline <2> </param </parameter\n</parameter>\n" + metric + "</function>\n</tool_call>"));
-    CHECK(!pre(g, head + "<parameter=city>\nab</parameter>"));
+    // an empty raw value: the short close as well as the header's newline and the close's newline
+    CHECK(call_ok(g, head + "<parameter=city>\n\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    CHECK(call_ok(g, head + "<parameter=city>\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    // a literal closing tag inside the value is text: only a newline before it closes the parameter
+    CHECK(call_ok(g, head + "<parameter=city>\nthe literal string </parameter> must survive\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    CHECK(!pre(g, head + "<parameter=city>\nab\n</parameter>\n<parameter=city>"));   // a required parameter is written once
     // a boolean must be JSON
     CHECK(!pre(g, head + city + "<parameter=metric>\nTrue"));
     CHECK(!pre(g, head + city + "<parameter=metric>\nyes"));
@@ -232,7 +237,9 @@ static void test_text_unions() {
         CHECK(call_ok(g, head + "null" + tail));
         CHECK(call_ok(g, head + "123" + tail));
         CHECK(call_ok(g, head + "nope\nline 2 <b>" + tail));
-        CHECK(!pre(g, head + "a</parameter>\n<parameter=q>"));      // the closing tag still ends the value
+        CHECK(call_ok(g, head + "a</parameter> b" + tail));          // a literal closing tag inside a value is text
+        CHECK(!pre(g, head + "a</parameter> \n<parameter=q>"));      // a tag the next parameter follows is the close
+        CHECK(!pre(g, head + "</parameter>\n</parameter>\n" + tail));   // a value that is only a tag is not a value
     }
     // A finite union of text choices uses the same raw literals as a string enum, not free text.
     for (const char* form : {

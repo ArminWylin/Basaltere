@@ -10,8 +10,15 @@ struct ToolForm {
     std::string fn_open, fn_mid, fn_close;            ///< fn_open NAME fn_mid PARAMETERS fn_close
     std::string param_open, param_mid_text, param_mid_value, param_close;   ///< param_open NAME param_mid_* VALUE param_close
     std::string param_close_text;                     ///< optional close for text/string parameters (defaults to param_close)
+    /// An alternative close for an empty raw-text value (Qwen: "</parameter>\n" without the close's leading newline:
+    /// the parser reads "<parameter=P>\n</parameter>" as an empty value too)
+    std::string param_close_empty;
     std::string param_sep;                            ///< optional separator between parameters (e.g. "," for Gemma 4)
     std::string text_end;                             ///< what ends a parameter's free text
+    /// A close tag a raw value may hold literally when the next tag does not follow (the next non-whitespace
+    /// character is not '<'): Qwen's text_end "</parameter>", which the parser reads as text unless a <parameter= or
+    /// </function> comes next.  Empty: free text excludes text_end entirely.
+    std::string free_text_end;
     bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
     /// A regex in place of `trigger`, for a call whose start is told apart only by what follows a shared opening; the
