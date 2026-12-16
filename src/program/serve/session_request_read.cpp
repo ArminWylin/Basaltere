@@ -167,6 +167,11 @@ Flow SessionRequest::read_to(int64_t to) {
                                      : 16384;
     const bool cap_span = can_yield || blocks_.size() > 64;
     const bool one_part = to - at < rt_.session().prefill_between_min_rows();
+    // --prompt-cache-every: a checkpoint every N fresh prompt tokens (the option's help promises it; kPeriodic is its
+    // source).  A later request that shares the prefix - another question about the same document - then resumes
+    // from it instead of reading the whole prompt again.  Off (0) takes only the turn and root checkpoints.
+    const int64_t periodic_every = rt_.o.prompt_cache_every;
+    int64_t periodic_last = at;
     while (at < to) {
         const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
                                        blocks_[next_block_].at + blocks_[next_block_].n_rows <= to;
@@ -234,7 +239,10 @@ Flow SessionRequest::read_to(int64_t to) {
             r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid);
             at += b.n_rows;
         } else {
-            const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
+            int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
+            // a periodic checkpoint (--prompt-cache-every) can only be taken where a read stops: end this read at the
+            // next stride position, the checkpoint hook below saves it and the loop reads on
+            if (periodic_every > 0 && text_end > periodic_last + periodic_every) text_end = periodic_last + periodic_every;
             // a batch admission of a model that reads beside the windows reads one chunk of the canonical grid at a time (it
             // ends at the next multiple of the chunk), also with no slot decoding: a shorter request that arrives meanwhile
             // may still have it give way (BYIELD)
@@ -300,6 +308,13 @@ Flow SessionRequest::read_to(int64_t to) {
             if (!runtime_.halted()) {
                 at = end;
                 resumed_chunk = 0;
+                if (r.ok() && periodic_every > 0 && at < to && at - periodic_last >= periodic_every) {
+                    periodic_last = at;
+                    if (!rt_.checkpoint_at(at, ConvCheckpoint::kPeriodic, ids)) {
+                        std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
+                        return Flow::error;
+                    }
+                }
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
                 if (r.ok() && grid > 0 && at < text_end && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
