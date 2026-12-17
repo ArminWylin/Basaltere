@@ -649,6 +649,11 @@ int main(int argc, char** argv) {
             {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "A3B Q8_0 / Q8_0", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
             {GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, "A3B IQ4_XS / Q8_0", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
             {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, "A3B IQ3_XXS / IQ4_NL", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, "A3B IQ3_XXS / IQ3_S", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, "A3B IQ3_S / IQ4_XS", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, "A3B IQ4_XS / IQ4_XS", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, "A3B IQ2_XS / IQ2_S", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, "A3B IQ2_XXS / IQ2_XXS", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
         };
         // Refusal checks: Q4_K down at n_ff 640, cross-paired shapes, mixed gu/up at 2048 x 512, Q6_K, and v2-off gating
         auto refuse = [](bool cond, const char* msg) {
@@ -706,7 +711,8 @@ int main(int argc, char** argv) {
             if (ref) reference_part(p, s);
         }
         if (timing) {
-            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3], pairs[2], pairs[5], pairs[9], pairs[10], pairs[11], pairs[12]}) {
+            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3], pairs[2], pairs[5], pairs[9], pairs[10], pairs[11], pairs[12],
+                                  pairs[15], pairs[16]}) {
                 if (only && std::string(p.name).find(only) == std::string::npos) continue;
                 for (int T : chunks) timing_part(p, T, s);
             }
