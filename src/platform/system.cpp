@@ -218,12 +218,28 @@ void StayAwake::release() noexcept {
     CloseHandle(h);
 }
 
+namespace {
+/// ENABLE_VIRTUAL_TERMINAL_PROCESSING on one standard handle; false when the handle is not a console or the console
+/// refuses the mode (an old Windows).  The setting lives on the console's screen buffer, so a child process that
+/// inherits these handles (the Python server `basalt serve` starts) gets it too.
+bool vt_on(DWORD which) {
+    const HANDLE h = GetStdHandle(which);
+    if (h == INVALID_HANDLE_VALUE || h == nullptr) return false;
+    DWORD mode = 0;
+    if (!GetConsoleMode(h, &mode)) return false;
+    if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) return true;
+    return SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+}
+}  // namespace
+
+void enable_console_vt() {
+    (void) vt_on(STD_OUTPUT_HANDLE);
+    (void) vt_on(STD_ERROR_HANDLE);
+}
+
 bool stderr_is_terminal() {
     if (!_isatty(_fileno(stderr))) return false;
-    const HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
-    DWORD mode = 0;
-    if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return false;
-    return (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 || SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+    return vt_on(STD_ERROR_HANDLE);
 }
 
 void set_stdio_binary() {
@@ -295,6 +311,8 @@ StayAwake StayAwake::acquire(const char*) { return StayAwake{}; }
 void StayAwake::release() noexcept { handle_ = nullptr; }
 
 bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
+
+void enable_console_vt() {}   // the terminals here already process ANSI escapes
 
 void set_stdio_binary() {}
 
