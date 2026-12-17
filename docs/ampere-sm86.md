@@ -173,3 +173,18 @@ above are the size of that effect, and the `0.7` pack was verified to answer `4`
 - `0.7.3`'s LM head of a `0.5.7` pack, `k8v4`/`k8v5` KV modes and the `npfp4` KV are upstream features that run on
   `sm_86` where their kernels allow; the daily config stays on `kv int8` with `--kv-resident 32768`.
 - Linux is not exercised live by this pass; the arch port is host-side plus device code that has no platform branch.
+
+## Console and the daily memory floor (v0.8.0 notes)
+
+- **ANSI in `cmd.exe`.** The server colours its `[server]` lines when stdout is a tty, and `cmd.exe` reports a tty
+  without `ENABLE_VIRTUAL_TERMINAL_PROCESSING`, printing ESC as `←`. `basalt.exe` turns VT processing on for
+  `STD_OUTPUT_HANDLE` and `STD_ERROR_HANDLE` at startup (`platform::enable_console_vt`, best effort; the Python server
+  `basalt serve` starts inherits it), and `serve/util/console.py` checks the Windows console mode and falls back to
+  plain text when the console refuses.
+- **RAM floor and `resident-budget-gib`.** 0.8.0 sizes the expert RAM tier against `ram_reserve + 2 GiB`
+  (`kPostPlanHostBytes`) plus `file_cache_keep` (0.6–1.9 GiB while experts stay on SSD, floor 4 GiB) plus pin
+  tracking. With the old `ram-reserve-mib 1536` that floor reads 4.4–5.6 GiB depending on free RAM at load, the
+  placed tier drops to 8.3 GiB and ~2,383 experts (3.1 GiB) spill to the SSD → 64K prefill 2,525–2,834 tok/s vs
+  2,900+ when the tier is placed in full. The daily config now uses `ram-reserve-mib 768` + `resident-budget-gib 9.0`:
+  floor 3.1 GiB, file-cache keep 0, placed 9.0 GiB, 2.1 GiB on SSD, 64K prefill 2,840–2,980 tok/s back-to-back
+  (fused int8 v2 fires on every run: `prompts experts on the v2 native kernels`).
