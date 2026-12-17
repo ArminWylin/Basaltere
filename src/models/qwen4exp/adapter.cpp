@@ -67,6 +67,8 @@ public:
     // pinned tiers; without --resident-experts a pack larger than free RAM is refused
     const char* quality_flags() const override { return "--spec 5 --adapt-swaps 0 --peer-adapt-swaps 0 --resident-experts"; }
     int quality_window() const override { return 0; }
+    // every fourth layer is full attention (the shape's default when a pack leaves it unstated)
+    int profile_attention_interval() const override { return 4; }
 
     // Qwen4-35B-A3B is the 2048-wide shape with routed experts
     std::vector<model::SideTableSpec> side_tables(const model::ModelDesc&) const override {

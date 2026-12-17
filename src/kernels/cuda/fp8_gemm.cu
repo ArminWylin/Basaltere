@@ -336,7 +336,7 @@ void launch_ada_gemm(const Fp8A8Gemm& g, void* y, cudaStream_t s, const float* b
                      const float* routed = nullptr) {
 #if BASALT_CUDA_CC < 89
     // sm_86 has no FP8 tensor core: refuse loudly rather than write an empty product (the model layer never selects the
-    // FP8 rows on this arch; see qwen4exp/prefill/layer.cpp).
+    // FP8 rows on this arch).
     (void) g; (void) y; (void) s; (void) beta; (void) routed;
     basalt::log::error("basalt", "fp8 gemm: the FP8 tensor core needs sm_89 or higher");
     std::abort();

@@ -3,8 +3,8 @@
 // A pack of the 0.7 line keeps those matrices in `hc_fp8` only: E4M3 codes with one BF16 scale a row, read by the FP8
 // tensor cores of sm_89 and up.  Ampere has no FP8 tensor core, so this build reads the same values through the 8-bit
 // copies (hc8) it carries for every other pack: the rows are decoded in RAM while the pack is read and quantized to
-// per-32 int8 codes with an f16 scale, exactly as the pack's own BF16 matrices are (src/models/qwen4exp/decode/verify/
-// hc8.cpp).  Nothing is written beside the pack, and the file's bytes are not modified: the codes are a view of them.
+// per-32 int8 codes with an f16 scale, exactly as the pack's own BF16 matrices are (the model's hc8 verifier).  Nothing
+// is written beside the pack, and the file's bytes are not modified: the codes are a view of them.
 #include "basalt/core/model_file.hpp"
 
 #include "basalt/log.hpp"
