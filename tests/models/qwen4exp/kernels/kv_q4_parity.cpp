@@ -368,11 +368,20 @@ int main() {
         uint8_t* d_vs_ref = dalloc<uint8_t>(pool_bytes);
         uint8_t* d_ks_new = dalloc<uint8_t>(pool_bytes);
         uint8_t* d_vs_new = dalloc<uint8_t>(pool_bytes);
-        std::vector<uint8_t> h_kh_ref(pool_bytes, 0), h_vh_ref(pool_bytes, 0);
-        std::vector<uint8_t> h_kh_new(pool_bytes, 0), h_vh_new(pool_bytes, 0);
+        // the host pool is pinned, mapped memory the kernel writes, as the engine's KV host mirror is; a pageable
+        // std::vector cannot be written from the GPU (an upstream test bug: the batch kernels write the host pool)
+        uint8_t *h_kh_ref = nullptr, *h_vh_ref = nullptr, *h_kh_new = nullptr, *h_vh_new = nullptr;
+        auto halloc = [&](uint8_t*& h, uint8_t*& d) {
+            ck(cudaHostAlloc(&h, pool_bytes, cudaHostAllocMapped), "host alloc");
+            std::memset(h, 0, pool_bytes);
+            ck(cudaHostGetDevicePointer(&d, h, 0), "host dev ptr");
+        };
+        uint8_t *dk_h_ref = nullptr, *dv_h_ref = nullptr, *dk_h_new = nullptr, *dv_h_new = nullptr;
+        halloc(h_kh_ref, dk_h_ref); halloc(h_vh_ref, dv_h_ref);
+        halloc(h_kh_new, dk_h_new); halloc(h_vh_new, dv_h_new);
         k::KvHostPools host_ref{}, host_new{}, stage_ref{}, stage_new{};
-        host_ref.k_q4 = h_kh_ref.data(); host_ref.v_q4 = h_vh_ref.data();
-        host_new.k_q4 = h_kh_new.data(); host_new.v_q4 = h_vh_new.data();
+        host_ref.k_q4 = dk_h_ref; host_ref.v_q4 = dv_h_ref;
+        host_new.k_q4 = dk_h_new; host_new.v_q4 = dv_h_new;
         stage_ref.k_q4 = d_ks_ref; stage_ref.v_q4 = d_vs_ref;
         stage_new.k_q4 = d_ks_new; stage_new.v_q4 = d_vs_new;
 
@@ -396,7 +405,8 @@ int main() {
         ck(cudaMemcpy(stg_v_new.data(), d_vs_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
 
         const bool eq_vram = vram_k_ref == vram_k_new && vram_v_ref == vram_v_new;
-        const bool eq_host = h_kh_ref == h_kh_new && h_vh_ref == h_vh_new;
+        const bool eq_host = std::memcmp(h_kh_ref, h_kh_new, pool_bytes) == 0 &&
+                             std::memcmp(h_vh_ref, h_vh_new, pool_bytes) == 0;
         const bool eq_stg = stg_k_ref == stg_k_new && stg_v_ref == stg_v_new;
         if (!eq_vram || !eq_host || !eq_stg) {
             std::fprintf(stderr, "FAIL: kv_append_fp4_bf16 differs from fwht256 + kv_append_q4 (vram=%d host=%d stage=%d)\n",
@@ -409,6 +419,8 @@ int main() {
                         (void*) d_k_new, (void*) d_v_new, (void*) d_ks_ref, (void*) d_vs_ref, (void*) d_ks_new,
                         (void*) d_vs_new})
             cudaFree(p);
+        for (void* p : {(void*) h_kh_ref, (void*) h_vh_ref, (void*) h_kh_new, (void*) h_vh_new})
+            cudaFreeHost(p);
     }
 
     cudaFree(d_src);
