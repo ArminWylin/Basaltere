@@ -9,7 +9,7 @@ The `v0.8.0` rebase already carries what the previous pass ported by hand (the b
 its `_text_kinds` twin, the grammar_spec shallow copy #2540, the token-cap tool-call drop, the fused int8 v2 prefill
 for 2048×512 and Q4_K/Q8_0/IQ4_XS, one-file packs at version 2) plus the Ada work (`qsa_select` on the indexer,
 `sm_86`/`sm_80` peer expert tiers, runtime acceptance of `sm_80+`). The `sm_86` delta below is re-applied on top of it
-(19 commits) and adds three things this pass:
+and adds three things this pass:
 
 - **Fused int8 v2 prompt kernels for the IQ3 pack.** `IQ3_XXS-opt-v4`'s down rows (`IQ3_S` for layers 0–23, `IQ4_XS`
   for 32–39, plus the i-quant 256-value blocks) join `v2_d_covered` in the fused int8 v2 kernel (`mma.sync.m16n8k32.s8`),
@@ -85,8 +85,9 @@ path, so the gate stays where upstream put it.
 
 ## Grammar on: 42 / 42 tool tasks with `grammar: true`
 
-`0.7.3`'s server holds every tool call and JSON answer to its schema by default (`grammar: on`). On Qwen's
-`<parameter=P>\nVALUE\n</parameter>` markup two things broke under it, in `ada/main` and in upstream v0.8.0 alike:
+`0.8.0`'s server holds every tool call and JSON answer to its schema by default (`grammar: on`); the base already has
+the bare-type-union fix (#2301 and `_text_kinds`), #2540 and the token-cap tool-call drop. On Qwen's
+`<parameter=P>\nVALUE\n</parameter>` markup two things still broke under it, in `ada/main` and in upstream v0.8.0 alike:
 
 - a raw string parameter could not hold a literal `</parameter>` (the free-text rule excluded the tag outright), so
   the model at temperature 1.0 wrote `</parameter >` instead of the text the user asked for;
@@ -96,9 +97,10 @@ path, so the gate stays where upstream put it.
 `ToolForm::free_text_end` (Qwen: the literal tag `</parameter>`) makes the free-text DFA exclude the tag only when the
 next non-whitespace byte is `<` (the next `<parameter=` or `</function>`, which the parser reads as the close); a tag
 at the start of the value is still rejected. `ToolForm::param_close_empty` (`</parameter>\n`) is the empty-value
-short close the parser already reads as empty. With those: 42/42 greedy, 42/42 seed 11, 42/42 seed 29 on both the IQ3
-pack and the stock `0.7` pack, `grammar: true`. `tool_choice: required` calls, `tool_choice: none` does not and
-reuses the prefix cache (`cache_n 31`).
+short close the parser already reads as empty. With those: 42/42 greedy, 42/42 seed 11, 42/42 seed 29 on the
+`0.7.3-ada.6` build of this branch (IQ3 and stock `0.7`), and on the `v0.8.0-ada.1` base 42/42 greedy, 42/42 seed 11,
+41/42 seed 29 (one sampled miss on `re-02`). `tool_choice: required` calls, `tool_choice: none` does not and reuses
+the prefix cache (`cache_n 31`).
 
 ## All 40 layers on the device-planned MoE tail
 
@@ -110,18 +112,20 @@ turns the "device-planned MoE tail is off" start warning off for every layer.
 
 | Preset | `kv` | `kv-resident` | `prefill` | `max-context` | Measured |
 | --- | --- | --- | --- | --- | --- |
-| Daily 262K | `int8` | 32768 | 8192 | 262144 | 36K T1 2,151 tok/s, 204K passkey ✓, PPL 7.1642 |
+| Daily 262K | `int8` | 32768 | 8192 | 262144 | 36K T1 2,815–2,828 tok/s, 64K back-to-back 2,842–2,980 tok/s, 204K passkey ✓, PPL 7.1861 (fused) |
 | Deep 524K | `int8` | 32768 | 8192 | 524288 | 503,249-token prompt: needle ✓, 799 tok/s prefill (630 s), 43 tok/s decode; follow-up reuses 491,520 tokens (18.5 s for the 11,750 fresh) |
 | Ultra 768K | `k8v4` | 24576 | 4096 | 786432 | 703,873-token prompt: needle ✓ `VIOLET-3317`, 250 tok/s prefill (2810 s), 43 tok/s decode; elastic KV ceiling **720,896** cells |
 
 The elastic KV grows in VRAM-backed pages; its ceiling is what the free VRAM above the reserve plus the expert cache's
 tail pays for. On this 6 GB card that is about **524K cells with `int8` KV, ~721K with `k8v4`, ~671K with `nvfp4`**
 (and ~360K with `k8v5`). A 1M (`1,048,576`) context therefore does **not** fit: the dense trunk holds ~4.2 GiB and the
-card cannot back a million cells. A config with `max-context: 1048576` still loads and caps the 1M cell count at its
-ceiling; a prompt above it is refused with `request exceeds the context window: … (elastic KV: N cells of KV …)`,
-never truncated. The RAM expert tier shrinks to make room for the KV stream (8.8 GiB at 262K, 6.4 GiB at 524K,
+card cannot back a million cells. A config with `max-context: 1048576` still loads (21.2 s in the `0.8.0-ada.1` probe,
+which answered a 20K-token prompt with `TEST-0001` at 1,893 tok/s prefill and 52.9 tok/s decode) and caps the 1M cell
+count at its ceiling; a prompt above it is refused with `request exceeds the context window: … (elastic KV: N cells of
+KV …)`, never truncated. The RAM expert tier shrinks to make room for the KV stream (8.8 GiB at 262K, 6.4 GiB at 524K,
 5.7 GiB at 768K), so long-context prefill slows (the expert overflow is read from the SSD per layer). Nothing is
-written to disk at any context.
+written to disk at any context. The 524K/768K rows were measured on the `0.7.3-ada.6` build of this branch; the
+`v0.8.0-ada.1` base keeps the same elastic-KV arithmetic (the daily 64K run and the 1M probe were re-run on it).
 
 ## `vision: dynamic` on 6 GB
 
@@ -148,31 +152,40 @@ turn names the colour (`Red`), a text follow-up carrying the image turn in its h
   back in 256 MiB chunks.
 - **`VirtualLock`** reports where it stopped and why (working-set minimum, then `VirtualLock`, with the quota note).
 - **No `BASALT_CPU_GOVERNOR` / `BASALT_POOL_SPIN_US`**: those were `0.5.7` experiments of the earlier fork, not part of
-  `0.7.3`. The pool is sized by `--pool-workers` / `--pool-affinity` (13 workers were picked automatically here; the
+  `0.8.0`. The pool is sized by `--pool-workers` / `--pool-affinity` (13 workers were picked automatically here; the
   configs pin 9).
 
 ## Numeric gates on this machine
 
 All three packs, IQ3_XXS-opt-v4 (`0.5.7`), NVFP4-sm86-v3 (`0.5.7`) and the stock `0.7` NVFP4, loaded read-only.
 Perplexity on the 8K slice A (`bench/v073_ppl.py` in the lab, `--kv int8 --kv-resident 32768 --prefill 8192 --spec 4
---resident-experts --resident-budget-gib 8.5`):
+--resident-experts`; the PPL runs used `resident-budget-gib 8.5`, the daily config now places 9.0 with
+`ram-reserve-mib 768`):
 
-| Pack | `v1.0` (`0.5.7`) | this build (`0.7.3`) |
+| Pack | `v1.0` (`0.5.7`) | `0.7.3-ada.6` build | `v2.0` (`v0.8.0-ada.1`) |
 | --- | --- | --- |
-| IQ3_XXS-opt-v4 | 7.17629729842113 | **7.164205071110862** |
-| NVFP4-sm86-v3 | 7.283962556783909 | **7.277620072276075** |
-| stock `0.7` NVFP4 | 7.31761098100538 | **7.355542922688627** |
+| IQ3_XXS-opt-v4 | 7.17629729842113 | **7.164205071110862** | **7.1861** fused / 7.1698 MMQ (6-domain mean 3.0753) |
+| NVFP4-sm86-v3 | 7.283962556783909 | **7.277620072276075** | **7.2582** |
+| stock `0.7` NVFP4 | 7.31761098100538 | **7.355542922688627** | **7.3405** |
 
 The PPL column moves with expert placement (the GPU rounds expert products differently from the CPU); the differences
-above are the size of that effect, and the `0.7` pack was verified to answer `4`, `Paris` and a fluent reply.
+above are the size of that effect, and the `0.7` pack was verified to answer `4`, `Paris` and a fluent reply. The
+`v0.8.0-ada.1` column uses the fused int8 v2 prompt kernels for IQ3 (fp32 accumulation differs from MMQ by ~1.6e-4 rel
+RMS per layer); `v20_io.py` reports 0.000 GiB written beside all three packs (the engine's own log only).
 
 ## What this port does not do
 
 - `DeepSeek-V4.1-Flash` (`deepseek41`) is not built for `sm_86`: its attention index uses thread-block clusters
   (`sm_90+`). `cmake/models.cmake` leaves it out of a below-`sm_90` build automatically.
-- `0.7.3`'s LM head of a `0.5.7` pack, `k8v4`/`k8v5` KV modes and the `npfp4` KV are upstream features that run on
-  `sm_86` where their kernels allow; the daily config stays on `kv int8` with `--kv-resident 32768`.
-- Linux is not exercised live by this pass; the arch port is host-side plus device code that has no platform branch.
+- `0.8.0`'s LM head of a `0.5.7` pack, `k8v4`/`k8v5` KV modes and the `npfp4` KV are upstream features that run on
+  `sm_86` where their kernels allow; the daily config stays on `kv int8` with `--kv-resident 32768`. `--kv k8v5` was
+  benchmarked once on the IQ3 pack (36K T1 2,295.7 tok/s vs 2,815–2,828 for `int8` + fused, T2 84.4, 4096 decode 80.0)
+  and not adopted (slower prefill).
+- Linux is not exercised live on the `0.8.0` base: the arch port is host-side plus device code with no platform
+  branch (`platform::enable_console_vt` is a no-op there), but every measurement above is from Windows.
+- Multi-GPU / peer GPUs (`gpu-mode peer`, the `sm_86`/`sm_80` expert tiers) are not tested here (one 6 GB card).
+- The other eight architectures compile and their CPU/parity tests run, but no live weights for them were loaded on
+  this card; video input needs FFmpeg shared libraries that are not shipped.
 
 ## Console and the daily memory floor (v0.8.0 notes)
 
@@ -187,4 +200,4 @@ above are the size of that effect, and the `0.7` pack was verified to answer `4`
   placed tier drops to 8.3 GiB and ~2,383 experts (3.1 GiB) spill to the SSD → 64K prefill 2,525–2,834 tok/s vs
   2,900+ when the tier is placed in full. The daily config now uses `ram-reserve-mib 768` + `resident-budget-gib 9.0`:
   floor 3.1 GiB, file-cache keep 0, placed 9.0 GiB, 2.1 GiB on SSD, 64K prefill 2,840–2,980 tok/s back-to-back
-  (fused int8 v2 fires on every run: `prompts experts on the v2 native kernels`).
+  (fused int8 v2 fires on every run: `prompt experts on the v2 native kernels`).

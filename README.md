@@ -17,7 +17,7 @@
 ## What Basaltere is
 
 Basalt runs one model on one NVIDIA GPU and spills what does not fit into system RAM and then onto the SSD. It targets
-Blackwell (`sm_120`) and Ada (`sm_89`); **Basaltere makes the same `0.7.3` engine build and run on `sm_86`** — RTX 3060 /
+Blackwell (`sm_120`) and Ada (`sm_89`); **Basaltere makes the same `0.8.0` engine build and run on `sm_86`** — RTX 3060 /
 3070 / 3080 / 3090 and the `sm_86` A-series cards — and then puts in the work a 6 GB / 24 GB machine actually needs.
 
 A model's attention and recurrent trunk, dense layers, KV cache, drafter and hottest routed experts stay in **VRAM**;
@@ -56,15 +56,17 @@ I/O`. The built-in server speaks both the **OpenAI** (`/v1/chat/completions`, `/
   below the link's stream-all threshold (4096 against 8192 here) the stream-all threshold follows the chunk, so the
   fused kernels actually run on 6 GB. 36K prompt: 2,158 → **2,815–2,828 tok/s** (`prefill_fused_iq_test`: v2 1.2–1.8×
   MMQ per layer, v2 vs MMQ rel RMS ~1.6e-4; 6-domain PPL 3.0753, slice A 7.1861).
-- **`grammar: true` works on Qwen tool calls.** `0.7.3` holds every tool call and JSON answer to its schema by default.
+- **`grammar: true` works on Qwen tool calls.** `0.8.0` holds every tool call and JSON answer to its schema by default;
+  the base already carries the bare-type-union fixes (#2301 and `_text_kinds`), #2540 and the token-cap tool-call drop.
   On the `<parameter=P>VALUE</parameter>` markup the free-text rule now lets a literal `</parameter>` inside a value
   through unless the next tag follows, and an empty value can take the short close (`<parameter=P>\n</parameter>`), so
-  all 42 machine-graded tool tasks pass greedy and at two seeds with grammar on (42/42/42 on the IQ3 pack and on the
-  stock `0.7` pack), and `tool_choice: none` reuses the prompt cache.
+  the 42 machine-graded tool tasks pass with grammar on (42/42 greedy, 42/42 seed 11, 41/42 seed 29 — one sampled miss
+  on `re-02`; 42/42/42 on the `0.7.3-ada.6` build of this branch), and `tool_choice: none` reuses the prompt cache.
 - **All 40 expert layers on the device-planned MoE tail.** The IQ3 pack's `IQ3_S` gate/up × `IQ4_XS` down layers
   (32–39) had no `DM_D_FMTS`/`DM_PAIRS` entry; adding them (parity bitwise equal) removes the unfused tail.
-- **Bring-your-own-name in the web UI.** The title, wordmark, version line, monitor view and share cards say Basaltere;
-  internal names (`basalt::`, `include/basalt/`, `BASALT_*`) are unchanged so the tree stays mergeable with upstream.
+- **Bring-your-own-name in the web UI.** The title, wordmark, version line, monitor view, share cards, Salty's prompt,
+  the OpenAPI / Swagger / ReDoc page titles and the mark's label say Basaltere; internal names (`basalt::`,
+  `include/basalt/`, `BASALT_*`) are unchanged so the tree stays mergeable with upstream.
 
 ---
 
@@ -77,19 +79,24 @@ I/O`. The built-in server speaks both the **OpenAI** (`/v1/chat/completions`, `/
 | GPU | **RTX 3060 Laptop, 6 GB** (`sm_86`, driver 616.56, CUDA 13.4) | any `sm_86` card: 3060 12 GB, 3070, 3080, 3090, `sm_86` A-series |
 | CPU | **i7-12700H** (6 P + 8 E, AVX2 — no AVX-512) | any x86-64 with AVX2; AVX-512 kernels used when present |
 | RAM | **24 GB DDR5** | 16 GB runs with a smaller `resident-budget-gib`; 32–64 GB keeps more of the pack off the SSD |
-| OS | **Windows 11 x64** | Windows 10 1903+ x64; Linux x64 with GCC 13+ and CUDA 13 (the `sm_86` arch port is platform code, untested live here) |
+| OS | **Windows 11 x64** | Windows 10 1903+ x64; Linux x64 with GCC 13+ and CUDA 13 (the `sm_86` port is host-side plus device code with no platform branch, but Linux is **not exercised live on the `0.8.0` base**) |
 | Storage | NVMe SSD | any; only cold experts are read from it |
 
 Everything above the verified column is *the same code against a different number*: the tiers size themselves from what
 the card and the RAM report. The example configs name 6 GB and 24 GB because that is the machine they were measured on.
 
+Not verified here (honest matrix): **Linux on the `0.8.0` base** (the `0.7.3-ada.6` build was compiled and tested on
+Windows only), **multi-GPU / peer GPUs** (`gpu-mode peer`, `sm_86`/`sm_80` expert tiers), **non-Qwen4 models** (they
+compile and their CPU/parity tests run; nobody has loaded live weights for them on this card), and **video** (needs
+FFmpeg shared libraries, not shipped).
+
 ### Model status
 
-`0.7.3` ships nine architectures. On a `sm_86` build:
+`0.8.0` ships nine architectures. On a `sm_86` build:
 
 | Model | Arch id | `sm_86` build | Run end-to-end |
 | --- | --- | --- | --- |
-| **Qwen4-35B-A3B** | `qwen4exp` | yes | **Yes — `IQ3_XXS` (shrunk) and stock `0.7` `NVFP4` packs, 262K context, `vision: dynamic`, PPL 7.1642** |
+| **Qwen4-35B-A3B** | `qwen4exp` | yes | **Yes — `IQ3_XXS` (shrunk) and stock `0.7` `NVFP4` packs, 262K context, `vision: dynamic`, PPL slice A 7.1861 (fused), 6-domain 3.0753** |
 | Qwen3.8-Flash-Next | `qwen4exp` | yes | no live weights here |
 | Qwen3.6-35B-A3B-MTP | `qwen35moe` | yes | no live weights here |
 | Qwen3.8-27B | `qwen35` | yes | no live weights here |
@@ -109,52 +116,57 @@ live weights — nobody has run them on this card.
 
 RTX 3060 Laptop **6 GB** · i7-12700H · **24 GB** DDR5 · Windows 11 · CUDA 13.4 · `Qwen4-35B-A3B IQ3_XXS` (15.6 GiB pack)
 · `--kv int8`, `--kv-resident 32768`, `--max-context 262144`, DFlash 2 `--spec 4`, `--vision dynamic`, `--resident-experts`
-with `resident-budget-gib 8.5`, `--pool-workers 9`, display awake.
+with `resident-budget-gib 9.0` and `ram-reserve-mib 768`, `--pool-workers 9`, display awake.
 
-| Metric | this build (`v2-0.8.0-sm86`, 0.7.3-ada.6 base) | `v1.0` (`0.5.7` build, same machine) |
+| Metric | this build (`v2-0.8.0-sm86`, `v0.8.0-ada.1` base) | `v1.0` (`0.5.7` build, same machine) |
 | --- | --- | --- |
-| Load (IQ3 daily) | **19.1 – 20.6 s** | 28.2 s |
+| Load (IQ3 daily) | **19.1 – 21.2 s** | 28.2 s |
 | Prefill (36K prompt) | **2,815 – 2,828 tok/s** | 2,263 tok/s |
-| Decode (128 tokens, `--spec 4`) | **66.0 – 67.8 tok/s** | 63.0 tok/s |
-| Decode, 36K prefix reused (T2) | **77.5 – 81.5 tok/s** | 70.5 tok/s |
-| Decode, 4096-token answer | **79.3 – 87.9 tok/s** | 76.4 tok/s |
-| Prefill, 64K passkey | **2,464 tok/s** ✓ | 2,290 tok/s ✓ |
-| Prefill, 96K passkey | **2,412 tok/s** ✓ | 2,240 tok/s ✓ |
-| Prefill, 204K passkey | **2,360 tok/s** ✓ | 2,116 tok/s ✓ |
-| Perplexity (8K slice A, IQ3) | **7.1698** | 7.1763 |
-| Perplexity (8K slice A, NVFP4 repack) | **7.2776** | 7.2840 |
-| Perplexity (8K slice A, stock `0.7` NVFP4) | **7.3555** | 7.3176 |
-| 42 machine-graded tasks (`grammar: true`) | **42/42 greedy, 42/42 seed 11, 42/42 seed 29** (IQ3 and stock `0.7`) | 42/42 (grammar off in `v1.0`) |
+| Decode (128 tokens, `--spec 4`) | **66.1 – 66.5 tok/s** | 63.0 tok/s |
+| Decode, 36K prefix reused (T2) | **88.9 tok/s** | 70.5 tok/s |
+| Decode, 4096-token answer | **83.0 – 84.2 tok/s** | 76.4 tok/s |
+| Prefill, 64K prompt (back-to-back, daily config) | **2,842 – 2,980 tok/s** ✓ (fresh server 2,978 – 2,980) | 2,290 tok/s ✓ |
+| Prefill, 64K / 96K / 204K passkeys (`0.7.3-ada.6` build of this branch) | 2,464 / 2,412 / 2,360 tok/s ✓ | 2,290 / 2,240 / 2,116 tok/s ✓ |
+| Perplexity (8K slice A, IQ3, fused kernels) | **7.1861** (MMQ path 7.1698) | 7.1763 |
+| Perplexity (8K slice A, NVFP4 repack) | **7.2582** | 7.2840 |
+| Perplexity (8K slice A, stock `0.7` NVFP4) | **7.3405** | 7.3176 |
+| Perplexity, 6-domain mean (IQ3, `kv int8`) | **3.0753** (gate ≤ 3.08) | — |
+| 42 machine-graded tasks (`grammar: true`) | **42/42 greedy, 42/42 seed 11, 41/42 seed 29** (one sampled miss on `re-02`) | 42/42 (grammar off in `v1.0`) |
 | 85 hard tasks (`bench/v3_tasks_hard.py`) | **80/85 greedy, 75/85 seed 11** (IQ3); **80/85, 77/85** (stock `0.7`); hard RE, executed coding, tool/schema stress, math, 64K–96K multi-hop | — |
-| Bytes the engine wrote to disk | **21 KiB of its own log; the pack is not touched** | 0 B |
+| Bytes the engine wrote to disk | **21 KiB of its own log; 0 B to any pack** | 0 B |
 | Teardown | **0 MiB VRAM**, no process left behind | — |
 
-The measured noise band on this box is ±2–3 % prefill and ±5–8 % decode. 36K prefill is ~24 % faster than `v1.0`
-(fused int8 v2 kernels), long-context prefill 5–11 % faster, decode 5–10 % faster, load ~32 % faster. The PPL column moves with expert placement (the GPU rounds expert
-products differently from the CPU), which is the size of the two-sided differences above.
+The measured noise band on this box is ±2–3 % prefill and ±5–8 % decode; the GPU settles at 70–74 °C after 2–3
+back-to-back 64K runs (−3–4 % on the tail). 36K prefill is ~24 % faster than `v1.0` (fused int8 v2 kernels: 2,158 without
+them on this build), 64K prefill ~2,975 on a fresh server, decode 8–26 % faster, load ~32 % faster. The PPL column moves
+with expert placement (the GPU rounds expert products differently from the CPU), which is the size of the two-sided
+differences above.
 
 ### Long context on 6 GB + 24 GB
 
 | Preset | `kv` | `kv-resident` | `prefill` | `max-context` | Measured |
 | --- | --- | --- | --- | --- | --- |
-| Daily (`basalt_config-v080-iq3-daily-262k.json`) | `int8` | 32768 | 8192 | 262144 | 36K T1 2,151 tok/s; 64K/96K/204K passkeys ✓ |
+| Daily (`basalt_config-v080-iq3-daily-262k.json`) | `int8` | 32768 | 8192 | 262144 | 36K T1 2,815–2,828 tok/s; 64K back-to-back 2,842–2,980 tok/s ✓; 204K passkey ✓ |
 | Deep 524K (`basalt_config-v080-iq3-524k.json`) | `int8` | 32768 | 8192 | 524288 | **503,249-token prompt ✓ `AMBER-5521`**, 799 tok/s prefill (630 s), 43.3 tok/s decode, load 20.7 s; follow-up reuses 491,520 tokens (11,750 fresh in 18.5 s) |
 | Ultra 768K (`basalt_config-v080-iq3-768k.json`) | `k8v4` | 24576 | 4096 | 786432 | **703,873-token prompt ✓ `VIOLET-3317`**, 250 tok/s prefill (2810 s), 43.3 tok/s decode, load 14.6 s; elastic KV ceiling **720,896 cells** |
 
 The elastic KV cache grows in VRAM-backed pages and its ceiling is set by the free VRAM above the reserve plus the
 expert cache's tail: about **524K cells with `int8` KV, ~721K with `k8v4`, ~671K with `nvfp4`** on this 6 GB card. That
 is the hard wall for **1M (1,048,576)**: the model's dense trunk takes ~4.2 GiB and the card cannot back 1M cells, so a
-1M config loads and is refused above the ~720K-cell ceiling with a clear error (requests are never truncated). Long
-context trades the expert RAM tier for the KV cache (8.8 GiB at 262K → 6.4 GiB at 524K → 5.7 GiB at 768K), so prefill
-slows (the expert overflow is read from the SSD); nothing is written to disk at any context.
+1M config loads (21.2 s in the probe) and serves below the ceiling, and a prompt above the ~720K-cell ceiling is refused
+with a clear error (requests are never truncated). The Deep 524K and Ultra 768K rows were measured on the `0.7.3-ada.6`
+build of this branch; `v0.8.0-ada.1` keeps the same elastic-KV arithmetic (the daily 64K run and the 1M probe were
+re-run on `0.8.0-ada.1`). Long context trades the expert RAM tier for the KV cache (8.8 GiB at 262K → 6.4 GiB at 524K
+→ 5.7 GiB at 768K), so prefill slows (the expert overflow is read from the SSD); nothing is written to disk at any
+context.
 
 ### Model status of the three packs on this box
 
 | Pack | Loads | PPL (slice A) | Notes |
 | --- | --- | --- | --- |
-| `Qwen4-35B-A3B-UD-IQ3_XXS-opt-v4.basalt` (`0.5.7`) | yes | 7.1642 / 7.1861 fused | daily driver; all 40 layers on the device-planned MoE tail (`IQ3_S gu × IQ4_XS down` included), fused int8 v2 prompt kernels |
-| `Qwen4-35B-A3B-NVFP4-sm86-v3.basalt` (`0.5.7`) | yes | 7.2776 | uses the device-planned tail |
-| `Qwen4-35B-A3B-NVFP4.basalt` (stock `0.7`) | yes | 7.3555 | `hc_fp8` decoded to `hc8` in RAM, `dense_i8` + bit-plane `head_i8` native, **0 B written** |
+| `Qwen4-35B-A3B-UD-IQ3_XXS-opt-v4.basalt` (`0.5.7`) | yes | 7.1861 fused (7.1698 MMQ) | daily driver; all 40 layers on the device-planned MoE tail (`IQ3_S gu × IQ4_XS down` included), fused int8 v2 prompt kernels |
+| `Qwen4-35B-A3B-NVFP4-sm86-v3.basalt` (`0.5.7`) | yes | 7.2582 | uses the device-planned tail |
+| `Qwen4-35B-A3B-NVFP4.basalt` (stock `0.7`) | yes | 7.3405 | `hc_fp8` decoded to `hc8` in RAM, `dense_i8` + bit-plane `head_i8` native, **0 B written** |
 
 ---
 
@@ -180,7 +192,9 @@ ctest --test-dir build-sm86 -L cpu -j 8 --output-on-failure
 ```
 
 The Visual Studio generator works too (`-G "Visual Studio 17 2022"`, then `cmake --build build-sm86 --config Release`).
-Replace `86` with `89`, `120` or `121` for Ada or Blackwell — the configure accepts those four and nothing else.
+Replace `86` with `89`, `120` or `121` for Ada or Blackwell — the configure accepts those four and nothing else. Leave
+out `-DBASALT_MODELS` (or pass `all`) and `cmake/models.cmake` leaves `deepseek41` out of a below-`sm_90` build with a
+status note (its attention index needs thread-block clusters); the rest of the model list builds.
 
 > **`.cu` files and a changed header.** MSBuild's CUDA integration does not track header dependencies for `.cu` sources,
 > so after you edit a `.cuh` a Visual Studio build can keep a stale object. Touch the affected `.cu` files, or build with
@@ -202,7 +216,7 @@ Executables land in `bin/`, whatever the generator:
 | `basalt` / `basalt.exe` | the engine: `serve`, one-shot generation, `doctor`, `--list-flags` |
 | `basalt-vision` | the image-encoder sidecar (`--vision-external`) |
 | `basalt-bench` | the benchmark driver (reads `data/bench`) |
-| `basalt-probe` | rate and shape probing |
+| `basalt-device` | host-to-device timer the bench uses (`basalt-probe` was removed in `0.8.0`) |
 
 The binary is still **`basalt.exe` / `basalt`** — internal names (`basalt::`, `include/basalt/`, `BASALT_*`) are kept so
 the tree stays mergeable with upstream. `basalt serve --config FILE` is the entry point.
@@ -256,13 +270,22 @@ the tree stays mergeable with upstream. `basalt serve --config FILE` is the entr
 The server prints `ready http://127.0.0.1:8080/v1` before the model loads; the web UI is that URL, the request monitor
 is under **Requests**, and `/v1` is the OpenAI/Anthropic API.
 
+**Runtime libraries (exact PE imports).** `basalt.exe` links the CUDA runtime statically and imports only
+`KERNEL32.dll`, `ADVAPI32.dll`, `dxgi.dll`, the MSVC runtime (`MSVCP140.dll`, `MSVCP140_ATOMIC_WAIT.dll`,
+`VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`) and the Universal CRT (`api-ms-win-crt-*`). `basalt-vision.exe`,
+`basalt-device.exe` and `basalt-bench.exe` import the same set without `dxgi.dll`. At run time the engine loads
+`nvcuda.dll` (the **NVIDIA display driver**, CUDA 13 capable) and cuBLAS (`cublas64_13.dll` and `cublasLt64_13.dll`,
+from the **CUDA 13 runtime**, beside the executable or on `PATH`) — `basalt doctor` names whatever is missing. Install
+the **Visual C++ 2015–2022 x64 Redistributable** and a CUDA 13 runtime; video input optionally uses FFmpeg's
+`avformat-*.dll` if present.
+
 Notes that cost time on a 6 GB card:
 
 - **`eos-ids: 248046`** — these packs end a turn on `<|im_end|>`; `0.7.3`'s default list also has `<|endoftext|>`
   (248044), which cuts long thinking short.
 - **`resident-budget-gib`** is clamped at load to what the machine can spare; read the `placed ram …` line.
-- **`.gitignore`** covers `basalt_config*.json`, `*.bat`, `models/`, `profiles/`, `build*/`, `dist/`, `*.exe`, `*.bak`,
-  `*.log` — a config belongs to the machine, not to the repository.
+- **`.gitignore`** covers `basalt_config*.json`, `*.bat`, `models/`, `profiles/`, `build*/`, `dist/`, `*.exe`,
+  `*.dll`, `*.basalt`, `*.gguf`, `*.bak`, `*.log` — a config belongs to the machine, not to the repository.
 - **`grammar: true`** is the server default and is kept on; the tool-head tests pass 42/42 with it. `checkpoint-pool-mib:
   512` keeps the 32768-token periodic checkpoint alive for follow-up requests (`256` holds only three checkpoints and
   the root pin evicts it).
@@ -273,6 +296,9 @@ Notes that cost time on a 6 GB card:
   64K prefill 2,842–2,980 tok/s back-to-back.
 - **`cmd.exe` colours**: `basalt.exe` turns on `ENABLE_VIRTUAL_TERMINAL_PROCESSING` for stdout/stderr at startup (the
   Python server inherits it); `serve/util/console.py` falls back to plain text when a console refuses VT.
+- **`--suffix-draft` stays on** (default 3): on a code-repetition prompt it gave **102.0 tok/s** vs 70.2 with it off
+  (158/158 drafts accepted), and 76.3 vs 67.1 tok/s on the reused 36K prefix — that measurement is from the
+  `0.7.3-ada.6` build of this branch; the 88.9 tok/s T2 above already includes it.
 - Long-context presets (`basalt_config-v080-iq3-524k.json`, `-768k.json`) live beside the daily config in the lab
   vault; `docs/ampere-sm86.md` explains the KV ceiling and why 1M does not fit 6 GB of VRAM.
 
@@ -280,7 +306,7 @@ Notes that cost time on a 6 GB card:
 
 ## Documentation
 
-- **This fork:** [Ampere `sm_86` on 0.7.3](docs/ampere-sm86.md)
+- **This fork:** [Ampere `sm_86` on 0.8.0](docs/ampere-sm86.md)
 - **Run it:** [running](docs/running.md), [configuration](docs/configuration/index.md), [examples](docs/configuration/examples.md), [models & router](docs/configuration/models.md), [sampling](docs/configuration/sampling.md), [GPUs](docs/configuration/gpus.md), [adaptive tier](docs/configuration/adaptive.md)
 - **Models & pack format:** [models](docs/models/index.md), [the `.basalt` file](docs/model-file.md), [precision & quality](docs/precision/index.md)
 - **Build it:** [building](docs/building.md), [platforms](docs/platforms.md), [architecture](docs/architecture/), [contributing](CONTRIBUTING.md)
@@ -292,10 +318,10 @@ Notes that cost time on a 6 GB card:
 Basaltere is a fork and owes nearly all of its code to the projects below. `LICENSE` and `THIRD_PARTY_LICENSES` ship with
 it; [CREDITS.md](CREDITS.md) lists every one with its licence.
 
-- **[Basalt](https://github.com/jesdga95/basalt)** by jesdga95 and contributors — the engine. Basaltere's `0.7.3` base,
+- **[Basalt](https://github.com/jesdga95/basalt)** by jesdga95 and contributors — the engine. Basaltere's `0.8.0` base,
   its design and most of every file.
-- **[Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada)** by KurrynDev13 — the `0.7.3-ada.5` line this fork builds
-  directly on: its Ada port, the hybrid MoE, DFlash 2, QSA and elastic-KV work.
+- **[Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada)** by KurrynDev13 — the `v0.8.0-ada.1` line this fork builds
+  directly on: its Ada port, the hybrid MoE, DFlash 2, QSA, elastic-KV and `qsa_select` work.
 - **[Strata](https://github.com/Niko1221/Strata)** (MIT), **[Infernix](https://github.com/Wallawalla47/Infernix)**
   (Apache-2.0), **[ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)** (MIT), **[NInfer](https://github.com/Neroued/ninfer)** —
   quant formats, CPU dot products and MMQ, see [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).

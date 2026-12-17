@@ -7,13 +7,15 @@ The full licence texts are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES); the 
 
 | Project | Author | Licence | What is here from it |
 | --- | --- | --- | --- |
-| [Basalt](https://github.com/jesdga95/basalt) | jesdga95 and contributors | MIT | The engine, in full: the `0.7.3` line that this fork started from, its loader, expert tiers, kernels, server and documentation. `LICENSE` is Basalt's. |
+| [Basalt](https://github.com/jesdga95/basalt) | jesdga95 and contributors | MIT | The engine, in full: the `0.8.0` line (`v0.8.0`) this fork is built on, its loader, expert tiers, kernels, server and documentation. `LICENSE` is Basalt's. |
 | [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) | KurrynDev13 | MIT (inherited) | The `0.8.0-ada.1` line this fork builds on: the Ada (`sm_89`) port, the hybrid MoE, DFlash 2 drafting, QSA decode/segment attention, elastic KV with `kv-resident`, resident RAM tiers, and the start-log/WebUI work. Most of what makes a 35B-A3B model run on a consumer card is this project. |
 | Basalt-Ampere / Basalt-RTX40 | dunkman, FahadAlAlawi | MIT (inherited) | Prior art for running this engine below Blackwell, and the review notes this fork's deferred-commit and split-GPU audit came from. |
 
-Basaltere's own contribution on this line is the `sm_86` port of `0.7.3`, the in-RAM `hc_fp8` → `hc8` reader for a
-stock `0.7` pack, the 6 GB vision / Windows hardening, the Qwen grammar fixes that let `grammar: true` pass the tool
-suite, the `IQ4_XS` down projection in the device-planned MoE tail, and the 524K/768K long-context presets described
+Basaltere's own contribution on this line is the `sm_86` port of `0.8.0`, the fused int8 v2 prompt kernels for the
+IQ3 pack (`IQ3_S`/`IQ4_XS` down rows, +30 % 36K prefill), the in-RAM `hc_fp8` → `hc8` reader for a stock `0.7` pack,
+the 6 GB vision / Windows hardening (including the `cmd.exe` VT colour fix and the RAM-floor tuning of the daily
+config), the Qwen grammar fixes that let `grammar: true` pass the tool suite, the `IQ4_XS` down projection in the
+device-planned MoE tail, the `deepseek41` cmake skip below `sm_90`, and the 524K/768K long-context presets described
 in [docs/ampere-sm86.md](docs/ampere-sm86.md).
 
 ## Vendored and derived code
