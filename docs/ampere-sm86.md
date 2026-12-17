@@ -3,7 +3,7 @@
 Basalt-Ada `v0.8.0-ada.1` (`d55dc5a0b`, the `0.8.0` line of `jesdga95/basalt` with the Ada port rebased onto it) targets
 Ada (`sm_89`) and Blackwell (`sm_120` / `sm_121`). Basaltere makes the same tree build and run on `sm_86` — the
 RTX 3060 / 3070 / 3080 / 3090 and the `sm_86` A-series — measured on an RTX 3060 Laptop with 6 GB of VRAM and 24 GB of
-RAM, on Windows 11 with CUDA 13.4.
+RAM, on Windows 11 and on Linux x64 (CachyOS, kernel 7.3, GCC 16.2), both with CUDA 13.4.
 
 The `v0.8.0` rebase already carries what the previous pass ported by hand (the bare-type-union grammar fix #2301 and
 its `_text_kinds` twin, the grammar_spec shallow copy #2540, the token-cap tool-call drop, the fused int8 v2 prefill
@@ -283,8 +283,56 @@ cmake --build build-sm86 -j
 - Binaries land in `bin/`: `basalt` / `basalt.exe` (serve, generate, bench, doctor), `basalt-vision` (image-encoder
   sidecar), `basalt-bench` (benchmark driver), `basalt-device` (host-to-device timer); `basalt-probe` was removed in
   `0.8.0`.
-- Linux builds with the same commands without `-G Ninja` (or with it if installed) and GCC 13+; not exercised live on
-  the `0.8.0` base by this pass.
+- Linux x64 builds with the same commands (`-G Ninja`, GCC 13+; verified with GCC 16.2, kernel 7.3, CUDA 13.4) and is
+  verified live on the same packs: see [Linux x64 verification](#linux-x64-verification) for the suite results,
+  `ntfs3` `O_DIRECT` note and the Linux `vram-reserve-mib: 128` setting.
+
+## Linux x64 verification
+
+The same hardware and packs on **CachyOS Linux** (kernel 7.3.3, GCC 16.2.1, CUDA 13.4.92, driver 595.44.15, CMake
+4.4.5, Ninja 1.13.2), with the packs on a Windows NTFS volume mounted through the kernel **`ntfs3`** driver:
+
+| Check | Result |
+| --- | --- |
+| Configure / build | `-DCMAKE_CUDA_ARCHITECTURES=86 -DBUILD_TESTING=ON` (no `-DBASALT_MODELS`); `deepseek41` left out with a status note, 8 models, 1,485 build steps, 0 warnings |
+| Cubins | `cuobjdump --list-elf`: `basalt` 165/165 `sm_86`, `basalt-vision` 2/2, `basalt-device` 1/1 |
+| CTest `cpu` | 191/192 passed, 1 skipped (`inkling2_tokenizer_test`) |
+| Targeted `sm_86` GPU parity | 16/16 passed, plus `dec_moe_peer_tile_parity` |
+| `serve/tests` | 2383 passed, 20 skipped, 5362 subtests passed; `test_web_shell.cjs` passed; POSIX lifeline (`SIGKILL`, `setpgid`/`PR_SET_PDEATHSIG`) passes |
+| `O_DIRECT` on `ntfs3` | aligned 4 KiB reads work; engine logs `9.66 GB read in the start's pass (unbuffered)` |
+| IQ3 live (`vram-reserve-mib: 128`) | load 6.2 s; 36K prefill 2,461.8 tok/s; 64K prefill 2,459.4 tok/s; decode 66.8 tok/s; `2+2 → 4`; tools (`anyOf`, literal `</parameter>`, `required`/`none`); `vision: dynamic` `red → OK` |
+| Stock `0.7` NVFP4 live | load 6.4 s; `2+2 → 4`; `hc8` decoded from `hc_fp8` in RAM (`nothing written`); 0 B pack writes |
+| Pack / teardown | size and mtime unchanged on all packs and the profile, no directory changes; only `~/.cache/basalt/<id>/engine.log` written; 13 MiB VRAM at rest after SIGINT |
+
+Linux build and test notes:
+
+- Configure picks `.venv/bin/python` for the converter tests through the documented override
+  `-DIQ_FIXTURE_PYTHON="$PWD/.venv/bin/python"`: the configure-time probe checks only `numpy` and can pick a system
+  Python that has `numpy` but not `regex` when `.venv` is created after configure.
+- `pdl_order` is registered only at `sm_90+` (below that `pdl_wait()` compiles to nothing, so there is no `ACQBULK`
+  SASS to audit); the vision tests need the tracked `assets/basalt-lockup-light.png` fixture.
+- `ntfs3` supports `O_DIRECT` on aligned reads, so `--ple-io direct` runs without the buffered fallback. The packs are
+  read only: the engine writes 0 B to them and creates no conversion cache; its log goes to `~/.cache/basalt/<id>/`.
+
+### `vram-reserve-mib: 128` on a 6 GB Linux card
+
+With the Windows daily config (`vram-reserve-mib: 256`) this box measured 1,709–1,849 tok/s on 36K/64K prompts and
+55.5–63.8 tok/s decode. The engine log shows why:
+
+- Startup picks `prompt chunk 8192 -> 4096 tokens` and `init_prompt()` lowers the link's `stream_all_min` from 8192 to
+  4096, because the fused INT8 prompt kernels need the stream-all ring.
+- The first request's elastic-KV growth (49,144 cells, +48 MiB) shrinks the expert cache `1,551 -> 1,486–1,489` slots.
+  A 4096-token chunk needs 1.75 GiB (about 1,391 slots) plus the 128-slot keep (`~1,519` slots), so the cache misses by
+  about 30 slots (~40 MiB) and `relend()` silently halves the live chunk to 2048 — below the 4096 threshold. Chunks then
+  run the 2048-token MMQ + CPU-pool path instead of the fused stream-all path.
+- Forcing `prefill: 2048` instead (which lowers the threshold to 2048 and keeps the fused path) is slower still, 1,596
+  tok/s, because the stream-all path moves all 11.2 GiB of non-VRAM experts over the 13 GB/s link per chunk.
+- With **`vram-reserve-mib: 128`** (the Linux floor) the cache is 1,650 slots at start and 1,583 after KV growth, so
+  4096 fits and chunks stay on the fused path: **2,351–2,462 tok/s** on 36K/64K and **66.8 tok/s** decode.
+
+The remaining 13–17% prefill gap to the Windows table is the GPU power limit: on Linux the fused prefill run sits at
+~99 W and 1.45–1.7 GHz, while the Windows numbers carry a memory OC and Dynamic Boost. Short decode matches (66.8 vs
+66.1–66.5 tok/s). PCIe is Gen 4 x8 with a 13.0 GB/s host-to-device probe on both systems.
 
 ## What this port does not do
 
@@ -294,8 +342,10 @@ cmake --build build-sm86 -j
   `sm_86` where their kernels allow; the daily config stays on `kv int8` with `--kv-resident 32768`. `--kv k8v5` was
   benchmarked once on the IQ3 pack (36K T1 2,295.7 tok/s vs 2,815–2,828 for `int8` + fused, T2 84.4, 4096 decode 80.0)
   and not adopted (slower prefill).
-- Linux is not exercised live on the `0.8.0` base: the arch port is host-side plus device code with no platform
-  branch (`platform::enable_console_vt` is a no-op there), but every measurement above is from Windows.
+- Linux is exercised live on the `0.8.0` base (see [Linux x64 verification](#linux-x64-verification)); the benchmark
+  tables above are from Windows. Linux short decode matches Windows (66.8 vs 66.1–66.5 tok/s); Linux prefill is 13–17%
+  lower, consistent with the GPU's ~99 W / 1.45–1.7 GHz power limit there against memory OC and Dynamic Boost on
+  Windows.
 - Multi-GPU / peer GPUs (`gpu-mode peer`, the `sm_86`/`sm_80` expert tiers) are not tested here (one 6 GB card).
 - The other eight architectures compile and their CPU/parity tests run, but no live weights for them were loaded on
   this card; video input needs FFmpeg shared libraries that are not shipped.

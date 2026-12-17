@@ -78,7 +78,7 @@ uv sync
 
 - `-DCMAKE_CUDA_ARCHITECTURES=86` selects `sm_86` (the configure accepts `86`, `89`, `120`, `121`).
 - Leave out `-DBASALT_MODELS` (or pass `all`) and `DeepSeek-V4.1-Flash` (`deepseek41`) is left out of a below-`sm_90` build automatically — its attention index needs thread-block clusters; the other eight architectures build. `-DBASALT_MODELS=qwen4exp` builds only Qwen4.
-- Linux uses the same commands without `-G Ninja` (or with it, if installed) and GCC 13+.
+- Linux x64 uses the same commands (`-G Ninja`, GCC 13+); see [Linux x64 verification](docs/ampere-sm86.md#linux-x64-verification) for the test setup (`-DIQ_FIXTURE_PYTHON`) and `ntfs3` `O_DIRECT` notes.
 - With the Visual Studio generator, MSBuild does not track `.cuh` dependencies for `.cu` sources: after a header edit touch the affected `.cu` files or build with `--clean-first` (Ninja tracks them).
 
 Executables land in `bin/`: `basalt.exe` (engine: `serve`, one-shot generation, `doctor`, `--list-flags`), `basalt-vision.exe` (image-encoder sidecar), `basalt-bench.exe` (benchmark driver) and `basalt-device.exe` (host-to-device timer). Internal names (`basalt::`, `include/basalt/`, `BASALT_*`) are kept so the tree stays mergeable with upstream.
@@ -122,6 +122,7 @@ Sizing notes:
 - **12–24 GB VRAM cards:** leave `resident-budget-gib` unset (auto-sized to what fits) or cap it at 12–20, raise `ram-reserve-mib` to 1024–2048, and raise `kv-resident` (e.g. 65536+) or `max-context` (524288 / 786432) as VRAM allows. More VRAM means more experts in VRAM and fewer on the SSD.
 - **Long context on small cards:** `kv-resident` is the number of KV cells per streaming layer kept in VRAM (the rest streams from pinned RAM). Lower it (e.g. `24576` with `kv: k8v4`, `prefill: 4096`) for ~700K-class contexts; `max-context: 1048576` loads and caps at the VRAM elastic-KV ceiling, refusing longer prompts rather than truncating.
 - `grammar: true`, `eos-ids: 248046`, `checkpoint-pool-mib: 512` and `adapt-swaps: 12` are the values validated for the Qwen4 packs.
+- **Linux 6 GB setups:** keep `vram-reserve-mib: 128` in the daily config; with `256` the expert cache can fall just short of the 4096-token prompt chunk after the first request and prefill loses the fused path (see [Linux x64 verification](docs/ampere-sm86.md#linux-x64-verification)).
 
 ### Test it
 
@@ -141,7 +142,9 @@ Invoke-RestMethod http://127.0.0.1:8080/v1/chat/completions -Method Post -Conten
 
 ## Support Matrix & Benchmarks
 
-Verified end-to-end on **Windows 11 x64** with an **RTX 3060 Laptop 6 GB + i7-12700H + 24 GB RAM** using **Qwen4-35B-A3B** (`IQ3_XXS` and stock `0.7` `NVFP4` packs, up to `524K` and `~700K` context): `2+2 → 4`, `vision: dynamic` (red image → `red`, follow-up → `OK` with cached image turn), grammar-constrained tool calls, and **0 B written** to all three test packs. The other eight `0.8.0` architectures (except `deepseek41`, skipped below `sm_90`) compile cleanly and are untested on live weights here; Linux on the `0.8.0` base and multi-GPU are untested.
+Verified end-to-end on **Windows 11 x64** and **Linux x64** (CachyOS, kernel 7.3, GCC 16.2, CUDA 13.4; packs on `ntfs3` with `--ple-io direct`) with an **RTX 3060 Laptop 6 GB + i7-12700H + 24 GB RAM** using **Qwen4-35B-A3B** (`IQ3_XXS` and stock `0.7` `NVFP4` packs, up to `524K` and `~700K` context): `2+2 → 4`, `vision: dynamic` (red image → `red`, follow-up → `OK` with cached image turn), grammar-constrained tool calls, and **0 B written** to all three test packs. The other eight `0.8.0` architectures (except `deepseek41`, skipped below `sm_90`) compile cleanly and are untested on live weights here; multi-GPU is untested.
+
+On Linux the verified daily configuration keeps `vram-reserve-mib: 128`: 36K/64K prefill **2,351–2,462 tok/s**, short decode **66.8 tok/s**, 0 B pack writes. Build, `O_DIRECT`, suite and tuning details: [docs/ampere-sm86.md](docs/ampere-sm86.md#linux-x64-verification).
 
 Reference machine for the numbers: Windows 11 x64 · RTX 3060 Laptop **6 GB** (`sm_86`) · i7-12700H · 24 GB DDR5 · NVMe · CUDA 13.4 · `Qwen4-35B-A3B IQ3_XXS` (daily config above).
 
