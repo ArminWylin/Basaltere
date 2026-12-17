@@ -23,7 +23,8 @@ and adds three things this pass:
 - `prefill/moe_mxfp8.cu`: the `< 89` branch stubs `quantize_rows` and `swiglu_clamped_quantize` (v0.8.0's
   `moe_mmq.cu` calls them without an arch guard; a non-Ada build failed to link).
 
-This document says what changed and why. It is the long form of the README's "What this fork adds".
+This document says what changed and why. It is the long form of the README's "What Basaltere Adds Over Basalt-Ada",
+with the full benchmark tables, task results, PPL measurements and hardware notes.
 
 ## One build, one architecture
 
@@ -157,7 +158,9 @@ turn names the colour (`Red`), a text follow-up carrying the image turn in its h
 
 ## Numeric gates on this machine
 
-All three packs, IQ3_XXS-opt-v4 (`0.5.7`), NVFP4-sm86-v3 (`0.5.7`) and the stock `0.7` NVFP4, loaded read-only.
+All three packs were exercised read-only: IQ3_XXS-opt-v4 (`0.5.7`, daily driver; all 40 layers on the device-planned
+MoE tail, fused int8 v2 prompt kernels), NVFP4-sm86-v3 (`0.5.7`, uses the device-planned tail), and the stock `0.7`
+NVFP4 (`hc_fp8` decoded to `hc8` in RAM, `dense_i8` + bit-plane `head_i8` native, **0 B written**).
 Perplexity on the 8K slice A (`bench/v073_ppl.py` in the lab, `--kv int8 --kv-resident 32768 --prefill 8192 --spec 4
 --resident-experts`; the PPL runs used `resident-budget-gib 8.5`, the daily config now places 9.0 with
 `ram-reserve-mib 768`):
@@ -172,6 +175,116 @@ The PPL column moves with expert placement (the GPU rounds expert products diffe
 above are the size of that effect, and the `0.7` pack was verified to answer `4`, `Paris` and a fluent reply. The
 `v0.8.0-ada.1` column uses the fused int8 v2 prompt kernels for IQ3 (fp32 accumulation differs from MMQ by ~1.6e-4 rel
 RMS per layer); `v20_io.py` reports 0.000 GiB written beside all three packs (the engine's own log only).
+
+## Supported models
+
+`0.8.0` ships nine built-in architectures. On a `sm_86` build:
+
+| Model | Arch id | `sm_86` build | Run end-to-end |
+| --- | --- | --- | --- |
+| **Qwen4-35B-A3B** | `qwen4exp` | yes | **Yes — `IQ3_XXS` (shrunk) and stock `0.7` `NVFP4` packs, 262K context, `vision: dynamic`, PPL slice A 7.1861 (fused), 6-domain 3.0753** |
+| Qwen3.8-Flash-Next | `qwen4exp` | yes | no live weights here |
+| Qwen3.6-35B-A3B-MTP | `qwen35moe` | yes | no live weights here |
+| Qwen3.8-27B | `qwen35` | yes | no live weights here |
+| Inkling 2 Mini | `inkling2` | yes | no live weights here |
+| Hy4-flash | `hy4flash` | yes (L2 bulk prefetch gated off below `sm_90`) | no live weights here |
+| ERNIE-5.5-Flash | `ernie55` | yes | no live weights here |
+| Gemma 4 | `gemma4` | yes | no live weights here |
+| GLM-5.3-Flash | `glm5next` | yes | no live weights here |
+| DeepSeek-V4.1-Flash | `deepseek41` | **not built** — its attention index uses thread-block clusters (`sm_90+`); `cmake/models.cmake` leaves it out of a below-`sm_90` build with a status note | — |
+
+The rows other than Qwen4-35B-A3B are *compile-checked*: they build and their unit/parity tests run, but nobody has
+loaded live weights for them on this card.
+
+## Reference benchmarks (v2.0 vs v1.0)
+
+Reference machine: RTX 3060 Laptop **6 GB** (`sm_86`), i7-12700H, **24 GB DDR5**, Windows 11 x64, CUDA 13.4, NVMe.
+Pack: `Qwen4-35B-A3B-UD-IQ3_XXS-opt-v4.basalt` (15.6 GiB), `kv int8`, `kv-resident 32768`, `max-context 262144`,
+DFlash 2 `spec 4`, `vision: dynamic`, resident experts with `resident-budget-gib 9.0` and `ram-reserve-mib 768`,
+`pool-workers 9`, display awake.
+
+| Metric | `v2.0` (`v0.8.0-ada.1` base) | `v1.0` (`0.5.7` build, same machine) |
+| --- | --- | --- |
+| Load (IQ3 daily) | **19.1 – 21.2 s** | 28.2 s |
+| Prefill (36K prompt) | **2,815 – 2,828 tok/s** | 2,263 tok/s |
+| Decode (128 tokens, `--spec 4`) | **66.1 – 66.5 tok/s** | 63.0 tok/s |
+| Decode, 36K prefix reused (T2) | **88.9 tok/s** | 70.5 tok/s |
+| Decode, 4096-token answer | **83.0 – 84.2 tok/s** | 76.4 tok/s |
+| Prefill, 64K prompt (back-to-back, daily config) | **2,842 – 2,980 tok/s** ✓ (fresh server 2,978 – 2,980) | 2,290 tok/s ✓ |
+| Prefill, 64K / 96K / 204K passkeys (`0.7.3-ada.6` build of this branch) | 2,464 / 2,412 / 2,360 tok/s ✓ | 2,290 / 2,240 / 2,116 tok/s ✓ |
+| Perplexity (8K slice A, IQ3, fused kernels) | **7.1861** (MMQ path 7.1698) | 7.1763 |
+| Perplexity (8K slice A, NVFP4 repack) | **7.2582** | 7.2840 |
+| Perplexity (8K slice A, stock `0.7` NVFP4) | **7.3405** | 7.3176 |
+| Perplexity, 6-domain mean (IQ3, `kv int8`) | **3.0753** (gate ≤ 3.08) | — |
+| 42 machine-graded tasks (`grammar: true`) | **42/42 greedy, 42/42 seed 11, 41/42 seed 29** (one sampled miss on `re-02`; 42/42/42 on the `0.7.3-ada.6` build) | 42/42 (grammar off in `v1.0`) |
+| 85 hard tasks (`bench/v3_tasks_hard.py`) | **80/85 greedy, 75/85 seed 11** (IQ3); **80/85, 77/85** (stock `0.7`) | — |
+| Bytes the engine wrote to disk | **21 KiB of its own log; 0 B to any pack** | 0 B |
+| Teardown | **0 MiB VRAM**, no process left behind | — |
+
+Noise band on this box: ±2–3 % prefill, ±5–8 % decode; the GPU settles at 70–74 °C after 2–3 back-to-back 64K runs
+(−3–4 % on the tail). 36K prefill is ~24 % faster than `v1.0` (fused int8 v2 kernels: 2,158 tok/s without them on this
+build), 64K prefill ~2,975 on a fresh server, decode 8–26 % faster, load ~32 % faster. The PPL column moves with expert
+placement (the GPU rounds expert products differently from the CPU).
+
+### Hard task suite (`v3_tasks_hard.py`)
+
+85 strict machine-graded tasks, run with `grammar: true`, greedy and seed 11 (T=1.0, top_p 0.95, top_k 20):
+20 hard RE/systems (ABI, struct layout, IEEE bits, CRC32, popcount, magic division, CUDA ballot/shuffle, ABA/UAF/strict
+aliasing), 20 executed coding tasks (toposort, LRU, KMP, Dijkstra, DSU, expression + JSON + CSV parsers, spiral, LCS,
+RPN, compositions, anagram grouping — checked by a child-process assert grader), 20 tool/schema stress (3–4 simultaneous
+calls, escaped quotes, literal `</parameter>` and `<function=` inside payloads, empty body, nested anyOf object/string,
+enum, strict arrays, `tool_choice: required`/`none`, code-fence non-call), 15 math/logic (modular, combinatorics, IEEE
+floats, hex multiply, coin/box logic) and 10 multi-hop long-context tasks (64K and 96K documents with 16 numbered
+patches applied in order).
+
+| pack | phase | RE | code | tool | math | long | TOTAL |
+|---|---|---|---|---|---|---|---|
+| IQ3_XXS-opt-v4 | greedy | 19/20 | 18/20 | 19/20 | 14/15 | 10/10 | **80/85** |
+| IQ3_XXS-opt-v4 | seed 11 | 18/20 | 17/20 | 17/20 | 13/15 | 10/10 | **75/85** |
+| stock 0.7 NVFP4 | greedy | 17/20 | 19/20 | 19/20 | 15/15 | 10/10 | **80/85** |
+| stock 0.7 NVFP4 | seed 11 | 19/20 | 19/20 | 16/20 | 14/15 | 9/10 | **77/85** |
+
+The failures are genuine model errors (wrong ballot mask, off-by-one hex result, a missing `nonlocal` in `eval_expr`, a
+`json_lite` bug, asking a clarifying question instead of calling `edit` on an under-specified prompt, a union enum
+picking the integer branch, one composition assert at temperature). Multi-hop long context 10/10 and 9/10.
+
+### Decode notes
+
+- `--suffix-draft` stays on (default 3): on a code-repetition prompt it gave **102.0 tok/s** vs 70.2 with it off
+  (158/158 drafts accepted), and 76.3 vs 67.1 tok/s on the reused 36K prefix (measured on the `0.7.3-ada.6` build of
+  this branch; the 88.9 tok/s T2 above already includes it).
+- `--kv k8v5` was benchmarked once on the IQ3 pack: 36K T1 2,295.7 tok/s, T2 84.4, 4096 decode 80.0, ceiling 262,144 —
+  not adopted (slower prefill than `int8` + fused).
+- The daily config keeps `eos-ids: 248046` (these packs end a turn on `<|im_end|>`; the default list also has
+  `<|endoftext|>` 248044, which cuts long thinking short), `checkpoint-pool-mib: 512` (the 32768-token periodic
+  checkpoint survives; 256 holds only three checkpoints and the root pin evicts it), and `adapt-swaps: 12`.
+
+### Runtime libraries (exact PE imports)
+
+`basalt.exe` links the CUDA runtime **statically** and imports only `KERNEL32.dll`, `ADVAPI32.dll`, `dxgi.dll`, the
+MSVC runtime (`MSVCP140.dll`, `MSVCP140_ATOMIC_WAIT.dll`, `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`) and the Universal
+CRT (`api-ms-win-crt-*.dll`). `basalt-vision.exe`, `basalt-device.exe` and `basalt-bench.exe` import the same set without
+`dxgi.dll`. At run time the engine loads `nvcuda.dll` (**NVIDIA display driver**, CUDA 13 capable) and cuBLAS
+(`cublas64_13.dll`, `cublasLt64_13.dll` from the **CUDA 13 runtime**, beside the executable or on `PATH`); `basalt doctor`
+names whatever is missing. Install the **Visual C++ 2015–2022 x64 Redistributable** and a CUDA 13 runtime; video input
+optionally uses FFmpeg's `avformat-*.dll` if present (not shipped).
+
+### Build notes
+
+```powershell
+cmake -S . -B build-sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DBUILD_TESTING=ON
+cmake --build build-sm86 -j
+```
+
+- Leave out `-DBASALT_MODELS` (or pass `all`) and `deepseek41` is left out of a below-`sm_90` build with a status note;
+  `-DBASALT_MODELS=qwen4exp` builds only Qwen4.
+- With the Visual Studio generator (MSBuild does not track `.cuh` dependencies for `.cu` sources), touch the affected
+  `.cu` files after a header edit or build with `--clean-first`; Ninja tracks them.
+- Binaries land in `bin/`: `basalt` / `basalt.exe` (serve, generate, bench, doctor), `basalt-vision` (image-encoder
+  sidecar), `basalt-bench` (benchmark driver), `basalt-device` (host-to-device timer); `basalt-probe` was removed in
+  `0.8.0`.
+- Linux builds with the same commands without `-G Ninja` (or with it if installed) and GCC 13+; not exercised live on
+  the `0.8.0` base by this pass.
 
 ## What this port does not do
 
