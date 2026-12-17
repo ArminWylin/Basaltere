@@ -15,6 +15,10 @@ __pycache__/
 /packs/
 /mtp/
 *.bak
+*.exe
+*.dll
+*.basalt
+*.gguf
 *.bat
 /basalt_config*.json
 /.ccache/
