@@ -612,6 +612,9 @@ public:
     /// The file names under data/profiles the engine ships for the pack `key` ("<arch>-<layers>x<experts>") names; the
     /// start refuses when one is missing. Empty for a pack the engine ships no profile for.
     virtual std::vector<std::string> shipped_profiles(const std::string& /*key*/) const { return {}; }
+    /// The full-attention interval a profile key assumes when the file does not state one (0: none; the MTP layers are
+    /// subtracted only when the interval divides them).
+    virtual int profile_attention_interval() const { return 0; }
     virtual std::vector<SideTableSpec> side_tables(const ModelDesc&) const { return {}; }
     virtual TokenizerSpec tokenizer_spec() const = 0;
     /// A model with its own start and serving runs them here to the exit code; nullopt: the shared server runs start()'s sessions.
