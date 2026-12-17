@@ -125,7 +125,7 @@ with `resident-budget-gib 8.5`, `--pool-workers 9`, display awake.
 | Perplexity (8K slice A, NVFP4 repack) | **7.2776** | 7.2840 |
 | Perplexity (8K slice A, stock `0.7` NVFP4) | **7.3555** | 7.3176 |
 | 42 machine-graded tasks (`grammar: true`) | **42/42 greedy, 42/42 seed 11, 42/42 seed 29** (IQ3 and stock `0.7`) | 42/42 (grammar off in `v1.0`) |
-| 85 hard tasks (`bench/v3_tasks_hard.py`) | **80/85 greedy, 75/85 seed 11** (IQ3 pack; hard RE, executed coding, tool/schema stress, math, 64K–96K multi-hop) | — |
+| 85 hard tasks (`bench/v3_tasks_hard.py`) | **80/85 greedy, 75/85 seed 11** (IQ3); **80/85, 77/85** (stock `0.7`); hard RE, executed coding, tool/schema stress, math, 64K–96K multi-hop | — |
 | Bytes the engine wrote to disk | **21 KiB of its own log; the pack is not touched** | 0 B |
 | Teardown | **0 MiB VRAM**, no process left behind | — |
 
