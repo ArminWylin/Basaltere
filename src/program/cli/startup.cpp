@@ -109,6 +109,9 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // a Windows console prints ESC as "←" until VT processing is on; the Python server `basalt serve` starts inherits
+    // this console and its mode
+    basalt::platform::enable_console_vt();
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
         std::printf("v%s\n", BASALT_VERSION);
         return 0;
