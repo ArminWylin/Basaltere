@@ -235,8 +235,8 @@ the tree stays mergeable with upstream. `basalt serve --config FILE` is the entr
   }],
   "engine": {
     "resident-experts": true,
-    "resident-budget-gib": 8.5,
-    "ram-reserve-mib": 1536,
+    "resident-budget-gib": 9.0,
+    "ram-reserve-mib": 768,
     "checkpoint-pool-mib": 512,
     "eos-ids": 248046,
     "adapt-swaps": 12,
@@ -263,9 +263,16 @@ Notes that cost time on a 6 GB card:
 - **`resident-budget-gib`** is clamped at load to what the machine can spare; read the `placed ram …` line.
 - **`.gitignore`** covers `basalt_config*.json`, `*.bat`, `models/`, `profiles/`, `build*/`, `dist/`, `*.exe`, `*.bak`,
   `*.log` — a config belongs to the machine, not to the repository.
-- **`grammar: true`** is `0.7.3`'s default and is kept on; the tool-head tests pass 42/42 with it. `checkpoint-pool-mib:
+- **`grammar: true`** is the server default and is kept on; the tool-head tests pass 42/42 with it. `checkpoint-pool-mib:
   512` keeps the 32768-token periodic checkpoint alive for follow-up requests (`256` holds only three checkpoints and
   the root pin evicts it).
+- **`ram-reserve-mib: 768` + `resident-budget-gib: 9.0`**: `0.8.0` sizes the RAM tier against `ram_reserve + 2 GiB`
+  plus a file-cache keep while experts stay on SSD; a 1536 MiB reserve makes that floor 4.4–5.6 GiB depending on free
+  RAM at load and leaves the 8.5 GiB budget partly unplaced (2,383 experts / 3.1 GiB on SSD, 64K prefill
+  2,525–2,834 tok/s). 768 / 9.0 holds the floor at 3.1 GiB and places the full 9 GiB (1,640 experts / 2.1 GiB on SSD),
+  64K prefill 2,842–2,980 tok/s back-to-back.
+- **`cmd.exe` colours**: `basalt.exe` turns on `ENABLE_VIRTUAL_TERMINAL_PROCESSING` for stdout/stderr at startup (the
+  Python server inherits it); `serve/util/console.py` falls back to plain text when a console refuses VT.
 - Long-context presets (`basalt_config-v080-iq3-524k.json`, `-768k.json`) live beside the daily config in the lab
   vault; `docs/ampere-sm86.md` explains the KV ceiling and why 1M does not fit 6 GB of VRAM.
 
