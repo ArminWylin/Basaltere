@@ -799,6 +799,14 @@ void quantize_range(const float*, int64_t, int64_t, void*, int64_t, const int32_
     basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
     std::exit(1);
 }
+void quantize_rows(const float*, const int32_t*, int64_t, int64_t, int64_t, void*, void*) {
+    basalt::log::error("basalt", "prefill mxfp8: quantize_rows needs sm_89 or higher");
+    std::exit(1);
+}
+void swiglu_clamped_quantize(const float*, const float*, int64_t, int64_t, float, void*, void*) {
+    basalt::log::error("basalt", "prefill mxfp8: swiglu_clamped_quantize needs sm_89 or higher");
+    std::exit(1);
+}
 void write_table(const BlobTable&, unsigned long long*, void*) {
     basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
     std::exit(1);
