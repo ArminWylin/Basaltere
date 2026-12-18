@@ -22,8 +22,8 @@
 
 - **Native standalone `sm_86` build:** one `-DCMAKE_CUDA_ARCHITECTURES=86` build with 100 % `sm_86` cubins, a software E4M3 fallback where Ampere has no FP8 tensor core, INT8 tensor cores (`m16n8k32.s8`) + `dp4a` paths for the rest, and safe `< sm_90` gating (unsupported paths compile out and refuse clearly, never silently produce wrong output).
 - **Zero-write stock `0.7` `NVFP4` pack loading:** packs that store hyper-connection matrices in `hc_fp8` only are decoded to `hc8` in RAM while the pack is read — no repack, no cache tree, **0 B written to disk**.
-- **Fused INT8 prefill and complete MoE coverage:** the fused INT8 v2 prompt kernels cover the `IQ3_XXS` packs' down rows too (**+30 %** prefill; the stream-all threshold follows the chunk a small card can lend), and all 40 expert layers run on the device-planned MoE tail.
-- **Low-VRAM / constrained-RAM and Windows stability:** `vision: dynamic` warm-up sized cleanly for smaller GPUs, Job Object kill-on-close, `hard_exit` (no wedged CUDA teardown), a sustained RAM floor guard, and a `cmd.exe` ANSI console fix.
+- **Fused INT8 prefill and complete MoE coverage:** the fused INT8 v2 prompt kernels cover the `IQ3_XXS` packs' down rows too (the stream-all threshold follows the chunk a small card can lend), and all 40 expert layers run on the device-planned MoE tail.
+- **Low-VRAM / constrained-RAM and Windows stability:** `vision: dynamic` warm-up sized cleanly for smaller GPUs, a job object that kills the engine child with its parent, clean abrupt process exit (no wedged CUDA teardown), a sustained RAM floor guard, and a `cmd.exe` ANSI console fix.
 - **Strict Qwen tool-calling grammar:** `grammar: true` handles bare-type unions, literal `</parameter>` inside values and empty `<parameter>` values, so schema-constrained tool calls pass reliably.
 
 ---
@@ -85,78 +85,63 @@ Executables land in `bin/`: `basalt.exe` (engine: `serve`, one-shot generation, 
 
 ### Configuration (`basalt_config.json`)
 
+A minimal starter configuration — fill in your pack path:
+
 ```json
 {
   "version": 2,
   "models": [{
-    "model": "models/Qwen4-35B-A3B-UD-IQ3_XXS-opt-v4.basalt",
-    "alias": "qwen4",
+    "model": "models/model.basalt",
+    "alias": "model",
     "kv": "int8",
-    "kv-resident": 32768,
-    "drafter": "dflash2",
-    "spec": 8,
-    "prefill": 8192,
     "max-context": 262144,
-    "ple-io": "direct",
-    "vram-reserve-mib": 256,
     "vision": "dynamic",
-    "fit-max-tokens": true,
     "grammar": true
   }],
   "engine": {
-    "resident-experts": true,
-    "resident-budget-gib": 9.0,
-    "ram-reserve-mib": 768,
-    "checkpoint-pool-mib": 512,
-    "eos-ids": 248046,
-    "adapt-swaps": 12,
-    "pool-workers": 9
+    "resident-experts": true
   },
   "server": { "host": "127.0.0.1", "port": 8080 }
 }
 ```
 
-Sizing notes:
+Optional tuning fields (engine defaults are used when omitted):
 
-- **6–8 GB VRAM cards** (e.g. RTX 3060 Laptop): keep `kv: int8` and `kv-resident: 32768`. On a 24 GB host, `resident-budget-gib: 9.0` + `ram-reserve-mib: 768` holds the engine's RAM floor near 3 GiB and places the 9 GiB expert tier in full (on a 16 GB host lower the budget to ~6–7). `0.8.0` sizes its floor as `ram-reserve-mib + 2 GiB` plus a file-cache keep while experts stay on SSD, so a 512–768 MiB reserve is the sweet spot; a too-large reserve leaves the tier short and spills more experts to the SSD. Read the `placed ram …` line at start — the budget is clamped to what the machine can spare.
-- **12–24 GB VRAM cards:** leave `resident-budget-gib` unset (auto-sized to what fits) or cap it at 12–20, raise `ram-reserve-mib` to 1024–2048, and raise `kv-resident` (e.g. 65536+) or `max-context` (524288 / 786432) as VRAM allows. More VRAM means more experts in VRAM and fewer on the SSD.
-- **Long context on constrained-RAM systems:** for 512K+ contexts, **`kv: nvfp4`** halves the host KV memory (≈528 vs 1,056 B/cell per streaming layer) and avoids SSD expert spill — about **3× faster prefill** vs `int8` at 523K depth (**1,360.5 vs 461.7 tok/s**), **+22 % decode**, PPL slice A 7.2046, **0 B written**; pair it with `kv-resident: 32768` and `max-context: 524288`. For ~700K contexts use `kv: k8v4` with `prefill: 4096` and `max-context: 786432` (~720K-cell ceiling). `max-context: 1048576` loads and caps at the VRAM elastic-KV ceiling, refusing longer prompts rather than truncating.
-- `spec: 8` with `--suffix-draft 3` (the defaults) is the decode window ceiling (DFlash 2/MTP windows up to 8 rows, suffix lookup up to 7 drafts) and improves long-answer and code-repetition decode by **~10–17 %** (**92.3 tok/s** on long answers, **~115 tok/s** on quoted code), with reused-prefix decode ~96 tok/s and 36K/64K prefill unchanged (~2,803–2,980 tok/s); short 128-token replies stay within ±3 %. `grammar: true`, `eos-ids: 248046`, `checkpoint-pool-mib: 512`, `adapt-swaps: 12` and `pool-workers: 9` are the values validated for the Qwen4 packs.
-- **Linux 6 GB setups:** set `vram-reserve-mib: 128`; with `256` the expert cache can fall just short of the 4096-token prompt chunk after the first request and prefill loses the fused path (see [Linux x64 verification](docs/ampere-sm86.md#linux-x64-verification)).
+- **Memory & low-VRAM cards:** `kv` picks the KV cache format (`int8` halves VRAM vs `fp16`; `nvfp4` is about half of `int8`'s memory and shares windows resident or streamed); `kv-resident` keeps N KV cells per streaming layer in VRAM while the rest streams from pinned RAM; `vram-reserve-mib` leaves VRAM headroom above the model; `resident-budget-gib` caps RAM-resident experts (unset = auto-sized to what the machine can spare); `ram-reserve-mib` sets RAM kept free for the OS (the engine's expert-tier floor grows with it); `prefill` caps the prompt chunk size. For 512K+ contexts on constrained-RAM systems, `kv: nvfp4` halves the host KV memory and avoids SSD expert spill; for ~700K contexts, `kv: k8v4` with a smaller `prefill` fits the elastic-KV ceiling. `max-context` caps the context window; prompts over the VRAM elastic-KV ceiling are refused rather than truncated.
+- **Speculative decode & serving:** `spec` sets the verify window ceiling (DFlash 2 / MTP windows up to N rows; suffix lookup adds up to two more) and `--suffix-draft 3` is the default suffix-lookup match length. `grammar: true` holds tool calls and JSON answers to their schema; `eos-ids` overrides a pack's end-of-turn token ids; `checkpoint-pool-mib` and `adapt-swaps` tune checkpoint and expert-tier behaviour. See [configuration](docs/configuration/index.md) and [docs/ampere-sm86.md](docs/ampere-sm86.md) for details.
+- **Bigger cards (12–24 GB VRAM):** leave `resident-budget-gib` unset (or raise it) so more experts stay in VRAM, and raise `max-context` / `kv-resident` as VRAM allows.
 
 ### Test it
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"qwen4","messages":[{"role":"user","content":"What is 2+2?"}],"max_tokens":32}'
+  -d '{"model":"model","messages":[{"role":"user","content":"What is 2+2?"}],"max_tokens":32}'
 ```
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8080/v1/chat/completions -Method Post -ContentType application/json `
-  -Body '{"model":"qwen4","messages":[{"role":"user","content":"What is 2+2?"}],"max_tokens":32}' |
+  -Body '{"model":"model","messages":[{"role":"user","content":"What is 2+2?"}],"max_tokens":32}' |
   Select-Object -ExpandProperty choices | Select-Object -ExpandProperty message
 ```
 
 ---
 
-## Support Matrix & Benchmarks
+## Support Matrix & Reference Benchmark
 
-Verified end-to-end on **Windows 11 x64** and **Linux x64** (CachyOS, kernel 7.3, GCC 16.2, CUDA 13.4; packs on `ntfs3` with `--ple-io direct`) with an **RTX 3060 Laptop 6 GB + i7-12700H + 24 GB RAM** using **Qwen4-35B-A3B** (`IQ3_XXS` and stock `0.7` `NVFP4` packs, up to `524K` and `~700K` context): `2+2 → 4`, `vision: dynamic` (red image → `red`, follow-up → `OK` with cached image turn), grammar-constrained tool calls, and **0 B written** to all three test packs. **Inkling 2 Mini** (`inkling2`, 26.4B MoE) also ran in a sandbox on the same 6 GB card from a converted Unsloth UD-Q3_K_XL GGUF (mixed NVFP4 / `.scale`-sidecar layers; the converter in `tools/` handles them): load 19–22 s, **36–40 tok/s** decode, 12.2 GiB of experts in pageable RAM. The other six `0.8.0` architectures compile cleanly and are untested on live weights here (`deepseek41` is skipped below `sm_90`); multi-GPU is untested.
+Verified end-to-end on **Windows 11 x64** and **Linux x64** (CachyOS, kernel 7.3, GCC 16.2, CUDA 13.4; packs on `ntfs3` with `--ple-io direct`) with an **RTX 3060 Laptop 6 GB + i7-12700H + 24 GB RAM** using **Qwen4-35B-A3B** (`IQ3_XXS` and stock `0.7` `NVFP4` packs, up to `524K` and `~700K` context): `2+2 → 4`, `vision: dynamic` (red image → `red`, follow-up → `OK` with cached image turn), grammar-constrained tool calls, and **0 B written** to all three packs. **Inkling 2 Mini** (`inkling2`, 26.4B MoE) also runs on `sm_86` from a converted Unsloth UD-Q3_K_XL GGUF (mixed NVFP4 / `.scale`-sidecar layers; the converter in `tools/` handles them). The other six `0.8.0` architectures compile cleanly and are untested on live weights here (`deepseek41` is skipped below `sm_90`); multi-GPU is untested.
 
-On Linux, set `vram-reserve-mib: 128`: 36K/64K prefill **2,351–2,462 tok/s**, short decode **66.8 tok/s**, 0 B pack writes. Build, `O_DIRECT`, suite and tuning details: [docs/ampere-sm86.md](docs/ampere-sm86.md#linux-x64-verification).
+**Reference Benchmark — single-machine results.** Throughput and optimal flags (`--spec`, `--kv`, memory budgets) vary with GPU, VRAM, CPU and system RAM; only expect these numbers to replicate on the reference setup. Full hardware sweeps, PPL/task results and context ceilings are in **[docs/ampere-sm86.md](docs/ampere-sm86.md)**.
 
-Reference machine for the numbers: Windows 11 x64 · RTX 3060 Laptop **6 GB** (`sm_86`) · i7-12700H · 24 GB DDR5 · NVMe · CUDA 13.4 · `Qwen4-35B-A3B IQ3_XXS` (example config above).
+Reference setup: Windows 11 x64 · RTX 3060 Laptop **6 GB** (`sm_86`) · i7-12700H · 24 GB DDR5 · NVMe · CUDA 13.4 · `Qwen4-35B-A3B IQ3_XXS`.
 
 | Metric | Basaltere v2.1 | v1.0 (`0.5.7` build) |
 | --- | --- | --- |
-| Load (IQ3) | **19–21 s** | 28.2 s |
+| Load | **19–21 s** | 28.2 s |
 | Prefill (36K / 64K prompt) | **2,803–2,834 / 2,842–2,980 tok/s** | 2,263 / 2,290 tok/s |
 | Decode (36K prefix reused / long answer) | **~96 / 92.3 tok/s** | 70.5 / 76.4 tok/s |
-| Context (single 6 GB card) | **524K ✓ (`nvfp4`, 1,360.5 tok/s prefill on a 523K prompt), ~700K ✓ (`k8v4`)**; KV ceiling ~720K cells — 1M does not fit | — |
+| Context (single 6 GB card) | **524K ✓ (`nvfp4`), ~700K ✓ (`k8v4`)**; KV ceiling ~720K cells — 1M does not fit | — |
 | Disk writes to model packs | **0 B** | 0 B |
-
-Compared with v2.0: long-answer decode 83.6 → **92.3 tok/s (+10.4 %)**, quoted code 97.7 → **115.4 (+17.7 %)**, 36K prefill unchanged. PPL slice A: **7.1861** IQ3 (fused), 7.2582 NVFP4 repack, 7.3405 stock `0.7`; 6-domain mean 3.0753. 85 hard tasks: 78/85 greedy, 78/85 seed 11 (IQ3; v2.0 80/85, 75/85). 42 grammar tasks: 41/42 greedy (one borderline task), 42/42 sampled both seeds. Full tables — PPL per pack, task breakdowns, kernel notes, the 524K/768K context ceilings and hardware sweeps — are in **[docs/ampere-sm86.md](docs/ampere-sm86.md)**.
 
 ---
 

@@ -1,27 +1,45 @@
-# Basaltere v2.1 — Windows x64, `sm_86` (Basalt-Ada 0.8.0 line, main `985cb8031`)
+# Basaltere — Release Notes (Windows x64, `sm_86`, Basalt-Ada 0.8.0 line)
 
 A fork of [Basalt](https://github.com/jesdga95/basalt) `0.8.0` through
-[Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.8.0-ada.1` plus main through `985cb8031`), ported to
+[Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.8.0-ada.1` plus `main` through `985cb8031`), ported to
 **NVIDIA Ampere (`sm_86`)** and optimized for low-VRAM and constrained-RAM setups.
 
-## What is new in v2.1
+## v2.1
 
 - **Rebased on Basalt-Ada `main` `985cb8031`** — includes `#71` (adaptive-swap fencing and recovery of cancelled
-  promotions and failed refills in the expert tiers), continued-reply prefill in the chat server and the doctor /
-  idle-sleep notes. Host-side changes only; the binaries are 100 % `sm_86` and every v2.1 behaviour was re-verified.
-- **Faster decode with default `--spec 8` + `--suffix-draft 3`:** long-answer and code-repetition decode improve by
-  **~10–17 %** (92 tok/s long answers, ~115 tok/s quoted code on the RTX 3060 6 GB reference machine), reused-prefix
-  decode ~96 tok/s, prefill unchanged at ~2,803–2,980 tok/s; short replies stay within ±3 %.
-- **`--kv nvfp4` for 512K+ contexts on constrained-RAM systems:** halves host KV memory and avoids SSD expert spill —
-  about **3× faster prefill** vs `int8` at 524K depth (1,360.5 vs 461.7 tok/s), +22 % decode, zero bytes written to the
-  pack. Pair `--kv nvfp4` with `--kv-resident 32768` and `--max-context 524288`; for ~700K contexts keep `kv: k8v4`
-  (~720K-cell ceiling).
-- **Inkling 2 Mini support and Linux verified:** `tools/convert/convert.py` converts mixed Unsloth dynamic quants
-  (NVFP4 experts with per-expert `.scale` sidecars and stored i-quants) into a pack that runs on `sm_86` — a converted
-  UD-Q3_K_XL pack loads in 19–22 s and decodes at 36–40 tok/s on 6 GB. Linux x64 is verified end-to-end on the same
-  Qwen4 packs (CachyOS, GCC 16.2, CUDA 13.4, `ntfs3` `O_DIRECT`).
+  promotions and failed refills in the expert tiers), continued-reply prefill in the chat server, and the doctor /
+  idle-sleep notes. Host-side changes only; the binaries are 100 % `sm_86`.
+- **Speculative decode defaults (`--spec 8` + `--suffix-draft 3`)** — `--spec` sets the verify window ceiling (up to 8
+  rows for DFlash 2 / MTP drafters; the suffix-lookup drafter fills up to 7 drafts per window) and `--suffix-draft 3`
+  is the default suffix-lookup match length. Improves long-answer and code-repetition decode with prefill unchanged;
+  optimal values depend on workload and hardware.
+- **`--kv nvfp4` KV cache format** — 4-bit K/V (E2M1 codes with an E4M3 scale per 16 values, Hadamard-rotated K):
+  about half of `int8`'s memory, shares windows resident or streamed. For 512K+ contexts on constrained-RAM systems it
+  halves the host KV memory and avoids SSD expert spill; zero bytes written to model packs.
+- **Inkling 2 Mini support and Linux verified** — `tools/convert/convert.py` converts mixed Unsloth dynamic quants
+  (NVFP4 experts with per-expert `.scale` sidecars and stored i-quants) into a pack that runs on `sm_86`. Linux x64
+  is verified end-to-end on the same Qwen4 packs (CachyOS, GCC 16.2, CUDA 13.4, `ntfs3` `O_DIRECT`).
 
-Full numbers, tables and notes: **[docs/ampere-sm86.md](docs/ampere-sm86.md)**.
+Reference benchmarks, hardware sweeps, PPL/task results and context ceilings are in
+**[docs/ampere-sm86.md](docs/ampere-sm86.md)**.
+
+## v2.0
+
+- **Rebased on Basalt-Ada `v0.8.0-ada.1`** — upstream Basalt `0.8.0` (one-file packs v2, fused int8 v2 prefill,
+  grammar fixes) plus the Ada port (`qsa_select`, `sm_80+` peer expert tiers).
+- **Native standalone `sm_86` build** — 100 % `sm_86` cubins (`basalt.exe` 127/127, `basalt-vision.exe` 2/2,
+  `basalt-device.exe` 1/1), software E4M3 fallback where Ampere has no FP8 tensor core, INT8 tensor cores
+  (`m16n8k32.s8`) + `dp4a`, the `Q8_0` tile kernel and FP8 prefill library on Ampere, the expert tile kernels
+  (NVFP4 / MXFP8) on Ampere, and safe `< sm_90` gating.
+- **Zero-write stock `0.7` pack loading** — `hc_fp8` is decoded to `hc8` in RAM on open; 0 B written to any pack.
+- **Fused INT8 v2 prompt kernels and complete MoE coverage** — the fused kernels cover the `IQ3_XXS` pack's `IQ3_S` /
+  `IQ4_XS` down rows too (the stream-all threshold follows the chunk a card can lend), and all 40 expert layers run on
+  the device-planned MoE tail (`IQ4_XS` down projections included).
+- **Small-GPU vision, Windows hardening and grammar** — `vision: dynamic` warm-up sized for its own image and
+  released to the expert tier; clean abrupt process exit (no wedged CUDA teardown), process-lifeline job object
+  kill-on-close, sustained RAM floor guard, `cmd.exe` ANSI console fix and Basaltere naming across the web UI,
+  monitor and Swagger page titles; `grammar: true` handles bare-type unions, literal `</parameter>` inside values and
+  empty `<parameter>` values.
 
 ## Runtime requirements (exact PE imports)
 
@@ -38,7 +56,7 @@ Full numbers, tables and notes: **[docs/ampere-sm86.md](docs/ampere-sm86.md)**.
 
 Run: `bin\basalt.exe serve --config basalt_config.json` — web UI `http://127.0.0.1:8080`, API under `/v1`.
 
-## Verified binaries
+## Verified binaries (v2.1)
 
 - `cuobjdump --list-elf`: `basalt.exe` 127/127 `sm_86`, `basalt-vision.exe` 2/2 `sm_86`, `basalt-device.exe` 1/1
   `sm_86`; `basalt-bench.exe` host-only.
@@ -52,3 +70,4 @@ Run: `bin\basalt.exe serve --config basalt_config.json` — web UI `http://127.0
 ## Archive SHA-256
 
 - `basaltere-v2.1-win64-sm86.zip`: `6c57cc5be859fcb6802bda466659e731ea62ad567500d878c60ac0677f86267e`
+- `basaltere-v2.0-win64-sm86.zip`: `8ae1829981528015db3b968449fd54438957b2518846779141c52f1c7ef111bd`

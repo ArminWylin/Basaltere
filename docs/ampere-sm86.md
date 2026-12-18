@@ -1,5 +1,12 @@
 # Basaltere on Ampere (`sm_86`), from Basalt-Ada 0.8.0 (main `985cb8031`)
 
+> **Reference-setup disclaimer.** Every sweep, benchmark, context ceiling, PPL/task result and optimal setting in this
+> document (`--spec`, `--kv`, `kv-resident`, memory budgets, chunk sizes) was measured on **one reference laptop:
+> RTX 3060 Laptop 6 GB (`sm_86`) / Intel i7-12700H / 24 GB RAM / Windows 11** (Linux x64 verified on the same hardware).
+> Throughput and optimal flags depend on GPU model and SM count, VRAM, CPU, system RAM, NVMe speed, driver and power
+> limits. Only expect these numbers and settings to replicate on that exact setup — re-tune on other Ampere GPUs or RAM
+> sizes.
+
 Basalt-Ada `v0.8.0-ada.1` (`d55dc5a0b`, the `0.8.0` line of `jesdga95/basalt` with the Ada port rebased onto it) targets
 Ada (`sm_89`) and Blackwell (`sm_120` / `sm_121`). Basaltere makes the same tree build and run on `sm_86` — the
 RTX 3060 / 3070 / 3080 / 3090 and the `sm_86` A-series — measured on an RTX 3060 Laptop with 6 GB of VRAM and 24 GB of
@@ -20,7 +27,7 @@ for 2048×512 and Q4_K/Q8_0/IQ4_XS, one-file packs at version 2) plus the Ada wo
 `sm_86`/`sm_80` peer expert tiers, runtime acceptance of `sm_80+`). The `sm_86` delta below is re-applied on top of it
 and adds three things this pass:
 
-- **Fused int8 v2 prompt kernels for the IQ3 pack.** `IQ3_XXS-opt-v4`'s down rows (`IQ3_S` for layers 0–23, `IQ4_XS`
+- **Fused int8 v2 prompt kernels for the IQ3 pack.** `IQ3_XXS`'s down rows (`IQ3_S` for layers 0–23, `IQ4_XS`
   for 32–39, plus the i-quant 256-value blocks) join `v2_d_covered` in the fused int8 v2 kernel (`mma.sync.m16n8k32.s8`),
   with the codebook loaded for down rows, the per-16 scales (`P16`) and the super-block `d` applied on the down path.
   The fused kernels need the stream-all ring (`T >= stream_all_min()`); on a 13 GB/s laptop the link probe sets that
@@ -109,7 +116,7 @@ next non-whitespace byte is `<` (the next `<parameter=` or `</function>`, which 
 at the start of the value is still rejected. `ToolForm::param_close_empty` (`</parameter>\n`) is the empty-value
 short close the parser already reads as empty. With those: 42/42 greedy, 42/42 seed 11, 42/42 seed 29 on the
 `0.7.3-ada.6` build of this branch (IQ3 and stock `0.7`), and on the `v0.8.0-ada.1` base 42/42 greedy, 42/42 seed 11,
-41/42 seed 29 (one sampled miss on `re-02`). `tool_choice: required` calls, `tool_choice: none` does not and reuses
+41/42 seed 29 (one sampled miss). `tool_choice: required` calls, `tool_choice: none` does not and reuses
 the prefix cache (`cache_n 31`).
 
 ## All 40 layers on the device-planned MoE tail
@@ -135,7 +142,7 @@ count at its ceiling; a prompt above it is refused with `request exceeds the con
 KV …)`, never truncated. The RAM expert tier shrinks to make room for the KV stream (8.8 GiB at 262K, 6.4 GiB at 524K,
 5.7 GiB at 768K), so long-context prefill slows (the expert overflow is read from the SSD per layer). Nothing is
 written to disk at any context. The 524K/768K rows were measured on the `0.7.3-ada.6` build of this branch; the
-`v0.8.0-ada.1` base keeps the same elastic-KV arithmetic (the daily 64K run and the 1M probe were re-run on it).
+`v0.8.0-ada.1` base keeps the same elastic-KV arithmetic (the 64K reference run and the 1M probe were re-run on it).
 
 ## `vision: dynamic` on 6 GB
 
@@ -146,12 +153,12 @@ shape, the processor's canvas limit, about 6 GiB — and `cudaMalloc` failed bef
 The warm-up now sizes the region for the tokens **its own image** makes (a 2048×2048 gray picture: 4,096) and halves the
 warm-up image until the card accepts the allocation. After the warm-up the pinned host image (864 MiB) is released
 (`release_staging`): a text-only session holds none of it and the RAM expert tier takes it (7.3 → 8.7 GiB here), and the
-first image stages the weights again from the model file's mapped section. Live on the IQ3 daily: 19.2 s load, the image
+first image stages the weights again from the model file's mapped section. Live on the IQ3 reference setup: 19.2 s load, the image
 turn names the colour (`Red`), a text follow-up carrying the image turn in its history answers `OK` with `cache_n 294`.
 
 ## Windows and the 6 GB card
 
-- **`hard_exit`** (`TerminateProcess`) for every abrupt exit — the RAM guard, the stall watchdog, a GPU left running —
+- **Hard process exit** (`TerminateProcess`) for every abrupt exit — the RAM guard, the stall watchdog, a GPU left running —
   instead of `abort()` / `_Exit()`, which can wedge CUDA/WDDM teardown into an unkillable process.
 - **Job Object with kill-on-close**: `serve/engine/lifeline.py` puts the engine in the job and checks it with
   `IsProcessInJob`, logging one warning if any step fails; `reap()` terminates, then kills after a grace period.
@@ -167,23 +174,23 @@ turn names the colour (`Red`), a text follow-up carrying the image turn in its h
 
 ## Numeric gates on this machine
 
-All three packs were exercised read-only: IQ3_XXS-opt-v4 (`0.5.7`, daily driver; all 40 layers on the device-planned
-MoE tail, fused int8 v2 prompt kernels), NVFP4-sm86-v3 (`0.5.7`, uses the device-planned tail), and the stock `0.7`
+All three packs were exercised read-only: IQ3_XXS (`0.5.7`, primary reference pack; all 40 layers on the device-planned
+MoE tail, fused int8 v2 prompt kernels), NVFP4 repack (`0.5.7`, uses the device-planned tail), and the stock `0.7`
 NVFP4 (`hc_fp8` decoded to `hc8` in RAM, `dense_i8` + bit-plane `head_i8` native, **0 B written**).
-Perplexity on the 8K slice A (`bench/v073_ppl.py` in the lab, `--kv int8 --kv-resident 32768 --prefill 8192 --spec 4
---resident-experts`; the PPL runs used `resident-budget-gib 8.5`, the daily config now places 9.0 with
-`ram-reserve-mib 768`):
+Perplexity on the 8K slice A (`--kv int8 --kv-resident 32768 --prefill 8192 --spec 4
+--resident-experts`; the PPL runs used `resident-budget-gib` 8.5, the reference setup places 9.0 with a 768 MiB
+`ram-reserve-mib`):
 
 | Pack | `v1.0` (`0.5.7`) | `0.7.3-ada.6` build | `v2.0` (`v0.8.0-ada.1`) |
 | --- | --- | --- |
-| IQ3_XXS-opt-v4 | 7.17629729842113 | **7.164205071110862** | **7.1861** fused / 7.1698 MMQ (6-domain mean 3.0753) |
-| NVFP4-sm86-v3 | 7.283962556783909 | **7.277620072276075** | **7.2582** |
+| IQ3_XXS | 7.17629729842113 | **7.164205071110862** | **7.1861** fused / 7.1698 MMQ (6-domain mean 3.0753) |
+| NVFP4 repack | 7.283962556783909 | **7.277620072276075** | **7.2582** |
 | stock `0.7` NVFP4 | 7.31761098100538 | **7.355542922688627** | **7.3405** |
 
 The PPL column moves with expert placement (the GPU rounds expert products differently from the CPU); the differences
 above are the size of that effect, and the `0.7` pack was verified to answer `4`, `Paris` and a fluent reply. The
 `v0.8.0-ada.1` column uses the fused int8 v2 prompt kernels for IQ3 (fp32 accumulation differs from MMQ by ~1.6e-4 rel
-RMS per layer); `v20_io.py` reports 0.000 GiB written beside all three packs (the engine's own log only).
+RMS per layer); the I/O check reports 0.000 GiB written beside all three packs (the engine's own log only).
 
 ## Supported models
 
@@ -208,25 +215,25 @@ but nobody has loaded live weights for them on this card.
 ## Reference benchmarks (v2.0 vs v1.0)
 
 Reference machine: RTX 3060 Laptop **6 GB** (`sm_86`), i7-12700H, **24 GB DDR5**, Windows 11 x64, CUDA 13.4, NVMe.
-Pack: `Qwen4-35B-A3B-UD-IQ3_XXS-opt-v4.basalt` (15.6 GiB), `kv int8`, `kv-resident 32768`, `max-context 262144`,
-DFlash 2 `spec 4`, `vision: dynamic`, resident experts with `resident-budget-gib 9.0` and `ram-reserve-mib 768`,
-`pool-workers 9`, display awake.
+Pack: `Qwen4-35B-A3B-UD-IQ3_XXS` (15.6 GiB), `kv: int8`, `kv-resident: 32768`, `max-context: 262144`,
+DFlash 2 `spec: 4`, `vision: dynamic`, resident experts with `resident-budget-gib` 9.0 and a 768 MiB `ram-reserve-mib`,
+`pool-workers: 9`, display awake.
 
 | Metric | `v2.0` (`v0.8.0-ada.1` base) | `v1.0` (`0.5.7` build, same machine) |
 | --- | --- | --- |
-| Load (IQ3 daily) | **19.1 – 21.2 s** | 28.2 s |
+| Load (IQ3) | **19.1 – 21.2 s** | 28.2 s |
 | Prefill (36K prompt) | **2,815 – 2,828 tok/s** | 2,263 tok/s |
 | Decode (128 tokens, `--spec 4`) | **66.1 – 66.5 tok/s** | 63.0 tok/s |
 | Decode, 36K prefix reused (T2) | **88.9 tok/s** | 70.5 tok/s |
 | Decode, 4096-token answer | **83.0 – 84.2 tok/s** | 76.4 tok/s |
-| Prefill, 64K prompt (back-to-back, daily config) | **2,842 – 2,980 tok/s** ✓ (fresh server 2,978 – 2,980) | 2,290 tok/s ✓ |
+| Prefill, 64K prompt (back-to-back, reference config) | **2,842 – 2,980 tok/s** ✓ (fresh server 2,978 – 2,980) | 2,290 tok/s ✓ |
 | Prefill, 64K / 96K / 204K passkeys (`0.7.3-ada.6` build of this branch) | 2,464 / 2,412 / 2,360 tok/s ✓ | 2,290 / 2,240 / 2,116 tok/s ✓ |
 | Perplexity (8K slice A, IQ3, fused kernels) | **7.1861** (MMQ path 7.1698) | 7.1763 |
 | Perplexity (8K slice A, NVFP4 repack) | **7.2582** | 7.2840 |
 | Perplexity (8K slice A, stock `0.7` NVFP4) | **7.3405** | 7.3176 |
 | Perplexity, 6-domain mean (IQ3, `kv int8`) | **3.0753** (gate ≤ 3.08) | — |
-| 42 machine-graded tasks (`grammar: true`) | **42/42 greedy, 42/42 seed 11, 41/42 seed 29** (one sampled miss on `re-02`; 42/42/42 on the `0.7.3-ada.6` build) | 42/42 (grammar off in `v1.0`) |
-| 85 hard tasks (`bench/v3_tasks_hard.py`) | **80/85 greedy, 75/85 seed 11** (IQ3); **80/85, 77/85** (stock `0.7`) | — |
+| 42 machine-graded tasks (`grammar: true`) | **42/42 greedy, 42/42 seed 11, 41/42 seed 29** (one sampled miss; 42/42/42 on the `0.7.3-ada.6` build) | 42/42 (grammar off in `v1.0`) |
+| 85 hard tasks | **80/85 greedy, 75/85 seed 11** (IQ3); **80/85, 77/85** (stock `0.7`) | — |
 | Bytes the engine wrote to disk | **21 KiB of its own log; 0 B to any pack** | 0 B |
 | Teardown | **0 MiB VRAM**, no process left behind | — |
 
@@ -239,44 +246,44 @@ placement (the GPU rounds expert products differently from the CPU).
 
 `v2.0` pinned `spec: 4` (DFlash 2 / MTP windows up to 4, suffix lookup up to 6). `spec: 8` — the default upstream
 picks when a DFlash 2 drafter is loaded — widens the verify graph to at most 8 rows (61.5 MiB of device buffers vs
-52.6 MiB) and lets the suffix drafter fill 7 tokens per window. Paired alternating A/B on the daily config
-(`IQ3_XXS-opt-v4`, 5 pairs, placement identical at 9.3 GiB; `spec 8` uses 61.5 MiB of device buffers vs 52.6 MiB):
+52.6 MiB) and lets the suffix drafter fill 7 tokens per window. Paired alternating A/B on the reference configuration
+(`IQ3_XXS`, 5 pairs, placement identical at 9.3 GiB; `spec 8` uses 61.5 MiB of device buffers vs 52.6 MiB):
 
-| Metric (IQ3 daily, 5 alternating pairs) | `spec: 4` (v2.0) | `spec: 8` (v2.1) | delta |
+| Metric (IQ3, 5 alternating pairs) | `spec: 4` (v2.0) | `spec: 8` (v2.1) | delta |
 | --- | --- | --- | --- |
 | 36K T1 prefill | 2,833 tok/s (2,824 – 2,843) | 2,834 tok/s (2,829 – 2,844) | 0 % |
 | T1 decode (fresh 128-token answer) | 67.0 tok/s (66.3 – 78.1) | 65.7 tok/s (63.6 – 66.4) | −1.5 % |
 | T2 decode (36K prefix reused, 128 tok) | 89.8 – 90.5 tok/s | **96.7 tok/s** (95.7 – 97.0) | **+7–8 %** |
-| `d4096` decode (332-token vs 379-token answer) | 83.2 tok/s (83.0 – 86.7) | **91.2 tok/s** (89.7 – 91.6) | **+9.6 %** |
+| Long-answer decode (332 vs 379 tokens) | 83.2 tok/s (83.0 – 86.7) | **91.2 tok/s** (89.7 – 91.6) | **+9.6 %** |
 | Code-repetition prompt, 400 tok (2 pairs) | 96.7 – 97.4 tok/s | **113.4 – 114.0 tok/s** | **+17 %** |
 
 `spec: 6` gives the same 8-token maximum window as `spec: 8` (the verifier caps there) and the same numbers on T1 and
 the long answer (92.4–92.6 tok/s); `spec: 8` measured faster on T2 (96.7 vs 92.2) and matches the upstream default, so
-the daily config uses `spec: 8`. The long-answer request ends at a different length between window shapes (332 vs 379
+the reference configuration uses `spec: 8`. The long-answer request ends at a different length between window shapes (332 vs 379
 tokens): the greedy trajectory diverges where batched rows round differently, as the prefill note above says; both are
 correct greedy continuations of their own window shapes. `--suffix-draft 3` stays on: on the code-repetition prompt it
 gives 96.7 tok/s vs 77.2–79.6 with it off at `spec: 4`.
 
-### Config-file A/B: v2.0 vs v2.1 JSONs
+### Configuration A/B: `spec: 4` vs `spec: 8`
 
-The same binary against the real config files (`basalt_config-v080-iq3-daily-262k-v20.json` with `spec: 4` vs the v2.1
-`…-daily-262k.json` with `spec: 8`, no CLI overrides), five alternating pairs:
+The same binary against a `spec: 4` configuration vs the `spec: 8` default configuration (no CLI overrides), five
+alternating pairs:
 
-| Metric (actual JSON configs, 5 pairs) | v2.0 JSON (`spec: 4`) | v2.1 JSON (`spec: 8`) | delta |
+| Metric (5 pairs) | `spec: 4` (v2.0 config) | `spec: 8` (v2.1 config) | delta |
 | --- | --- | --- | --- |
 | Load | 19.1–21.7 s | 19.1 s | 0 |
 | 36K T1 prefill | 2,802.9 median (2,670 – 2,818) | 2,802.6 (2,799 – 2,815) | 0 % |
 | Fresh 128-token decode (T1) | 71.2 median (64.1 – 76.6) | 68.8 (68.7 – 71.3) | −3.4 % |
 | 36K-reused 128-token (T2) | 92.4 median (86.2 – 96.3) | 86.6 median (86.0 – 97.6, bimodal) | −6.3 % this sample |
-| Long answer (`d4096`, 332–379 tok) | 83.6 median (79.8 – 87.6) | **92.3** (91.5 – 92.4) | **+10.4 %** |
+| Long answer (332–379 tok) | 83.6 median (79.8 – 87.6) | **92.3** (91.5 – 92.4) | **+10.4 %** |
 | Quoted-code prompt, 400 tok (2 pairs) | 97.5 – 98.0 | **115.2 – 115.5** | **+17.7 %** |
 
-`d4096` is the clean signal: every paired run wins by +8.5–15.8 %. T2 is a ~1.4 s decode and swings ±10 % run to run
+The long-answer run is the clean signal: every paired run wins by +8.5–15.8 %. T2 is a ~1.4 s decode and swings ±10 % run to run
 (identical `47/64` draft statistics produced both 86.0 and 97.6 tok/s); combined with the earlier five CLI pairs the
 ten-pair T2 median is 90.2 → **96.5 (+7 %)**. Short fresh 128-token decodes pay 1.5–3.4 % for the wider verify;
 long and structured answers gain 10–18 %. `spec: 4` remains a one-line fallback if a use case is only short replies.
 
-### Hard task suite (`v3_tasks_hard.py`)
+### Hard task suite (85 hard tasks)
 
 85 strict machine-graded tasks, run with `grammar: true`, greedy and seed 11 (T=1.0, top_p 0.95, top_k 20):
 20 hard RE/systems (ABI, struct layout, IEEE bits, CRC32, popcount, magic division, CUDA ballot/shuffle, ABA/UAF/strict
@@ -289,8 +296,8 @@ patches applied in order).
 
 | pack | phase | RE | code | tool | math | long | TOTAL |
 |---|---|---|---|---|---|---|---|
-| IQ3_XXS-opt-v4 | greedy | 19/20 | 18/20 | 19/20 | 14/15 | 10/10 | **80/85** |
-| IQ3_XXS-opt-v4 | seed 11 | 18/20 | 17/20 | 17/20 | 13/15 | 10/10 | **75/85** |
+| IQ3_XXS | greedy | 19/20 | 18/20 | 19/20 | 14/15 | 10/10 | **80/85** |
+| IQ3_XXS | seed 11 | 18/20 | 17/20 | 17/20 | 13/15 | 10/10 | **75/85** |
 | stock 0.7 NVFP4 | greedy | 17/20 | 19/20 | 19/20 | 15/15 | 10/10 | **80/85** |
 | stock 0.7 NVFP4 | seed 11 | 19/20 | 19/20 | 16/20 | 14/15 | 9/10 | **77/85** |
 
@@ -305,7 +312,7 @@ picking the integer branch, one composition assert at temperature). Multi-hop lo
   this branch; the 88.9 tok/s T2 above already includes it).
 - `--kv k8v5` was benchmarked once on the IQ3 pack: 36K T1 2,295.7 tok/s, T2 84.4, 4096 decode 80.0, ceiling 262,144 —
   not adopted (slower prefill than `int8` + fused).
-- The daily config keeps `eos-ids: 248046` (these packs end a turn on `<|im_end|>`; the default list also has
+- The reference configuration keeps `eos-ids: 248046` (these packs end a turn on `<|im_end|>`; the default list also has
   `<|endoftext|>` 248044, which cuts long thinking short), `checkpoint-pool-mib: 512` (the 32768-token periodic
   checkpoint survives; 256 holds only three checkpoints and the root pin evicts it), and `adapt-swaps: 12`.
 
@@ -366,7 +373,7 @@ Linux build and test notes:
 
 ### `vram-reserve-mib: 128` on a 6 GB Linux card
 
-With the Windows daily config (`vram-reserve-mib: 256`) this box measured 1,709–1,849 tok/s on 36K/64K prompts and
+With a 256 MiB `vram-reserve-mib` this box measured 1,709–1,849 tok/s on 36K/64K prompts and
 55.5–63.8 tok/s decode. The engine log shows why:
 
 - Startup picks `prompt chunk 8192 -> 4096 tokens` and `init_prompt()` lowers the link's `stream_all_min` from 8192 to
@@ -398,40 +405,39 @@ During a 522,973-token prompt the elastic KV grows and shrinks the VRAM expert c
 cache above its 1.25 GiB keep can lend. `int8` falls to **chunk 512** (MMQ path, no fused kernels); `nvfp4` holds
 **chunk 2048** (fused stream-all path):
 
-| 522,973-token prompt, needle at 80 % depth (`v080_longctx.py`, daily settings) | `int8` 524K | `nvfp4` 524K |
+| 522,973-token prompt, needle at 80 % depth | `int8` 524K | `nvfp4` 524K |
 | --- | --- | --- |
 | Load | 21.1 s | 21.2 s |
 | RAM tier placed / SSD experts | 6.7 GiB / 3,620 (4.7 GiB) | **9.3 GiB / 1,544 (2.0 GiB)** |
 | Prefill chunk at depth | 512 | **2048** |
 | Prefill | 461.7 tok/s (1,134 s) | **1,360.5 tok/s (386 s, 2.95×)** |
 | Decode | 43.9 tok/s | **46.8 tok/s** |
-| Needle `AMBER-5521` | ✓ | ✓ |
+| Needle code returned | ✓ | ✓ |
 | Follow-up (507,904 reused + 15,090 fresh) | 374.6 tok/s ✓ | **1,088.5 tok/s** ✓ |
 | PPL slice A (8K, 16K ctx) | 7.1861 | 7.2046 (+0.26 %) |
 
 `k8v4` at 524K loads with 9.3 GiB placed (1,558 SSD, floor 4.0 GiB) and measures 1,919 tok/s on the 36K probe
 (`int8` 1,218 in the same placement-limited state, `nvfp4` 2,543).
 
-Config-file A/B at 524K — the old `int8`/spec 4/budget 8.0/reserve 1024 JSON vs the new
-`nvfp4`/spec 8/budget 9.0/reserve 768 JSON, two alternating 36K probes:
+Configuration A/B at 524K — the `int8` configuration (`spec: 4`, `resident-budget-gib` 8.0, 1024 MiB `ram-reserve-mib`)
+vs the `nvfp4` configuration (`spec: 8`, `resident-budget-gib` 9.0, 768 MiB `ram-reserve-mib`), two alternating 36K probes:
 
-| 36K probe (2 pairs) | v2.0 524K JSON (`int8`) | v2.1 524K JSON (`nvfp4`) |
+| 36K probe (2 pairs) | `int8` 524K config | `nvfp4` 524K config |
 | --- | --- | --- |
 | RAM floor (file cache) of free | 5.7–6.0 GiB (2.5–2.8) of 11.5–11.9 | **3.1 GiB (0.0) of 14.3–14.4** |
 | RAM tier placed / loaded | 5.7–6.4 GiB → 9.9–10.5 GiB | **9.2–9.3 GiB → 13.5 GiB** |
 | SSD experts | 3,869–4,378 (5.0–5.7 GiB) | **1,544 (2.0 GiB)** |
 | 36K T1 prefill | 1,181.9 / 1,227.7 tok/s | **2,538.0 / 2,533.0 tok/s (2.1×)** |
-| `d4096` decode | 73.9 / 75.9 tok/s | **92.2 / 91.9 tok/s (+22 %)** |
+| Long-answer decode | 73.9 / 75.9 tok/s | **92.2 / 91.9 tok/s (+22 %)** |
 
 The larger host KV reservoir (`int8` 5.16 GiB vs `nvfp4` 2.58 GiB at 524,288 cells) is the deterministic cause: an
 `int8` 36K probe at budget 9.0 / reserve 768 still saw 11.8 GiB free / floor 5.3 GiB, so the KV format — not the
-budget tweak — is the lever. The **524K preset now uses `kv: nvfp4`,
-`kv-resident: 32768`, `prefill: 8192`, `max-context: 524288`, `spec: 8`, `resident-budget-gib: 9.0`,
-`ram-reserve-mib: 768`** (`basalt_config-v080-iq3-524k.json`; the old `int8` config kept as
-`basalt_config-v080-iq3-524k-int8.json`). `kv-resident` 32768 vs 16384 and `prefill` 4096 vs 8192 were within noise on
-the 36K probe (2,533–2,555 tok/s). The 768K preset stays on `k8v4` (host reservoir 4.0 GiB at 524K but 6.0 GiB at
-786,432; `nvfp4`'s elastic ceiling is 655–671K cells, below 768K; `k8v4` reaches 720,896 cells) and moved to `spec: 8`
-and `ram-reserve-mib: 768`. The 1M preset moved to `spec: 8` and remains unreachable (ceiling ~721K cells).
+budget tweak — is the lever. The **524K configuration now uses `kv: nvfp4`, `kv-resident: 32768`, `prefill: 8192`,
+`max-context: 524288`, `spec: 8`, `resident-budget-gib` 9.0 and a 768 MiB `ram-reserve-mib`**. `kv-resident` 32768 vs
+16384 and `prefill` 4096 vs 8192 were within noise on the 36K probe (2,533–2,555 tok/s). The 768K configuration stays
+on `k8v4` (host reservoir 4.0 GiB at 524K but 6.0 GiB at 786,432; `nvfp4`'s elastic ceiling is 655–671K cells, below
+768K; `k8v4` reaches 720,896 cells) and moved to `spec: 8` and a 768 MiB `ram-reserve-mib`. The 1M configuration moved
+to `spec: 8` and remains unreachable (ceiling ~721K cells).
 
 Placement note: the `ram floor` line prints `avail` after the KV reservoir is allocated. A repeated load or a busier
 host can see ~2 GiB less free and jump the file-cache keep; the numbers above were taken on clean loads (19.6 GiB OS
@@ -466,7 +472,7 @@ python tools/convert/convert.py \
 ```
 
 Run on the same RTX 3060 Laptop 6 GB (`-DBASALT_MODELS=inkling2` build; config: `max-context 8192`,
-`max-running 1`, `ram-reserve-mib 768`, default `kv fp16`):
+`max-running 1`, 768 MiB `ram-reserve-mib`, default `kv fp16`):
 
 | Check | Result |
 | --- | --- |
@@ -491,8 +497,8 @@ window configuration and the KV format.
 
 | Kernel | Regs | SMEM / stack | Blocks per SM (GA106) | Note |
 | --- | --- | --- | --- | --- |
-| `dm_vram_kernel` (device-planned MoE, VRAM share, 256 thr) | 71–113 | 32,224 B static | 2–3 (SMEM cap 3; regs 3 at ≤85, 2 above) | the daily IQ3/NVFP4 packs use this path |
-| `mmvq_iq3s_mma_kernel<1>` (HH MoE share fallback) | 83 | 43,328 B static | 2 (SMEM cap 2) | not the daily path; 3 would need ≤33 KiB SMEM |
+| `dm_vram_kernel` (device-planned MoE, VRAM share, 256 thr) | 71–113 | 32,224 B static | 2–3 (SMEM cap 3; regs 3 at ≤85, 2 above) | the Qwen4 packs use this path |
+| `mmvq_iq3s_mma_kernel<1>` (HH MoE share fallback) | 83 | 43,328 B static | 2 (SMEM cap 2) | not the default decode path; 3 would need ≤33 KiB SMEM |
 | `decode_mma_kernel<256, …>` (GQA/QSA attention decode) | 162–206 | 44,800 B + 0–120 B stack | 1 (regs: 256 × 165 = 42 K, two blocks > 64 K) | 2 blocks need ≤128 regs |
 | `hc_fused_kernel<T, false, …>` (hyper-connection read) | 202–255 | 512 B static + dynamic | 1 (`__launch_bounds__(256, 1)`) | T=6–8 instances spill 128–448 B to local memory |
 | `v2_kernel<WT, GU>` (fused int8 v2 prefill) | 254–255 | dynamic `V2<WT,GU>::SMEM` | 1–2 via `cudaOccupancyMaxActiveBlocksPerMultiprocessor` | stream/PCIe-bound on 6 GB; microbench 1.2–1.8 × MMQ |
@@ -501,7 +507,7 @@ Audit findings per item:
 
 - **Fused int8 v2 coverage is complete for the IQ3 pack.** `v2_gu_covered` = IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_XS, Q4_K,
   Q8_0 and `v2_d_covered` = Q2_0, IQ4_NL, Q4_K, Q8_0, IQ4_XS, IQ2_XXS/XS/S, IQ3_XXS/S — every gate/up and down format
-  of `IQ3_XXS-opt-v4` (and the NVFP4 repack's Q4_K down) is covered; all 40 layers run the fused path (engine log:
+  of `IQ3_XXS` (and the NVFP4 repack's Q4_K down) is covered; all 40 layers run the fused path (engine log:
   `prompt experts on the v2 native kernels`). No format remains to add in these packs. The stream-all threshold follows
   the chunk (`init_prompt` lowers it to the 4096-token chunk the 6 GB expert cache lends); an 8192-token chunk would need
   ~3.5 GiB of cache slots against the 1.25 GiB reserve and does not fit on a 6 GB card, and `prefill: 2048` is slower
@@ -527,7 +533,7 @@ Audit findings per item:
 - `DeepSeek-V4.1-Flash` (`deepseek41`) is not built for `sm_86`: its attention index uses thread-block clusters
   (`sm_90+`). `cmake/models.cmake` leaves it out of a below-`sm_90` build automatically.
 - `0.8.0`'s LM head of a `0.5.7` pack, `k8v4`/`k8v5` KV modes and the `nvfp4` KV are upstream features that run on
-  `sm_86` where their kernels allow; the daily config stays on `kv int8` with `--kv-resident 32768`. `--kv k8v5` was
+  `sm_86` where their kernels allow; the reference configuration stays on `kv int8` with `--kv-resident 32768`. `--kv k8v5` was
   benchmarked once on the IQ3 pack (36K T1 2,295.7 tok/s vs 2,815–2,828 for `int8` + fused, T2 84.4, 4096 decode 80.0)
   and not adopted (slower prefill).
 - Linux is exercised live on the `0.8.0` base (see [Linux x64 verification](#linux-x64-verification)); the benchmark
@@ -538,7 +544,7 @@ Audit findings per item:
 - The other six architectures besides Qwen4-35B-A3B and Inkling 2 Mini compile and their CPU/parity tests run, but no
   live weights for them were loaded on this card; video input needs FFmpeg shared libraries that are not shipped.
 
-## Console and the daily memory floor (v0.8.0 notes)
+## Console and RAM-floor notes (v0.8.0)
 
 - **ANSI in `cmd.exe`.** The server colours its `[server]` lines when stdout is a tty, and `cmd.exe` reports a tty
   without `ENABLE_VIRTUAL_TERMINAL_PROCESSING`, printing ESC as `←`. `basalt.exe` turns VT processing on for
@@ -547,9 +553,10 @@ Audit findings per item:
   plain text when the console refuses.
 - **RAM floor and `resident-budget-gib`.** 0.8.0 sizes the expert RAM tier against `ram_reserve + 2 GiB`
   (`kPostPlanHostBytes`) plus `file_cache_keep` (0.6–1.9 GiB while experts stay on SSD, floor 4 GiB) plus pin
-  tracking. With the old `ram-reserve-mib 1536` that floor reads 4.4–5.6 GiB depending on free RAM at load, the
+  tracking. With an old `ram-reserve-mib` of 1536 MiB that floor reads 4.4–5.6 GiB depending on free RAM at load, the
   placed tier drops to 8.3 GiB and ~2,383 experts (3.1 GiB) spill to the SSD → 64K prefill 2,525–2,834 tok/s vs
-  2,900+ when the tier is placed in full. The daily config now uses `ram-reserve-mib 768` + `resident-budget-gib 9.0`:
+  2,900+ when the tier is placed in full. The reference configuration now uses a 768 MiB `ram-reserve-mib` +
+  `resident-budget-gib` 9.0:
   floor 3.1 GiB, file-cache keep 0, placed 9.0 GiB, 2.1 GiB on SSD, 64K prefill 2,840–2,980 tok/s back-to-back
   (fused int8 v2 fires on every run: `prompt experts on the v2 native kernels`).
 
@@ -567,16 +574,16 @@ Audit findings per item:
   `kv_q4_parity`, `prefill_fused_iq_test`, `dec_moe_parity_{nvfp4,a3b,a3b_mxfp8,kq,a3b_kq}`, `dec_moe_peer_tile_parity`)
   all pass (`dec_moe_parity_a3b_kq` failed once inside the sequence and passed alone in 10.1 s, the same transient seen
   pre-rebase). `serve/tests`: **2349 passed, 55 skipped, 13 failed** — the pre-rebase failure set (verified on the
-  backup branch: Windows temp-file/signal/path tests, `test_lifecycle` WinError text, `test_salty_api` doc-search
+  pre-rebase tree: Windows temp-file/signal/path tests, `test_lifecycle` WinError text, `test_salty_api` doc-search
   ranking) after refreshing the LF `serve/web` files; `node` `.cjs` 6/6; `test_inkling2_gguf.py` 6/6. No CUDA source
   changed: `compute-sanitizer --tool memcheck` (0 errors) and `--tool racecheck` (0 hazards) re-run on
   `dec_moe_parity --a3b-gsq`.
-- **Config-file A/B (v2.0 vs v2.1 JSONs, same binary):** daily `d4096` 83.6 → **92.3 tok/s (+10.4 %)**, quoted-code
+- **Configuration A/B (`spec: 4` vs `spec: 8`, same binary):** long-answer 83.6 → **92.3 tok/s (+10.4 %)**, quoted-code
   97.7 → **115.4 (+17.7 %)**, 36K prefill 0 %, T2 ten-pair median 90.2 → 96.5 (+7 %), fresh 128-token −3.4 %;
-  524K JSON 36K prefill **2.1×** (2,533–2,538 vs 1,182–1,228), `d4096` **+22 %** (tables above).
-- Live (daily IQ3 config, `spec: 8`): two sweeps 36K T1 pp **2,776–2,793**, T2 **94.1–94.9**, `d4096` **89.8–92.4**
-  (n=379) — within the ±2–3 % / ±5–8 % band of the pre-rebase 2,810–2,849 / 96.2–99.7 / 89.1–91.6; `v20_io.py`
+  524K 36K prefill **2.1×** (2,533–2,538 vs 1,182–1,228), long-answer **+22 %** (tables above).
+- Live (IQ3 reference config, `spec: 8`): two sweeps 36K T1 pp **2,776–2,793**, T2 **94.1–94.9**, long-answer **89.8–92.4**
+  (n=379) — within the ±2–3 % / ±5–8 % band of the pre-rebase 2,810–2,849 / 96.2–99.7 / 89.1–91.6; I/O check
   **0.000 GiB** on all three packs, packs unchanged; `vision: dynamic` `Red → OK` (`cache_n 294`); SSE tool edges pass
-  (`anyOf`, literal `</parameter>`, `tool_choice: none` with `cache_n 39`, code fence not a call); `v20_tasks.py`
-  (grammar on) **41/42 greedy (`re-02`), 42/42 s1, 42/42 s2**; `v3_tasks_hard.py` **78/85 greedy, 78/85 s1** (s1 +2 vs
+  (`anyOf`, literal `</parameter>`, `tool_choice: none` with `cache_n 39`, code fence not a call); 42 grammar tasks
+  (grammar on) **41/42 greedy (one borderline task), 42/42 seed 11, 42/42 seed 29**; 85 hard tasks **78/85 greedy, 78/85 seed 11** (+2 on seed 11 vs
   pre-rebase 76/85); PPL slice A **7.1861**; 6-domain mean **3.0753** (identical to pre-rebase).
