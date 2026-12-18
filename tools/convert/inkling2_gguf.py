@@ -16,6 +16,13 @@ tools/convert/convert.py.
   vision/mmproj       copied from --mmproj or --sections-from if supplied
   tokenizer/*, meta   extracted from the source GGUF
 
+A quantized GGUF whose layers mix NVFP4 (type 40) and other encodings (Unsloth UD dynamic quants, with a
+`blk.N.ffn_*_exps.scale` F32 [n_expert] sidecar for the per-expert matrix scale) keeps each layer that carries no NVFP4
+matrix or sidecar as stored when its types are supported; a layer that carries any NVFP4 matrix or sidecar is written
+all-NVFP4: an NVFP4 matrix's blocks are copied as stored with its sidecar scale, and any other matrix of the layer is
+dequantized, scaled by its sidecar when present, and rounded to NVFP4. Every NVFP4 blob ends in the FP32
+{s_gate, s_up, s_down, 0} tail.
+
 Needs numpy.
 """
 from __future__ import annotations
@@ -174,6 +181,53 @@ def _expert_nvfp4_passthrough_job(args):
         out.append(bytes(H.pread(gu_path, gu_off + e * gu_eb, gu_eb)))
         out.append(bytes(H.pread(dn_path, dn_off + e * dn_eb, dn_eb)))
         out.append(np.array([gu_scale[e], gu_scale[e], dn_scale[e], 0.0], dtype="<f4").tobytes())
+    return b"".join(out)
+
+
+def _expert_nvfp4_layer_job(args):
+    """Experts [e0, e1) of one mixed layer as an all-NVFP4 blob: [gate | up | down | tail]. An NVFP4 source matrix is
+    copied as stored with its sidecar scale (`s_gu[e]` / `s_dn[e]`, gate and up share the gate_up tensor's scale); any
+    other matrix is dequantized, multiplied by its sidecar scale when present, and rounded to NVFP4 with its own FP32
+    matrix scale."""
+    (gu_p, gu_off, gt, dn_p, dn_off, dt, gu_eb, dn_eb, inter, hidden, s_gu, s_dn, e0, e1) = args
+    gate_b = inter * _row_bytes("NVFP4", hidden)
+    out = []
+    for e in range(e0, e1):
+        tail = [0.0, 0.0, 0.0, 0.0]
+        if gt == "NVFP4":
+            raw = bytes(H.pread(gu_p, gu_off + e * gu_eb, gu_eb))
+            gate, up = raw[:gate_b], raw[gate_b:2 * gate_b]
+            tail[0] = tail[1] = float(s_gu[e])
+        else:
+            mat = _read_f32(gu_p, gu_off + e * gu_eb, gu_eb, gt).reshape(2 * inter, hidden)
+            if s_gu is not None:   # the sidecar scales the dequantized values of a non-NVFP4 tensor
+                mat = mat * np.float32(s_gu[e])
+            parts = []
+            for i, m in enumerate((mat[:inter], mat[inter:])):
+                if not np.isfinite(m).all():
+                    return f"expert {e}: a non-finite value"
+                gs = H.Q.fp4q_global(float(np.abs(m).max()))
+                codes, sc = H.Q.fp4q_rows(m, gs)
+                parts.append(C.nvfp4_rows(codes, sc).tobytes())
+                tail[i] = float(gs)
+            gate, up = parts
+        if dt == "NVFP4":
+            dn = bytes(H.pread(dn_p, dn_off + e * dn_eb, dn_eb))
+            tail[2] = float(s_dn[e])
+        else:
+            m = _read_f32(dn_p, dn_off + e * dn_eb, dn_eb, dt).reshape(hidden, inter)
+            if s_dn is not None:
+                m = m * np.float32(s_dn[e])
+            if not np.isfinite(m).all():
+                return f"expert {e}: a non-finite value"
+            gs = H.Q.fp4q_global(float(np.abs(m).max()))
+            codes, sc = H.Q.fp4q_rows(m, gs)
+            dn = C.nvfp4_rows(codes, sc).tobytes()
+            tail[2] = float(gs)
+        out.append(gate)
+        out.append(up)
+        out.append(dn)
+        out.append(np.array(tail, dtype="<f4").tobytes())
     return b"".join(out)
 
 
@@ -356,18 +410,60 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     # Validate expert layers & determine target expert type
     if len(experts_gu) != n_layers or len(experts_dn) != n_layers:
         die(f"expected {n_layers} expert layers, found {len(experts_gu)} gate_up and {len(experts_dn)} down")
-    # The expert type is per layer, not per file: the UD GGUFs upsize a few layers (Q8_0 in UD-Q4_K_XL, BF16 in
-    # UD-Q8_K_XL) and keep NVFP4 for the rest, while ISTA GSQ-RCO files mix stored IQ/Q2_0 layers with K-quant dense
-    # weights. NVFP4 layers are copied whole (their scale tensor becomes the blob's FP32 tail), Q8_0 and the other
-    # stored types are copied as stored, and BF16/F16 layers are quantized to NVFP4.
     nvfp4_blob = (2 * inter * S.nvfp4_row_bytes(hidden)
                   + hidden * S.nvfp4_row_bytes(inter)
                   + S.NVFP4_TAIL)
-    layer_types: list[tuple[str, str, int, int, int, int, str]] = []
+    # layer_types: (mode, out_gt, out_dt, gu_eb, dn_eb, src_gt, src_dt, s_gu, s_dn)
+    #   quant: BF16/F16 -> NVFP4 through _expert_nvfp4_job
+    #   nvfp4: both NVFP4 copied through _expert_nvfp4_passthrough_job
+    #   mixed: any NVFP4 matrix or `.scale` sidecar -> all-NVFP4 through _expert_nvfp4_layer_job
+    #   stored: the GGUF's encoding copied as stored
+    layer_types: list[tuple[str, int, int, int, int, str, str, np.ndarray | None, np.ndarray | None]] = []
     for l in range(n_layers):
         gt = experts_gu[l][1].type_name
         dt = experts_dn[l][1].type_name
-        if gt in ("BF16", "F16") or dt in ("BF16", "F16"):
+        scales = {}
+        for kind, sidekey, tbl in (("gate_up", "ffn_gate_up_exps", expert_gu_scale),
+                                   ("down", "ffn_down_exps", expert_dn_scale)):
+            side = tbl.get(l)
+            if side is None:
+                continue
+            path, sti, off = side
+            if sti.type_name != "F32" or tuple(sti.shape) != (n_expert,):
+                die(f"blk.{l}.{sidekey}.scale is {sti.type_name} {list(sti.shape)}; expected F32 [{n_expert}]")
+            scales[kind] = np.frombuffer(bytes(H.pread(path, off, n_expert * 4)), dtype="<f4").copy()
+        s_gu, s_dn = scales.get("gate_up"), scales.get("down")
+        has_side = s_gu is not None or s_dn is not None
+        if gt == "NVFP4" and dt == "NVFP4":
+            if s_gu is None or s_dn is None:
+                die(f"layer {l}: an NVFP4 layer needs a blk.{l}.ffn_gate_up_exps.scale and ffn_down_exps.scale FP32 [{n_expert}] tensor")
+            try:
+                gu_eb = 2 * inter * _row_bytes(gt, hidden)
+                dn_eb = hidden * _row_bytes(dt, inter)
+            except S.ConvertError as e:
+                die(f"layer {l} experts: {e}")
+            for kind, (_, ti, _), eb in (("gate_up", experts_gu[l], gu_eb), ("down", experts_dn[l], dn_eb)):
+                if ti.expected_bytes() != n_expert * eb:
+                    die(f"layer {l} {kind} experts: {ti.expected_bytes()} bytes, expected {n_expert} x {eb}")
+            layer_types.append(("nvfp4", NVFP4, NVFP4, gu_eb, dn_eb, gt, dt, s_gu, s_dn))
+        elif gt == "NVFP4" or dt == "NVFP4" or has_side:
+            for kind, t, t_side, sidekey in (("gate_up", gt, s_gu, "ffn_gate_up_exps"), ("down", dt, s_dn, "ffn_down_exps")):
+                if t == "NVFP4":
+                    if t_side is None:
+                        die(f"layer {l} {kind} experts are NVFP4 without a blk.{l}.{sidekey}.scale tensor")
+                elif t not in FLOAT_TYPES and t not in DEQUANT_TYPES:
+                    die(f"layer {l} {kind} experts are {t}; an NVFP4 layer needs NVFP4, F32/BF16/F16 or a "
+                        f"dequantizable type")
+            try:
+                gu_eb = 2 * inter * _row_bytes(gt, hidden)
+                dn_eb = hidden * _row_bytes(dt, inter)
+            except S.ConvertError as e:
+                die(f"layer {l} experts: {e}")
+            for kind, (_, ti, _), eb in (("gate_up", experts_gu[l], gu_eb), ("down", experts_dn[l], dn_eb)):
+                if ti.expected_bytes() != n_expert * eb:
+                    die(f"layer {l} {kind} experts: {ti.expected_bytes()} bytes, expected {n_expert} x {eb}")
+            layer_types.append(("mixed", NVFP4, NVFP4, gu_eb, dn_eb, gt, dt, s_gu, s_dn))
+        elif gt in ("BF16", "F16") or dt in ("BF16", "F16"):
             if gt != dt or gt not in ("BF16", "F16"):
                 die(f"layer {l}: gate_up is {gt} and down is {dt}; a BF16/F16 layer needs one type for its blob")
             try:
@@ -378,21 +474,14 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
             for kind, (_, ti, _), eb in (("gate_up", experts_gu[l], gu_eb), ("down", experts_dn[l], dn_eb)):
                 if ti.expected_bytes() != n_expert * eb:
                     die(f"layer {l} {kind} experts: {ti.expected_bytes()} bytes, expected {n_expert} x {eb}")
-            layer_types.append((gt, dt, NVFP4, NVFP4, 0, 0, "quant"))
-        elif gt == "NVFP4" or dt == "NVFP4":
-            if gt != "NVFP4" or dt != "NVFP4":
-                die(f"layer {l}: gate_up is {gt} and down is {dt}; an NVFP4 layer needs both in NVFP4")
-            for tbl, kind in ((expert_gu_scale, "ffn_gate_up_exps"), (expert_dn_scale, "ffn_down_exps")):
-                if l not in tbl or tuple(tbl[l][1].shape) != (n_expert,):
-                    die(f"blk.{l}.{kind}.scale is missing: an NVFP4 layer needs one FP32 scale per expert")
-            layer_types.append((gt, dt, NVFP4, NVFP4, 0, 0, "nvfp4"))
+            layer_types.append(("quant", NVFP4, NVFP4, gu_eb, dn_eb, gt, dt, None, None))
         elif gt == "Q8_0" and dt == "Q8_0":
             gu_eb = 2 * inter * _row_bytes(gt, hidden)
             dn_eb = hidden * _row_bytes(dt, inter)
             for kind, (_, ti, _), eb in (("gate_up", experts_gu[l], gu_eb), ("down", experts_dn[l], dn_eb)):
                 if ti.expected_bytes() != n_expert * eb:
                     die(f"layer {l} {kind} experts: {ti.expected_bytes()} bytes, expected {n_expert} x {eb}")
-            layer_types.append((gt, dt, Q8_0, Q8_0, gu_eb, dn_eb, "stored"))
+            layer_types.append(("stored", Q8_0, Q8_0, gu_eb, dn_eb, gt, dt, None, None))
         else:
             for kind, t, allowed in (("gate_up", gt, STORED_GATE_UP_TYPES), ("down", dt, STORED_DOWN_TYPES)):
                 if t not in allowed:
@@ -410,9 +499,9 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
             for kind, (_, ti, _), eb in (("gate_up", experts_gu[l], gu_eb), ("down", experts_dn[l], dn_eb)):
                 if ti.expected_bytes() != n_expert * eb:
                     die(f"layer {l} {kind} experts: {ti.expected_bytes()} bytes, expected {n_expert} x {eb}")
-            layer_types.append((gt, dt, experts_gu[l][1].type_id, experts_dn[l][1].type_id, gu_eb, dn_eb, "stored"))
+            layer_types.append(("stored", experts_gu[l][1].type_id, experts_dn[l][1].type_id, gu_eb, dn_eb, gt, dt, None, None))
     # meta wants one number; the layout below is what the engine reads per layer
-    expert_type = NVFP4 if any(out_gt == NVFP4 for _, _, out_gt, _, _, _, _ in layer_types) else experts_gu[0][1].type_id
+    expert_type = NVFP4 if any(t[1] == NVFP4 for t in layer_types) else experts_gu[0][1].type_id
 
     kv = _map_kv(src_kv, name, expert_type)
     base = ModelFile(a.sections_from, one_file=True) if a.sections_from else None
@@ -437,8 +526,8 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
             layout_lines = []
             offset = 0
             for l in range(n_layers):
-                _, _, out_gt, out_dt, gu_eb, dn_eb, mode = layer_types[l]
-                if mode in ("quant", "nvfp4"):
+                mode, out_gt, out_dt, gu_eb, dn_eb, *_ = layer_types[l]
+                if mode in ("quant", "nvfp4", "mixed"):
                     layout_lines.append((l, NVFP4, NVFP4, offset, nvfp4_blob))
                     offset += n_expert * nvfp4_blob
                 else:
@@ -446,28 +535,29 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                     offset += n_expert * (gu_eb + dn_eb)
             total_exp_bytes = offset
 
-            def _scales(tbl, l):
-                path, _, off = tbl[l]
-                return np.frombuffer(bytes(H.pread(path, off, n_expert * 4)), dtype="<f4")
-
             def expert_chunks():
                 with multiprocessing.Pool(workers) as pool:
                     for l in range(n_layers):
-                        src_gt, src_dt, _, _, gu_eb, dn_eb, mode = layer_types[l]
+                        mode, _, _, gu_eb, dn_eb, src_gt, src_dt, s_gu, s_dn = layer_types[l]
                         gu_p, _, gu_off = experts_gu[l]
                         dn_p, _, dn_off = experts_dn[l]
                         tasks = []
                         if mode == "nvfp4":
-                            gu_sc, dn_sc = _scales(expert_gu_scale, l), _scales(expert_dn_scale, l)
                             fn = _expert_nvfp4_passthrough_job
                             for e0 in range(0, n_expert, EXPERTS_PER_JOB):
                                 e1 = min(e0 + EXPERTS_PER_JOB, n_expert)
-                                tasks.append((gu_p, gu_off, dn_p, dn_off, gu_sc, dn_sc, inter, hidden, e0, e1))
+                                tasks.append((gu_p, gu_off, dn_p, dn_off, s_gu, s_dn, inter, hidden, e0, e1))
                         elif mode == "quant":
                             fn = _expert_nvfp4_job
                             for e0 in range(0, n_expert, EXPERTS_PER_JOB):
                                 e1 = min(e0 + EXPERTS_PER_JOB, n_expert)
                                 tasks.append((gu_p, gu_off, src_gt, dn_p, dn_off, src_dt, inter, hidden, e0, e1))
+                        elif mode == "mixed":
+                            fn = _expert_nvfp4_layer_job
+                            for e0 in range(0, n_expert, EXPERTS_PER_JOB):
+                                e1 = min(e0 + EXPERTS_PER_JOB, n_expert)
+                                tasks.append((gu_p, gu_off, src_gt, dn_p, dn_off, src_dt, gu_eb, dn_eb, inter, hidden,
+                                              s_gu, s_dn, e0, e1))
                         else:
                             fn = _expert_stored_job
                             for e0 in range(0, n_expert, EXPERTS_PER_JOB):
@@ -480,7 +570,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
 
             job.chunks("experts", expert_chunks(), total_exp_bytes)
 
-            if any(out_gt == NVFP4 for _, _, out_gt, _, _, _, _ in layer_types):
+            if any(out_gt == NVFP4 for _, out_gt, _, _, _, *_ in layer_types):
                 layout_txt = S.nvfp4_layout_text(n_expert, total_exp_bytes, layout_lines)
             else:
                 hdr = f"# experts v6: layer gu_type d_type offset blob_bytes (n_expert {n_expert}, total {total_exp_bytes})\n"
