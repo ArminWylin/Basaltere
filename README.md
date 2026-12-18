@@ -94,7 +94,7 @@ Executables land in `bin/`: `basalt.exe` (engine: `serve`, one-shot generation, 
     "kv": "int8",
     "kv-resident": 32768,
     "drafter": "dflash2",
-    "spec": 4,
+    "spec": 8,
     "prefill": 8192,
     "max-context": 262144,
     "ple-io": "direct",
@@ -120,8 +120,8 @@ Sizing notes:
 
 - **6–8 GB VRAM cards** (e.g. RTX 3060 Laptop): keep `kv: int8` and `kv-resident: 32768`. On a 24 GB host, `resident-budget-gib: 9.0` + `ram-reserve-mib: 768` holds the engine's RAM floor near 3 GiB and places the 9 GiB expert tier in full (on a 16 GB host lower the budget to ~6–7). `0.8.0` sizes its floor as `ram-reserve-mib + 2 GiB` plus a file-cache keep while experts stay on SSD, so a 512–768 MiB reserve is the sweet spot; a too-large reserve leaves the tier short and spills more experts to the SSD. Read the `placed ram …` line at start — the budget is clamped to what the machine can spare.
 - **12–24 GB VRAM cards:** leave `resident-budget-gib` unset (auto-sized to what fits) or cap it at 12–20, raise `ram-reserve-mib` to 1024–2048, and raise `kv-resident` (e.g. 65536+) or `max-context` (524288 / 786432) as VRAM allows. More VRAM means more experts in VRAM and fewer on the SSD.
-- **Long context on small cards:** `kv-resident` is the number of KV cells per streaming layer kept in VRAM (the rest streams from pinned RAM). Lower it (e.g. `24576` with `kv: k8v4`, `prefill: 4096`) for ~700K-class contexts; `max-context: 1048576` loads and caps at the VRAM elastic-KV ceiling, refusing longer prompts rather than truncating.
-- `grammar: true`, `eos-ids: 248046`, `checkpoint-pool-mib: 512` and `adapt-swaps: 12` are the values validated for the Qwen4 packs.
+- **Long context on small cards:** for 512K-class contexts use **`kv: nvfp4`** — the KV cell is about half of `int8`'s (≈528 vs 1,056 B/cell per streaming layer), so the host KV reservoir stays ~2.6 GiB instead of ~5.2 GiB and the RAM expert tier stays placed: measured **1,361 tok/s** at 523K tokens vs 462 with `int8`, needle ✓, PPL slice A 7.2046; keep `kv-resident: 32768`, `max-context: 524288`. For ~700K-class contexts use `kv: k8v4`, `kv-resident: 24576`, `prefill: 4096`, `max-context: 786432`. `max-context: 1048576` loads and caps at the VRAM elastic-KV ceiling, refusing longer prompts rather than truncating.
+- `spec: 8` is the decode window ceiling (DFlash 2/MTP windows up to 8 rows, suffix lookup up to 7 drafts): +9–10 % long-answer decode and +17 % on quoted code against v2.0's `spec: 4`; `grammar: true`, `eos-ids: 248046`, `checkpoint-pool-mib: 512`, `adapt-swaps: 12` and `pool-workers: 9` are the values validated for the Qwen4 packs.
 - **Linux 6 GB setups:** keep `vram-reserve-mib: 128` in the daily config; with `256` the expert cache can fall just short of the 4096-token prompt chunk after the first request and prefill loses the fused path (see [Linux x64 verification](docs/ampere-sm86.md#linux-x64-verification)).
 
 ### Test it
@@ -142,7 +142,7 @@ Invoke-RestMethod http://127.0.0.1:8080/v1/chat/completions -Method Post -Conten
 
 ## Support Matrix & Benchmarks
 
-Verified end-to-end on **Windows 11 x64** and **Linux x64** (CachyOS, kernel 7.3, GCC 16.2, CUDA 13.4; packs on `ntfs3` with `--ple-io direct`) with an **RTX 3060 Laptop 6 GB + i7-12700H + 24 GB RAM** using **Qwen4-35B-A3B** (`IQ3_XXS` and stock `0.7` `NVFP4` packs, up to `524K` and `~700K` context): `2+2 → 4`, `vision: dynamic` (red image → `red`, follow-up → `OK` with cached image turn), grammar-constrained tool calls, and **0 B written** to all three test packs. The other eight `0.8.0` architectures (except `deepseek41`, skipped below `sm_90`) compile cleanly and are untested on live weights here; multi-GPU is untested.
+Verified end-to-end on **Windows 11 x64** and **Linux x64** (CachyOS, kernel 7.3, GCC 16.2, CUDA 13.4; packs on `ntfs3` with `--ple-io direct`) with an **RTX 3060 Laptop 6 GB + i7-12700H + 24 GB RAM** using **Qwen4-35B-A3B** (`IQ3_XXS` and stock `0.7` `NVFP4` packs, up to `524K` and `~700K` context): `2+2 → 4`, `vision: dynamic` (red image → `red`, follow-up → `OK` with cached image turn), grammar-constrained tool calls, and **0 B written** to all three test packs. **Inkling 2 Mini** (`inkling2`, 26.4B MoE) also ran in a sandbox on the same 6 GB card from a converted Unsloth UD-Q3_K_XL GGUF (load 19–22 s, 36–40 tok/s decode, 12.2 GiB of experts in pageable RAM; the converter handles mixed NVFP4/`.scale` GGUFs). The other seven `0.8.0` architectures (except `deepseek41`, skipped below `sm_90`) compile cleanly and are untested on live weights here; multi-GPU is untested.
 
 On Linux the verified daily configuration keeps `vram-reserve-mib: 128`: 36K/64K prefill **2,351–2,462 tok/s**, short decode **66.8 tok/s**, 0 B pack writes. Build, `O_DIRECT`, suite and tuning details: [docs/ampere-sm86.md](docs/ampere-sm86.md#linux-x64-verification).
 

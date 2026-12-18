@@ -186,15 +186,15 @@ RMS per layer); `v20_io.py` reports 0.000 GiB written beside all three packs (th
 | Qwen3.8-Flash-Next | `qwen4exp` | yes | no live weights here |
 | Qwen3.6-35B-A3B-MTP | `qwen35moe` | yes | no live weights here |
 | Qwen3.8-27B | `qwen35` | yes | no live weights here |
-| Inkling 2 Mini | `inkling2` | yes | no live weights here |
+| **Inkling 2 Mini** | `inkling2` | yes | **Yes — sandbox: Unsloth UD-Q3_K_XL GGUF converted (NVFP4/mixed), load 19–22 s, 36–40 tok/s decode, 12.2 GiB RAM experts; [details](#inkling-2-mini-on-sm_86-sandbox-test-v21)** |
 | Hy4-flash | `hy4flash` | yes (L2 bulk prefetch gated off below `sm_90`) | no live weights here |
 | ERNIE-5.5-Flash | `ernie55` | yes | no live weights here |
 | Gemma 4 | `gemma4` | yes | no live weights here |
 | GLM-5.3-Flash | `glm5next` | yes | no live weights here |
 | DeepSeek-V4.1-Flash | `deepseek41` | **not built** — its attention index uses thread-block clusters (`sm_90+`); `cmake/models.cmake` leaves it out of a below-`sm_90` build with a status note | — |
 
-The rows other than Qwen4-35B-A3B are *compile-checked*: they build and their unit/parity tests run, but nobody has
-loaded live weights for them on this card.
+The rows other than Qwen4-35B-A3B and Inkling 2 Mini are *compile-checked*: they build and their unit/parity tests run,
+but nobody has loaded live weights for them on this card.
 
 ## Reference benchmarks (v2.0 vs v1.0)
 
@@ -225,6 +225,28 @@ Noise band on this box: ±2–3 % prefill, ±5–8 % decode; the GPU settles at 
 (−3–4 % on the tail). 36K prefill is ~24 % faster than `v1.0` (fused int8 v2 kernels: 2,158 tok/s without them on this
 build), 64K prefill ~2,975 on a fresh server, decode 8–26 % faster, load ~32 % faster. The PPL column moves with expert
 placement (the GPU rounds expert products differently from the CPU).
+
+### v2.1 decode tuning: `spec: 8`
+
+`v2.0` pinned `spec: 4` (DFlash 2 / MTP windows up to 4, suffix lookup up to 6). `spec: 8` — the default upstream
+picks when a DFlash 2 drafter is loaded — widens the verify graph to at most 8 rows (61.5 MiB of device buffers vs
+52.6 MiB) and lets the suffix drafter fill 7 tokens per window. Paired alternating A/B on the daily config
+(`IQ3_XXS-opt-v4`, 5 pairs, placement identical at 9.3 GiB; `spec 8` uses 61.5 MiB of device buffers vs 52.6 MiB):
+
+| Metric (IQ3 daily, 5 alternating pairs) | `spec: 4` (v2.0) | `spec: 8` (v2.1) | delta |
+| --- | --- | --- | --- |
+| 36K T1 prefill | 2,833 tok/s (2,824 – 2,843) | 2,834 tok/s (2,829 – 2,844) | 0 % |
+| T1 decode (fresh 128-token answer) | 67.0 tok/s (66.3 – 78.1) | 65.7 tok/s (63.6 – 66.4) | −1.5 % |
+| T2 decode (36K prefix reused, 128 tok) | 89.8 – 90.5 tok/s | **96.7 tok/s** (95.7 – 97.0) | **+7–8 %** |
+| `d4096` decode (332-token vs 379-token answer) | 83.2 tok/s (83.0 – 86.7) | **91.2 tok/s** (89.7 – 91.6) | **+9.6 %** |
+| Code-repetition prompt, 400 tok (2 pairs) | 96.7 – 97.4 tok/s | **113.4 – 114.0 tok/s** | **+17 %** |
+
+`spec: 6` gives the same 8-token maximum window as `spec: 8` (the verifier caps there) and the same numbers on T1 and
+the long answer (92.4–92.6 tok/s); `spec: 8` measured faster on T2 (96.7 vs 92.2) and matches the upstream default, so
+the daily config uses `spec: 8`. The long-answer request ends at a different length between window shapes (332 vs 379
+tokens): the greedy trajectory diverges where batched rows round differently, as the prefill note above says; both are
+correct greedy continuations of their own window shapes. `--suffix-draft 3` stays on: on the code-repetition prompt it
+gives 96.7 tok/s vs 77.2–79.6 with it off at `spec: 4`.
 
 ### Hard task suite (`v3_tasks_hard.py`)
 
@@ -334,6 +356,128 @@ The remaining 13–17% prefill gap to the Windows table is the GPU power limit: 
 ~99 W and 1.45–1.7 GHz, while the Windows numbers carry a memory OC and Dynamic Boost. Short decode matches (66.8 vs
 66.1–66.5 tok/s). PCIe is Gen 4 x8 with a 13.0 GB/s host-to-device probe on both systems.
 
+## Deep context on 6 GB: `--kv nvfp4` at 524K (v2.1)
+
+The streaming KV host reservoir is allocated for the whole `max-context` at load: the 10 QSA layers × `max-context`
+cells × cell bytes. At 524,288 cells that is **~5.2 GiB for `int8`** (1,056 B/cell), ~4.0 GiB for `k8v4` (816 B) and
+**~2.6 GiB for `nvfp4`** (~528 B; E2M1 + an E4M3 scale per 16 values, Hadamard-rotated K). That reservoir enters the RAM
+floor (`ram_reserve + 2 GiB + file_cache_keep`): with `int8` the engine measures 11.8 GiB free at planning, the floor
+jumps to 5.3 GiB with a 2.3 GiB file-cache keep, and only **6.7 GiB** of experts are placed in RAM (3,620 experts /
+4.7 GiB on SSD). With `nvfp4` it measures 14.2 GiB free, the floor stays 3.1 GiB (0 file cache) and the full **9.3 GiB**
+tier is placed (1,544 experts / 2.0 GiB on SSD).
+
+During a 522,973-token prompt the elastic KV grows and shrinks the VRAM expert cache; the prompt chunk follows what the
+cache above its 1.25 GiB keep can lend. `int8` falls to **chunk 512** (MMQ path, no fused kernels); `nvfp4` holds
+**chunk 2048** (fused stream-all path):
+
+| 522,973-token prompt, needle at 80 % depth (`v080_longctx.py`, daily settings) | `int8` 524K | `nvfp4` 524K |
+| --- | --- | --- |
+| Load | 21.1 s | 21.2 s |
+| RAM tier placed / SSD experts | 6.7 GiB / 3,620 (4.7 GiB) | **9.3 GiB / 1,544 (2.0 GiB)** |
+| Prefill chunk at depth | 512 | **2048** |
+| Prefill | 461.7 tok/s (1,134 s) | **1,360.5 tok/s (386 s)** |
+| Decode | 43.9 tok/s | **46.8 tok/s** |
+| Needle `AMBER-5521` | ✓ | ✓ |
+| Follow-up (507,904 reused + 15,090 fresh) | 374.6 tok/s ✓ | **1,088.5 tok/s** ✓ |
+| PPL slice A (8K, 16K ctx) | 7.1861 | 7.2046 (+0.26 %) |
+
+`k8v4` at 524K loads with 9.3 GiB placed (1,558 SSD, floor 4.0 GiB) and measures 1,919 tok/s on the 36K probe
+(`int8` 1,218 in the same placement-limited state, `nvfp4` 2,543). The **524K preset now uses `kv: nvfp4`,
+`kv-resident: 32768`, `prefill: 8192`, `max-context: 524288`, `spec: 8`, `resident-budget-gib: 9.0`,
+`ram-reserve-mib: 768`** (`basalt_config-v080-iq3-524k.json`; the old `int8` config kept as
+`basalt_config-v080-iq3-524k-int8.json`). `kv-resident` 32768 vs 16384 and `prefill` 4096 vs 8192 were within noise on
+the 36K probe (2,533–2,555 tok/s). The 768K preset stays on `k8v4` (host reservoir 4.0 GiB at 524K but 6.0 GiB at
+786,432; `nvfp4`'s elastic ceiling is 655–671K cells, below 768K; `k8v4` reaches 720,896 cells) and moved to `spec: 8`
+and `ram-reserve-mib: 768`. The 1M preset moved to `spec: 8` and remains unreachable (ceiling ~721K cells).
+
+Placement note: the `ram floor` line prints `avail` after the KV reservoir is allocated. A repeated load or a busier
+host can see ~2 GiB less free and jump the file-cache keep; the numbers above were taken on clean loads (19.6 GiB OS
+avail before start), and the configuration change is what makes the good placement deterministic for `nvfp4` at 524K.
+
+## Inkling 2 Mini on `sm_86` (sandbox test, v2.1)
+
+The workspace had an **Inkling 2 Mini** GGUF (`Inkling-2-Mini-UD-Q3_K_XL.gguf`, Unsloth dynamic quant, 12.7 GiB;
+26.4B total / 3.4B active looped MoE, 24 layers × 128 experts, 48 layer visits per token) and an F16 mmproj. The
+`inkling2` architecture compiles on `sm_86` (the kernels' only `>= 90` gates are TMA helpers; the tile expert kernels
+in `expert_tile.cuh` are gated at `sm_80+` and decode NVFP4/MXFP8 in software on Ampere through `mma.m16n8k16`).
+
+The GGUF's expert tensors mix formats: **NVFP4 (type 40) for all down projections of layers 0–19** (12 layers also have
+NVFP4 gate/up), i-quants for the rest (`IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q3_K`), and `IQ3_S`/`IQ3_XXS` gate-up with
+`IQ4_NL` down in layers 20–23. Every expert tensor in layers 0–19 carries a `blk.N.ffn_*_exps.scale` F32 `[128]`
+sidecar — the per-expert FP32 matrix scale (`weight_scale_2` convention: block value = `e2m1 × e4m3(d) × sidecar`,
+matching Basalt's NVFP4 tail `{s_gate, s_up, s_down, 0}`; a sidecar on a non-NVFP4 tensor scales its dequantized values —
+without it, the i-quant gate/up rows dequantize ~10⁴× too large).
+
+`tools/convert/inkling2_gguf.py` was extended: a layer holding any NVFP4 tensor or a `.scale` sidecar becomes
+all-NVFP4 (NVFP4 matrices copied as stored with their sidecar scale; other matrices dequantized, scaled and rounded to
+NVFP4 with `fp4q_global`/`fp4q_rows`); a layer with neither stays stored as before. `.scale` tensors are folded into
+the tail instead of the `gguf` section. A synthetic unit test (`test_ud_nvfp4_scale_gguf`) covers the layout, the
+sidecar folding, the per-expert tail scales and a stored layer. Conversion (3 min 04 s, 9 workers, 15.50 GiB pack):
+
+```bash
+python tools/convert/convert.py \
+  --gguf  .../inkling-UD-Q3_K_XL/Inkling-2-Mini-UD-Q3_K_XL.gguf \
+  --mmproj .../inkling-UD-Q3_K_XL/mmproj-F16.gguf \
+  --out   scratch073/inkling_test/Inkling-2-Mini-UD-Q3_K_XL.basalt --workers 9
+```
+
+Run on the same RTX 3060 Laptop 6 GB (`-DBASALT_MODELS=inkling2` build; config: `max-context 8192`,
+`max-running 1`, `ram-reserve-mib 768`, default `kv fp16`):
+
+| Check | Result |
+| --- | --- |
+| Load | **19–22 s**; placed 2.3 GiB VRAM + 12.2 GiB experts in RAM (pageable — `VirtualLock` of 11.6 GiB refused, 4 KB pages), 14.5 GiB loaded |
+| `What is 2+2?` | **`4`** (28-token prompt at 22.0 tok/s, 23 tokens at 36.6 tok/s) |
+| `Say hello in five words.` | **`Hello there, friend! Nice to meet you.`** (39.2 tok/s) |
+| Two-line sea poem | **`The sea breathes in silver, restless and vast, / A restless song that carries the shore to sleep.`** (40.2 tok/s) |
+| Expert cache | hit rate 54–64 % after the first tokens; elastic spill 90→537 experts copied back from RAM to the card; PCIe 0.0 % |
+| Teardown | 0 MiB VRAM after graceful stop; 0 B written to the pack |
+
+This is a sandbox qualification (one prompt set, default context, pageable RAM experts), not a benchmark table. The
+model's decode runs at ~36–40 tok/s with 12.2 GiB of experts on the CPU pool; it is not part of the `qwen4exp`
+release binary — build with `-DBASALT_MODELS=inkling2` (or the default all-models configure) to run it. Vision was not
+exercised for Inkling (the mmproj section is copied into the pack by the converter).
+
+## Kernel & resource audit on GA106 (v2.1)
+
+`cuobjdump --dump-resource-usage` on the release `basalt.exe` (3,758 kernels) gives the occupancy picture on GA106
+(30 SMs, 100 KiB SMEM/SM, 64 K registers/SM) for the hot kernels. No kernel change was committed: none of the
+candidates had a safe measurable win inside the noise band, and the measured gains of this pass came from the verify
+window configuration and the KV format.
+
+| Kernel | Regs | SMEM / stack | Blocks per SM (GA106) | Note |
+| --- | --- | --- | --- | --- |
+| `dm_vram_kernel` (device-planned MoE, VRAM share, 256 thr) | 71–113 | 32,224 B static | 2–3 (SMEM cap 3; regs 3 at ≤85, 2 above) | the daily IQ3/NVFP4 packs use this path |
+| `mmvq_iq3s_mma_kernel<1>` (HH MoE share fallback) | 83 | 43,328 B static | 2 (SMEM cap 2) | not the daily path; 3 would need ≤33 KiB SMEM |
+| `decode_mma_kernel<256, …>` (GQA/QSA attention decode) | 162–206 | 44,800 B + 0–120 B stack | 1 (regs: 256 × 165 = 42 K, two blocks > 64 K) | 2 blocks need ≤128 regs |
+| `hc_fused_kernel<T, false, …>` (hyper-connection read) | 202–255 | 512 B static + dynamic | 1 (`__launch_bounds__(256, 1)`) | T=6–8 instances spill 128–448 B to local memory |
+| `v2_kernel<WT, GU>` (fused int8 v2 prefill) | 254–255 | dynamic `V2<WT,GU>::SMEM` | 1–2 via `cudaOccupancyMaxActiveBlocksPerMultiprocessor` | stream/PCIe-bound on 6 GB; microbench 1.2–1.8 × MMQ |
+
+Audit findings per item:
+
+- **Fused int8 v2 coverage is complete for the IQ3 pack.** `v2_gu_covered` = IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_XS, Q4_K,
+  Q8_0 and `v2_d_covered` = Q2_0, IQ4_NL, Q4_K, Q8_0, IQ4_XS, IQ2_XXS/XS/S, IQ3_XXS/S — every gate/up and down format
+  of `IQ3_XXS-opt-v4` (and the NVFP4 repack's Q4_K down) is covered; all 40 layers run the fused path (engine log:
+  `prompt experts on the v2 native kernels`). No format remains to add in these packs. The stream-all threshold follows
+  the chunk (`init_prompt` lowers it to the 4096-token chunk the 6 GB expert cache lends); an 8192-token chunk would need
+  ~3.5 GiB of cache slots against the 1.25 GiB reserve and does not fit on a 6 GB card, and `prefill: 2048` is slower
+  (1,596 tok/s on the Linux measurement). **4096 chunk is optimal on this card** (2,833–2,844 tok/s at 36K).
+- **L2 cache policy.** `expert_tile.cuh` already builds `createpolicy.fractional.L2::evict_first` for its streaming
+  weight loads and TMA path (the TMA path is sm_90+ only); `native_mmvq` and the q6k/q80 heads use `__ldcs`/`__ldcg`;
+  QSA select's pooled index reads are `__ldg` over a small per-layer block working set (≤ ~1 MiB at 262K blocks across
+  10 QSA layers, well inside the 3 MB L2). No hint change was measurably justified.
+- **CUDA graphs and stream sync.** Every decode window size T=1..N is captured once (`verify: captured the N-token
+  window`) and the decode runs as one `cudaGraphLaunch` per window (graph launch 0.02 ms, host verify work
+  0.04–0.10 ms per window against 38–48 ms GPU time); the draft and commit run on side streams with a `commit_done_`
+  event polled non-blockingly (`cudaEventQuery`); the only per-window host sync is the `cudaStreamSynchronize` after
+  the launch to read the sampled row (execution.cpp), which is required. `--decode-timing` shows host overhead < 0.1 ms
+  per window; no redundant round-trips or ungraphed per-layer launches were found.
+- **Decode policy / suffix drafter.** The suffix drafter (trigram + 8-gram tables, cursor read-on, min match 3) is
+  already adaptive and grammar-aware; at `spec: 4` it gives 96.7–97.4 tok/s vs 77.2–79.6 off on the quoted-code prompt
+  (161/165 drafts accepted). Raising the window ceiling (`spec: 8`, 8-row verifier) improves it to **113.4–114.0 tok/s**
+  and lifts general decode +7–10 % (`v2.1 decode tuning` above). The verifier's compile-time max window is
+  `kVerifySegMaxT = 8`; going beyond it would require new verify kernels/buffers with no demonstrated need.
+
 ## What this port does not do
 
 - `DeepSeek-V4.1-Flash` (`deepseek41`) is not built for `sm_86`: its attention index uses thread-block clusters
@@ -347,8 +491,8 @@ The remaining 13–17% prefill gap to the Windows table is the GPU power limit: 
   lower, consistent with the GPU's ~99 W / 1.45–1.7 GHz power limit there against memory OC and Dynamic Boost on
   Windows.
 - Multi-GPU / peer GPUs (`gpu-mode peer`, the `sm_86`/`sm_80` expert tiers) are not tested here (one 6 GB card).
-- The other eight architectures compile and their CPU/parity tests run, but no live weights for them were loaded on
-  this card; video input needs FFmpeg shared libraries that are not shipped.
+- The other seven architectures compile and their CPU/parity tests run, but no live weights for them were loaded on
+  this card (Inkling 2 Mini is the exception, see above); video input needs FFmpeg shared libraries that are not shipped.
 
 ## Console and the daily memory floor (v0.8.0 notes)
 
