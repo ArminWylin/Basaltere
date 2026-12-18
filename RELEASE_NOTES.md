@@ -9,11 +9,13 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.8.0` through
 - **Rebased on Basalt-Ada `main` `985cb8031`** — includes `#71` (adaptive-swap fencing and recovery of cancelled
   promotions and failed refills in the expert tiers), continued-reply prefill in the chat server and the doctor /
   idle-sleep notes. Host-side changes only; the binaries are 100 % `sm_86` and every v2.1 behaviour was re-verified.
-- **Faster decode with `spec: 8` + `--suffix-draft 3` (the new defaults):** long-answer decode **+10.4 %**
-  (92.3 tok/s) and quoted-code repetition **+17.7 %** (115 tok/s) on the RTX 3060 6 GB reference machine, reused-prefix
-  decode ~96 tok/s (10-pair median), prefill unchanged at ~2,803–2,980 tok/s; short 128-token replies stay within ±3 %.
-- **`--kv nvfp4` for 512K-class contexts:** about **3× faster prefill** at 524K depth (1,360.5 vs 461.7 tok/s), +22 %
-  decode, zero bytes written to the pack. The 524K preset now uses it; the 768K preset stays on `k8v4` (~700K cells).
+- **Faster decode with default `--spec 8` + `--suffix-draft 3`:** long-answer and code-repetition decode improve by
+  **~10–17 %** (92 tok/s long answers, ~115 tok/s quoted code on the RTX 3060 6 GB reference machine), reused-prefix
+  decode ~96 tok/s, prefill unchanged at ~2,803–2,980 tok/s; short replies stay within ±3 %.
+- **`--kv nvfp4` for 512K+ contexts on constrained-RAM systems:** halves host KV memory and avoids SSD expert spill —
+  about **3× faster prefill** vs `int8` at 524K depth (1,360.5 vs 461.7 tok/s), +22 % decode, zero bytes written to the
+  pack. Pair `--kv nvfp4` with `--kv-resident 32768` and `--max-context 524288`; for ~700K contexts keep `kv: k8v4`
+  (~720K-cell ceiling).
 - **Inkling 2 Mini support and Linux verified:** `tools/convert/convert.py` converts mixed Unsloth dynamic quants
   (NVFP4 experts with per-expert `.scale` sidecars and stored i-quants) into a pack that runs on `sm_86` — a converted
   UD-Q3_K_XL pack loads in 19–22 s and decodes at 36–40 tok/s on 6 GB. Linux x64 is verified end-to-end on the same
@@ -40,7 +42,7 @@ Run: `bin\basalt.exe serve --config basalt_config.json` — web UI `http://127.0
 
 - `cuobjdump --list-elf`: `basalt.exe` 127/127 `sm_86`, `basalt-vision.exe` 2/2 `sm_86`, `basalt-device.exe` 1/1
   `sm_86`; `basalt-bench.exe` host-only.
-- `strings -a` across the four executables: no builder paths; 0 B written beside the three test packs (engine log only).
+- `strings -a` across the four executables: no builder paths; no data written beside model packs (engine log only).
 - SHA-256:
   - `basalt.exe` `31617811210c21123f2f7510a75102853a59a986e98cda7c5e3dcdfda77171b8`
   - `basalt-vision.exe` `a9354d13744c46b210c563cb1b7fdadf94ddb9cbf1adf2584d9fd413b71f887d`
