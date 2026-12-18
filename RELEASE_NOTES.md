@@ -77,10 +77,10 @@ Run: `bin\basalt.exe serve --config basalt_config.json` — web UI `http://127.0
   `sm_86`; `basalt-bench.exe` host-only.
 - `strings -a` across the four executables: no builder paths; 0 B written beside the three test packs (engine log only).
 - SHA-256:
-  - `basalt.exe` `ca4440f631970b834e66849056192e7655366d37089dc9c466cb7d6971e68d99`
-  - `basalt-vision.exe` `7d55abdb6f829e8bd088dcfde3030d97a34fba9586d82e069a0bf953bc64ecc0`
-  - `basalt-bench.exe` `682104b906c62e55802904b3015bc5fd5d6978e6e0a386b2b9484d2762366e45`
-  - `basalt-device.exe` `b990218b3e393c2434819abe71099ae0bcb644bbe866cff3137e58ef4d8527e2`
+  - `basalt.exe` `31617811210c21123f2f7510a75102853a59a986e98cda7c5e3dcdfda77171b8`
+  - `basalt-vision.exe` `a9354d13744c46b210c563cb1b7fdadf94ddb9cbf1adf2584d9fd413b71f887d`
+  - `basalt-bench.exe` `08947f0d9b568a72cd08788e815a0f01b1a3f994c613d76d8a850c005233252a`
+  - `basalt-device.exe` `de562cf710cc88c61ce01042202ab8527b14c7eb82b74cfa6e32ab5c2a364e94`
 
 ## Notes
 
@@ -92,4 +92,4 @@ Run: `bin\basalt.exe serve --config basalt_config.json` — web UI `http://127.0
 
 ## Archive SHA-256
 
-- `basaltere-v2.1-win64-sm86.zip`: `2735ee023a3bd4b774297cbb1db94ae49fe5f56a9577ae12ddc03ed7e921b2e5`
+- `basaltere-v2.1-win64-sm86.zip`: `3cde8501c41e7fb242cfaf78fa187a7a019ae6cee47eb8e057aefb24afdd88f5`
