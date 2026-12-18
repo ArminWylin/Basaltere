@@ -71,8 +71,11 @@ Run: `bin\basalt.exe serve --config basalt_config.json` — web UI `http://127.0
 - `cuobjdump --list-elf`: `basalt.exe` 127/127 `sm_86`, `basalt-vision.exe` 2/2 `sm_86`, `basalt-device.exe` 1/1
   `sm_86`; `basalt-bench.exe` host-only.
 - `strings -a` across the four executables: no builder paths; 0 B written beside the three test packs (engine log only).
-- SHA-256: recorded in `SHA256SUMS.txt`, the release notes and the v2.1 release staging (this packed copy of the notes
-  carries the binary hashes; the archive's own hash is appended to the release notes beside the asset).
+- SHA-256:
+  - `basalt.exe` `ca4440f631970b834e66849056192e7655366d37089dc9c466cb7d6971e68d99`
+  - `basalt-vision.exe` `7d55abdb6f829e8bd088dcfde3030d97a34fba9586d82e069a0bf953bc64ecc0`
+  - `basalt-bench.exe` `682104b906c62e55802904b3015bc5fd5d6978e6e0a386b2b9484d2762366e45`
+  - `basalt-device.exe` `b990218b3e393c2434819abe71099ae0bcb644bbe866cff3137e58ef4d8527e2`
 
 ## Notes
 
@@ -81,3 +84,7 @@ Run: `bin\basalt.exe serve --config basalt_config.json` — web UI `http://127.0
 - Capacity: 524K and ~700K contexts work on 6 GB; 1M does not fit (elastic-KV ceiling ~721K cells) and is refused
   cleanly. Linux on the `0.8.0` base was verified live by the branch tip; multi-GPU and the other seven architectures
   are untested on live weights here.
+
+## Archive SHA-256
+
+- `basaltere-v2.1-win64-sm86.zip`: `2735ee023a3bd4b774297cbb1db94ae49fe5f56a9577ae12ddc03ed7e921b2e5`

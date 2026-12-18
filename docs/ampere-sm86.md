@@ -491,8 +491,8 @@ Audit findings per item:
   lower, consistent with the GPU's ~99 W / 1.45–1.7 GHz power limit there against memory OC and Dynamic Boost on
   Windows.
 - Multi-GPU / peer GPUs (`gpu-mode peer`, the `sm_86`/`sm_80` expert tiers) are not tested here (one 6 GB card).
-- The other seven architectures compile and their CPU/parity tests run, but no live weights for them were loaded on
-  this card (Inkling 2 Mini is the exception, see above); video input needs FFmpeg shared libraries that are not shipped.
+- The other six architectures besides Qwen4-35B-A3B and Inkling 2 Mini compile and their CPU/parity tests run, but no
+  live weights for them were loaded on this card; video input needs FFmpeg shared libraries that are not shipped.
 
 ## Console and the daily memory floor (v0.8.0 notes)
 
