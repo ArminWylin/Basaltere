@@ -95,4 +95,4 @@ Run: `bin\basalt.exe serve --config basalt_config.json` — web UI `http://127.0
 
 ## Archive SHA-256
 
-- `basaltere-v2.1-win64-sm86.zip`: `3cde8501c41e7fb242cfaf78fa187a7a019ae6cee47eb8e057aefb24afdd88f5`
+- `basaltere-v2.1-win64-sm86.zip`: `6c57cc5be859fcb6802bda466659e731ea62ad567500d878c60ac0677f86267e`
