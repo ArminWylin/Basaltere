@@ -15,7 +15,8 @@ Basaltere's own contribution on this line is the `sm_86` port of `0.8.0`, the fu
 IQ3 pack (`IQ3_S`/`IQ4_XS` down rows, +30 % 36K prefill), the in-RAM `hc_fp8` → `hc8` reader for a stock `0.7` pack,
 the 6 GB vision / Windows hardening (including the `cmd.exe` VT colour fix and the RAM-floor tuning of the daily
 config), the Qwen grammar fixes that let `grammar: true` pass the tool suite, the `IQ4_XS` down projection in the
-device-planned MoE tail, the `deepseek41` cmake skip below `sm_90`, and the 524K/768K long-context presets described
+device-planned MoE tail, the `deepseek41` cmake skip below `sm_90`, the 524K/768K long-context presets, the `spec: 8`
+decode window and `nvfp4` KV 524K preset tuning, and the Inkling 2 Mini mixed-quant GGUF converter support described
 in [docs/ampere-sm86.md](docs/ampere-sm86.md).
 
 ## Vendored and derived code

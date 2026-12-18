@@ -257,6 +257,25 @@ tokens): the greedy trajectory diverges where batched rows round differently, as
 correct greedy continuations of their own window shapes. `--suffix-draft 3` stays on: on the code-repetition prompt it
 gives 96.7 tok/s vs 77.2–79.6 with it off at `spec: 4`.
 
+### Config-file A/B: v2.0 vs v2.1 JSONs
+
+The same binary against the real config files (`basalt_config-v080-iq3-daily-262k-v20.json` with `spec: 4` vs the v2.1
+`…-daily-262k.json` with `spec: 8`, no CLI overrides), five alternating pairs:
+
+| Metric (actual JSON configs, 5 pairs) | v2.0 JSON (`spec: 4`) | v2.1 JSON (`spec: 8`) | delta |
+| --- | --- | --- | --- |
+| Load | 19.1–21.7 s | 19.1 s | 0 |
+| 36K T1 prefill | 2,802.9 median (2,670 – 2,818) | 2,802.6 (2,799 – 2,815) | 0 % |
+| Fresh 128-token decode (T1) | 71.2 median (64.1 – 76.6) | 68.8 (68.7 – 71.3) | −3.4 % |
+| 36K-reused 128-token (T2) | 92.4 median (86.2 – 96.3) | 86.6 median (86.0 – 97.6, bimodal) | −6.3 % this sample |
+| Long answer (`d4096`, 332–379 tok) | 83.6 median (79.8 – 87.6) | **92.3** (91.5 – 92.4) | **+10.4 %** |
+| Quoted-code prompt, 400 tok (2 pairs) | 97.5 – 98.0 | **115.2 – 115.5** | **+17.7 %** |
+
+`d4096` is the clean signal: every paired run wins by +8.5–15.8 %. T2 is a ~1.4 s decode and swings ±10 % run to run
+(identical `47/64` draft statistics produced both 86.0 and 97.6 tok/s); combined with the earlier five CLI pairs the
+ten-pair T2 median is 90.2 → **96.5 (+7 %)**. Short fresh 128-token decodes pay 1.5–3.4 % for the wider verify;
+long and structured answers gain 10–18 %. `spec: 4` remains a one-line fallback if a use case is only short replies.
+
 ### Hard task suite (`v3_tasks_hard.py`)
 
 85 strict machine-graded tasks, run with `grammar: true`, greedy and seed 11 (T=1.0, top_p 0.95, top_k 20):
@@ -384,14 +403,29 @@ cache above its 1.25 GiB keep can lend. `int8` falls to **chunk 512** (MMQ path,
 | Load | 21.1 s | 21.2 s |
 | RAM tier placed / SSD experts | 6.7 GiB / 3,620 (4.7 GiB) | **9.3 GiB / 1,544 (2.0 GiB)** |
 | Prefill chunk at depth | 512 | **2048** |
-| Prefill | 461.7 tok/s (1,134 s) | **1,360.5 tok/s (386 s)** |
+| Prefill | 461.7 tok/s (1,134 s) | **1,360.5 tok/s (386 s, 2.95×)** |
 | Decode | 43.9 tok/s | **46.8 tok/s** |
 | Needle `AMBER-5521` | ✓ | ✓ |
 | Follow-up (507,904 reused + 15,090 fresh) | 374.6 tok/s ✓ | **1,088.5 tok/s** ✓ |
 | PPL slice A (8K, 16K ctx) | 7.1861 | 7.2046 (+0.26 %) |
 
 `k8v4` at 524K loads with 9.3 GiB placed (1,558 SSD, floor 4.0 GiB) and measures 1,919 tok/s on the 36K probe
-(`int8` 1,218 in the same placement-limited state, `nvfp4` 2,543). The **524K preset now uses `kv: nvfp4`,
+(`int8` 1,218 in the same placement-limited state, `nvfp4` 2,543).
+
+Config-file A/B at 524K — the old `int8`/spec 4/budget 8.0/reserve 1024 JSON vs the new
+`nvfp4`/spec 8/budget 9.0/reserve 768 JSON, two alternating 36K probes:
+
+| 36K probe (2 pairs) | v2.0 524K JSON (`int8`) | v2.1 524K JSON (`nvfp4`) |
+| --- | --- | --- |
+| RAM floor (file cache) of free | 5.7–6.0 GiB (2.5–2.8) of 11.5–11.9 | **3.1 GiB (0.0) of 14.3–14.4** |
+| RAM tier placed / loaded | 5.7–6.4 GiB → 9.9–10.5 GiB | **9.2–9.3 GiB → 13.5 GiB** |
+| SSD experts | 3,869–4,378 (5.0–5.7 GiB) | **1,544 (2.0 GiB)** |
+| 36K T1 prefill | 1,181.9 / 1,227.7 tok/s | **2,538.0 / 2,533.0 tok/s (2.1×)** |
+| `d4096` decode | 73.9 / 75.9 tok/s | **92.2 / 91.9 tok/s (+22 %)** |
+
+The larger host KV reservoir (`int8` 5.16 GiB vs `nvfp4` 2.58 GiB at 524,288 cells) is the deterministic cause: an
+`int8` 36K probe at budget 9.0 / reserve 768 still saw 11.8 GiB free / floor 5.3 GiB, so the KV format — not the
+budget tweak — is the lever. The **524K preset now uses `kv: nvfp4`,
 `kv-resident: 32768`, `prefill: 8192`, `max-context: 524288`, `spec: 8`, `resident-budget-gib: 9.0`,
 `ram-reserve-mib: 768`** (`basalt_config-v080-iq3-524k.json`; the old `int8` config kept as
 `basalt_config-v080-iq3-524k-int8.json`). `kv-resident` 32768 vs 16384 and `prefill` 4096 vs 8192 were within noise on
@@ -405,10 +439,11 @@ avail before start), and the configuration change is what makes the good placeme
 
 ## Inkling 2 Mini on `sm_86` (sandbox test, v2.1)
 
-The workspace had an **Inkling 2 Mini** GGUF (`Inkling-2-Mini-UD-Q3_K_XL.gguf`, Unsloth dynamic quant, 12.7 GiB;
-26.4B total / 3.4B active looped MoE, 24 layers × 128 experts, 48 layer visits per token) and an F16 mmproj. The
-`inkling2` architecture compiles on `sm_86` (the kernels' only `>= 90` gates are TMA helpers; the tile expert kernels
-in `expert_tile.cuh` are gated at `sm_80+` and decode NVFP4/MXFP8 in software on Ampere through `mma.m16n8k16`).
+A public **Inkling 2 Mini** GGUF (`Inkling-2-Mini-UD-Q3_K_XL.gguf`, Unsloth dynamic quant, 12.7 GiB; 26.4B total /
+3.4B active looped MoE, 24 layers × 128 experts, 48 layer visits per token) with its F16 mmproj was converted and run
+in a sandbox on `sm_86`. The `inkling2` architecture compiles on `sm_86` (the kernels' only `>= 90` gates are TMA
+helpers; the tile expert kernels in `expert_tile.cuh` are gated at `sm_80+` and decode NVFP4/MXFP8 in software on
+Ampere through `mma.m16n8k16`).
 
 The GGUF's expert tensors mix formats: **NVFP4 (type 40) for all down projections of layers 0–19** (12 layers also have
 NVFP4 gate/up), i-quants for the rest (`IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q3_K`), and `IQ3_S`/`IQ3_XXS` gate-up with
@@ -425,9 +460,9 @@ sidecar folding, the per-expert tail scales and a stored layer. Conversion (3 mi
 
 ```bash
 python tools/convert/convert.py \
-  --gguf  .../inkling-UD-Q3_K_XL/Inkling-2-Mini-UD-Q3_K_XL.gguf \
-  --mmproj .../inkling-UD-Q3_K_XL/mmproj-F16.gguf \
-  --out   scratch073/inkling_test/Inkling-2-Mini-UD-Q3_K_XL.basalt --workers 9
+  --gguf  models/inkling/Inkling-2-Mini-UD-Q3_K_XL.gguf \
+  --mmproj models/inkling/mmproj-F16.gguf \
+  --out   models/Inkling-2-Mini-UD-Q3_K_XL.basalt --workers 9
 ```
 
 Run on the same RTX 3060 Laptop 6 GB (`-DBASALT_MODELS=inkling2` build; config: `max-context 8192`,
@@ -491,7 +526,7 @@ Audit findings per item:
 
 - `DeepSeek-V4.1-Flash` (`deepseek41`) is not built for `sm_86`: its attention index uses thread-block clusters
   (`sm_90+`). `cmake/models.cmake` leaves it out of a below-`sm_90` build automatically.
-- `0.8.0`'s LM head of a `0.5.7` pack, `k8v4`/`k8v5` KV modes and the `npfp4` KV are upstream features that run on
+- `0.8.0`'s LM head of a `0.5.7` pack, `k8v4`/`k8v5` KV modes and the `nvfp4` KV are upstream features that run on
   `sm_86` where their kernels allow; the daily config stays on `kv int8` with `--kv-resident 32768`. `--kv k8v5` was
   benchmarked once on the IQ3 pack (36K T1 2,295.7 tok/s vs 2,815–2,828 for `int8` + fused, T2 84.4, 4096 decode 80.0)
   and not adopted (slower prefill).
@@ -536,6 +571,9 @@ Audit findings per item:
   ranking) after refreshing the LF `serve/web` files; `node` `.cjs` 6/6; `test_inkling2_gguf.py` 6/6. No CUDA source
   changed: `compute-sanitizer --tool memcheck` (0 errors) and `--tool racecheck` (0 hazards) re-run on
   `dec_moe_parity --a3b-gsq`.
+- **Config-file A/B (v2.0 vs v2.1 JSONs, same binary):** daily `d4096` 83.6 → **92.3 tok/s (+10.4 %)**, quoted-code
+  97.7 → **115.4 (+17.7 %)**, 36K prefill 0 %, T2 ten-pair median 90.2 → 96.5 (+7 %), fresh 128-token −3.4 %;
+  524K JSON 36K prefill **2.1×** (2,533–2,538 vs 1,182–1,228), `d4096` **+22 %** (tables above).
 - Live (daily IQ3 config, `spec: 8`): two sweeps 36K T1 pp **2,776–2,793**, T2 **94.1–94.9**, `d4096` **89.8–92.4**
   (n=379) — within the ±2–3 % / ±5–8 % band of the pre-rebase 2,810–2,849 / 96.2–99.7 / 89.1–91.6; `v20_io.py`
   **0.000 GiB** on all three packs, packs unchanged; `vision: dynamic` `Red → OK` (`cache_n 294`); SSE tool edges pass

@@ -6,28 +6,30 @@ ported to **NVIDIA Ampere (`sm_86`)** and optimized for low-VRAM and constrained
 
 ## What is new in v2.1
 
-- **Rebased onto Basalt-Ada `main` `985cb8031`** (7 commits after `v0.8.0-ada.1`: adaptive-swap fencing and
-  cancelled-promotion / failed-refill recovery in the serve tiers, continued-reply prefill in the chat server, doctor
-  config hint + idle-sleep notes, edited-reply tests, benchmark issue template). Host-side C++/Python only; 100 %
-  `sm_86` build and every v2.1 behaviour unchanged (gates re-run).
-
-- **Faster decode — `spec: 8` (upstream's DFlash 2 window):** paired A/B on the daily IQ3 config: T2 (36K prefix
-  reused) 89.8–90.5 → **96.7 tok/s**, long-answer (`d4096`) decode 83.2 → **91.2 tok/s**, quoted-code prompt
-  96.7 → **113.4 tok/s** (+17 %); 36K prefill unchanged at ~2,834 tok/s.
+- **Rebased onto Basalt-Ada `main` `985cb8031`** (7 commits after `v0.8.0-ada.1`, including #71: adaptive-swap
+  fencing and cancelled-promotion / failed-refill recovery in the serve tiers; continued-reply prefill in the chat
+  server; doctor config hint + idle-sleep notes; edited-reply tests; benchmark issue template). Host-side C++/Python
+  only; 100 % `sm_86` build and every v2.1 behaviour unchanged (gates re-run).
+- **Faster decode — `spec: 8` + `--suffix-draft 3` (the defaults):** config-file A/B (v2.0 vs v2.1 JSONs, same binary):
+  long-answer (`d4096`) decode 83.6 → **92.3 tok/s (+10.4 %)**, reused-prefix decode ten-pair median 90.2 →
+  **96.5 tok/s (+7 %)**, quoted-code prompt 97.7 → **115.2–115.5 tok/s (+17.7 %)**; 36K/64K prefill unchanged
+  (~2,803–2,980 tok/s); fresh 128-token decodes −1.5 to −3.4 % (short replies; `spec: 4` stays a one-line fallback).
 - **Deep context on 6 GB — `--kv nvfp4` for the 524K preset:** at 524,288 cells the KV host reservoir halves
-  (~2.6 GiB vs ~5.2 GiB for `int8`), keeping the 9.3 GiB RAM expert tier placed instead of 6.7 GiB. A
-  522,973-token needle prompt reads at **1,360.5 tok/s vs 461.7** with `int8` (2.9×, needle ✓ `AMBER-5521`,
-  follow-up 1,088.5 tok/s reusing 507,904 tokens, slice A PPL 7.2046 vs 7.1861).
+  (~2.6 GiB vs ~5.2 GiB for `int8`), keeping the 9.3 GiB RAM expert tier placed instead of 6.7 GiB. A 522,973-token
+  needle prompt reads at **1,360.5 tok/s vs 461.7** with `int8` (**2.95×**, needle ✓ `AMBER-5521`, follow-up
+  1,088.5 tok/s reusing 507,904 tokens, slice A PPL 7.2046 vs 7.1861); 36K probe **2.1× prefill / +22 % decode**;
+  **0.000 GiB** written to the packs.
 - **Inkling 2 Mini (`inkling2`) runs on `sm_86` (sandbox):** `tools/convert/inkling2_gguf.py` now converts Unsloth
-  UD dynamic quants — NVFP4 (type 40) experts with per-expert `.scale` sidecars mixed with stored i-quants — into
-  one pack. A converted UD-Q3_K_XL pack (15.50 GiB) loads in 19–22 s on the 6 GB card and answers at 36–40 tok/s
-  with 2.3 GiB on the GPU and 12.2 GiB of experts in RAM (`2+2 → 4`, a five-word greeting and a two-line poem
-  all correct). Covered by a synthetic unit test (`test_ud_nvfp4_scale_gguf`).
+  dynamic quants — mixed NVFP4 (type 40) experts with per-expert `.scale` sidecars and stored i-quants — into one
+  pack. A converted UD-Q3_K_XL pack (15.50 GiB) loads in 19–22 s on the 6 GB card and answers at **36–40 tok/s**
+  with 2.3 GiB on the GPU and 12.2 GiB of experts in RAM (`2+2 → 4`, a five-word greeting and a two-line poem all
+  correct). Covered by a synthetic unit test (`test_ud_nvfp4_scale_gguf`).
 - **GA106 kernel/resource audit** in `docs/ampere-sm86.md`: fused int8 v2 coverage complete for the Qwen4 packs,
   4096-token prompt chunk optimal on 6 GB, decode fully CUDA-graph captured, occupancy numbers for the hot kernels
   (no kernel changes beyond v2.0).
-- **Docs:** `docs/ampere-sm86.md` carries the v2.1 A/B tables, the 524K KV deep-dive, the Inkling sandbox notes and
-  the Linux x64 verification (CachyOS, kernel 7.3, GCC 16.2, CUDA 13.4, `ntfs3` `O_DIRECT`).
+- **Docs:** `docs/ampere-sm86.md` carries the v2.1 A/B tables (CLI and config-file), the 524K NVFP4 KV deep-dive,
+  the Inkling sandbox notes, the `985cb8031` rebase gates and the Linux x64 verification (CachyOS, kernel 7.3, GCC
+  16.2, CUDA 13.4, `ntfs3` `O_DIRECT`).
 
 Full numbers, tables and notes: **[docs/ampere-sm86.md](docs/ampere-sm86.md)**.
 
@@ -86,9 +88,10 @@ Run: `bin\basalt.exe serve --config basalt_config.json` — web UI `http://127.0
 
 - The release binary is built with `-DBASALT_MODELS=qwen4exp` (as in v2.0). Inkling 2 Mini needs a build with
   `-DBASALT_MODELS=inkling2` (or the default all-models configure); the converter in `tools/` is included here.
-- Capacity: 524K and ~700K contexts work on 6 GB; 1M does not fit (elastic-KV ceiling ~721K cells) and is refused
-  cleanly. Linux on the `0.8.0` base was verified live by the branch tip; multi-GPU and the other seven architectures
-  are untested on live weights here.
+- Capacity: 524K (`nvfp4` KV) and ~700K contexts (`k8v4`) work on 6 GB; 1M does not fit (elastic-KV ceiling ~721K
+  cells) and is refused cleanly. Linux on the `0.8.0` base was verified live by the branch tip; multi-GPU and the
+  other six architectures (beyond Qwen4-35B-A3B and Inkling 2 Mini) are untested on live weights here, and
+  `deepseek41` is skipped below `sm_90`.
 
 ## Archive SHA-256
 
