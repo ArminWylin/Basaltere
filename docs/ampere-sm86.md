@@ -1,9 +1,18 @@
-# Basaltere on Ampere (`sm_86`), from Basalt-Ada 0.8.0-ada.1
+# Basaltere on Ampere (`sm_86`), from Basalt-Ada 0.8.0 (main `985cb8031`)
 
 Basalt-Ada `v0.8.0-ada.1` (`d55dc5a0b`, the `0.8.0` line of `jesdga95/basalt` with the Ada port rebased onto it) targets
 Ada (`sm_89`) and Blackwell (`sm_120` / `sm_121`). Basaltere makes the same tree build and run on `sm_86` — the
 RTX 3060 / 3070 / 3080 / 3090 and the `sm_86` A-series — measured on an RTX 3060 Laptop with 6 GB of VRAM and 24 GB of
 RAM, on Windows 11 and on Linux x64 (CachyOS, kernel 7.3, GCC 16.2), both with CUDA 13.4.
+
+**Base update (v2.1 restage):** the branch is rebased from `v0.8.0-ada.1` onto Basalt-Ada `main` **`985cb8031`**
+(7 commits: adaptive-swap fencing + cancelled-promotion/failed-refill recovery in the serve tiers
+`287c53abd` `3696aee40` `985cb8031`; continued-reply prefill in `serve/service_prompt.py` `6354b2407`; Qwen4 edited-reply
+tests `68cf49d15`; doctor config hint + idle-sleep note `16e8a1ac8`; benchmark issue template `f616d72ec`). Those
+commits are host-side C++/Python only — no CUDA kernel, PTX/`sm_89` intrinsic or platform header changed — and none
+duplicates the `sm_86` fixes. Rebase conflict: `README.md` only (the upstream doctor-hint lines landed in the old README;
+the Basaltere product README already documents `basalt doctor --config`), resolved to the Basaltere README. Gates were
+re-run on the new base (see §Gates after the rebase below).
 
 The `v0.8.0` rebase already carries what the previous pass ported by hand (the bare-type-union grammar fix #2301 and
 its `_text_kinds` twin, the grammar_spec shallow copy #2540, the token-cap tool-call drop, the fused int8 v2 prefill
@@ -508,3 +517,28 @@ Audit findings per item:
   2,900+ when the tier is placed in full. The daily config now uses `ram-reserve-mib 768` + `resident-budget-gib 9.0`:
   floor 3.1 GiB, file-cache keep 0, placed 9.0 GiB, 2.1 GiB on SSD, 64K prefill 2,840–2,980 tok/s back-to-back
   (fused int8 v2 fires on every run: `prompt experts on the v2 native kernels`).
+
+## Gates after the `985cb8031` rebase (v2.1 restage)
+
+- Rebase: 34 commits (`d55dc5a0b..b475faa33`) replayed onto Basalt-Ada `main` `985cb8031`, all author/committer
+  `ArminWylin <ArminWylin@users.noreply.github.com>`; only `README.md` conflicted (resolved to the Basaltere product
+  README, identical to the pre-rebase one). No `sm_89`-only PTX/intrinsics or Windows/Linux header regressions in the
+  7 new commits (host-side tiers / serve / doctor / tests only).
+- Build: Ninja Release, `-DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=ON`; `basalt.exe`
+  **127/127 `sm_86`**, `basalt-vision.exe` 2/2, `basalt-device.exe` 1/1, `basalt-bench.exe` host-only (no device code);
+  0 personal-path strings in all four executables.
+- Suites: CTest `cpu` **149/149** (including the new `adaptive_swap_test`); the key GPU parities
+  (`qsa_prompt_union_parity`, `dense_ops_parity`, `moe_ffn_parity`, `peer_tile_parity`, `hc8_parity`, `i8p_head_parity`,
+  `kv_q4_parity`, `prefill_fused_iq_test`, `dec_moe_parity_{nvfp4,a3b,a3b_mxfp8,kq,a3b_kq}`, `dec_moe_peer_tile_parity`)
+  all pass (`dec_moe_parity_a3b_kq` failed once inside the sequence and passed alone in 10.1 s, the same transient seen
+  pre-rebase). `serve/tests`: **2349 passed, 55 skipped, 13 failed** — the pre-rebase failure set (verified on the
+  backup branch: Windows temp-file/signal/path tests, `test_lifecycle` WinError text, `test_salty_api` doc-search
+  ranking) after refreshing the LF `serve/web` files; `node` `.cjs` 6/6; `test_inkling2_gguf.py` 6/6. No CUDA source
+  changed: `compute-sanitizer --tool memcheck` (0 errors) and `--tool racecheck` (0 hazards) re-run on
+  `dec_moe_parity --a3b-gsq`.
+- Live (daily IQ3 config, `spec: 8`): two sweeps 36K T1 pp **2,776–2,793**, T2 **94.1–94.9**, `d4096` **89.8–92.4**
+  (n=379) — within the ±2–3 % / ±5–8 % band of the pre-rebase 2,810–2,849 / 96.2–99.7 / 89.1–91.6; `v20_io.py`
+  **0.000 GiB** on all three packs, packs unchanged; `vision: dynamic` `Red → OK` (`cache_n 294`); SSE tool edges pass
+  (`anyOf`, literal `</parameter>`, `tool_choice: none` with `cache_n 39`, code fence not a call); `v20_tasks.py`
+  (grammar on) **41/42 greedy (`re-02`), 42/42 s1, 42/42 s2**; `v3_tasks_hard.py` **78/85 greedy, 78/85 s1** (s1 +2 vs
+  pre-rebase 76/85); PPL slice A **7.1861**; 6-domain mean **3.0753** (identical to pre-rebase).

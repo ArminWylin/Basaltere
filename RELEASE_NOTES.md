@@ -1,10 +1,15 @@
-# Basaltere v2.1 — Windows x64, `sm_86` (Basalt-Ada 0.8.0-ada.1)
+# Basaltere v2.1 — Windows x64, `sm_86` (Basalt-Ada 0.8.0 line, main `985cb8031`)
 
 A fork of [Basalt](https://github.com/jesdga95/basalt) `0.8.0` through
-[Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.8.0-ada.1`, `d55dc5a0b`), ported to **NVIDIA Ampere
-(`sm_86`)** and optimized for low-VRAM and constrained-RAM setups.
+[Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.8.0-ada.1`, `d55dc5a0b`, plus main through `985cb8031`),
+ported to **NVIDIA Ampere (`sm_86`)** and optimized for low-VRAM and constrained-RAM setups.
 
 ## What is new in v2.1
+
+- **Rebased onto Basalt-Ada `main` `985cb8031`** (7 commits after `v0.8.0-ada.1`: adaptive-swap fencing and
+  cancelled-promotion / failed-refill recovery in the serve tiers, continued-reply prefill in the chat server, doctor
+  config hint + idle-sleep notes, edited-reply tests, benchmark issue template). Host-side C++/Python only; 100 %
+  `sm_86` build and every v2.1 behaviour unchanged (gates re-run).
 
 - **Faster decode — `spec: 8` (upstream's DFlash 2 window):** paired A/B on the daily IQ3 config: T2 (36K prefix
   reused) 89.8–90.5 → **96.7 tok/s**, long-answer (`d4096`) decode 83.2 → **91.2 tok/s**, quoted-code prompt

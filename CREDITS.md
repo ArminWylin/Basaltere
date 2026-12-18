@@ -8,7 +8,7 @@ The full licence texts are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES); the 
 | Project | Author | Licence | What is here from it |
 | --- | --- | --- | --- |
 | [Basalt](https://github.com/jesdga95/basalt) | jesdga95 and contributors | MIT | The engine, in full: the `0.8.0` line (`v0.8.0`) this fork is built on, its loader, expert tiers, kernels, server and documentation. `LICENSE` is Basalt's. |
-| [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) | KurrynDev13 | MIT (inherited) | The `0.8.0-ada.1` line this fork builds on: the Ada (`sm_89`) port, the hybrid MoE, DFlash 2 drafting, QSA decode/segment attention, elastic KV with `kv-resident`, resident RAM tiers, and the start-log/WebUI work. Most of what makes a 35B-A3B model run on a consumer card is this project. |
+| [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) | KurrynDev13 | MIT (inherited) | The `0.8.0-ada.1` line (main through `985cb8031`) this fork builds on: the Ada (`sm_89`) port, the hybrid MoE, DFlash 2 drafting, QSA decode/segment attention, elastic KV with `kv-resident`, resident RAM tiers, and the start-log/WebUI work. Most of what makes a 35B-A3B model run on a consumer card is this project. |
 | Basalt-Ampere / Basalt-RTX40 | dunkman, FahadAlAlawi | MIT (inherited) | Prior art for running this engine below Blackwell, and the review notes this fork's deferred-commit and split-GPU audit came from. |
 
 Basaltere's own contribution on this line is the `sm_86` port of `0.8.0`, the fused int8 v2 prompt kernels for the
