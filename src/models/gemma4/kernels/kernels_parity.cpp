@@ -3,6 +3,7 @@
 // a batch window of two conversations bitwise equal to each alone; the prompt attention against the decode attention and
 // split anywhere bitwise equal; a picture's rows read as one span (both ways at the window layers); the fused glue; an
 // MXFP8 expert layer, decode and prompt; and microbench lines of the decode and prompt attention and the glue.
+#include "basalt/core/cuda_cc.hpp"
 #include "kernels_parity_common.hpp"
 
 #include "basalt/models/gemma4/kernels.hpp"
@@ -713,7 +714,10 @@ int main() {
                 KvType::F16, rng);
     glue_checks(rng);
     fused_checks(rng);
-    experts_mxfp8_checks(rng);
+    // MXFP8's prefill product needs sm_89+ block-scaled MMA; below that the engine's mxfp8 entry points refuse
+    // cleanly, so there is no prompt product to compare against here.
+    if constexpr (basalt::core::kCudaCC >= 89) experts_mxfp8_checks(rng);
+    else std::printf("mxfp8 experts: skipped (requires sm_89+ block-scaled MMA; the engine refuses cleanly)\n");
     bench(rng);
     prompt_bench("window layer (16x256, 8 kv, window 1024) 2048 rows after 8192", {16, 8, 256, 128, 1024, false}, 8192, 2048, rng);
     prompt_bench("full layer (16x512, 2 kv, one cache) 2048 rows after 8192", {16, 2, 512, 64, 0, true}, 8192, 2048, rng);
