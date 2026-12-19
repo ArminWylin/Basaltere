@@ -8,6 +8,7 @@
 #include "basalt/vision/mmproj.hpp"
 #include "basalt/vision/preprocess.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -221,6 +222,30 @@ int main() {
         Mmproj mp;
         err.clear();
         check(!mp.open(basalt::core::FileRange(tmp), err) && !err.empty(), "mmproj refuses zero image_std");
+    }
+    {
+        auto b = make_base_gguf(1, 0);
+        append_str(b, "mm.2.weight"); append_u32(b, 1); append_u64(b, 6); append_u32(b, 1); append_u64(b, 0);
+        b.resize((b.size() + 31) / 32 * 32);
+        const uint16_t half[] = {0x8000, 1, 0x7c00, 0x7c01, 0x3c04, 0x3c0c};
+        b.insert(b.end(), (const uint8_t*) half, (const uint8_t*) half + sizeof half);
+        check(write_gguf(tmp, b), "wrote F16 projector");
+        Mmproj mp;
+        err.clear();
+        check(mp.open(basalt::core::FileRange(tmp), err), "open F16 projector");
+        const auto* f = mp.need("mm.2.weight", 0, 6, err);
+        const auto* h = mp.need("mm.2.weight", 30, 6, err);
+        const auto* x = f ? (const float*) f->data : nullptr;
+        const auto* y = h ? (const uint16_t*) h->data : nullptr;
+        check(x && f->bytes == 24 && f->type == 0 && x[0] == 0 && std::signbit(x[0]) && x[1] == 0x1p-24f &&
+              std::isinf(x[2]) && std::isnan(x[3]), "F16 to F32 preserves exceptional values");
+        check(y && h->bytes == 12 && h->type == 30 && y[0] == 0x8000 && y[1] == 0x3380 && y[2] == 0x7f80 &&
+              (y[3] & 0x7fc0) == 0x7fc0 && y[4] == 0x3f80 && y[5] == 0x3f82, "BF16 ties and quiet NaN");
+        check(mp.need("mm.2.weight", 0, 6, err) == f && mp.need("mm.2.weight", 30, 6, err) == h &&
+              mp.need("mm.2.weight", 1, 6, err) == mp.find("mm.2.weight"), "reuse copies and preserve source");
+        check(!mp.need("mm.2.weight", 0, 5, err) && !mp.need("mm.2.weight", 8, 6, err), "reject wrong shape or type");
+        mp.release();
+        check(!mp.need("mm.2.weight", 30, 6, err), "release invalidates projector views");
     }
     std::remove(tmp.c_str());
 
