@@ -223,8 +223,11 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
                 want += blob_bytes_at(l, e);
     const uint64_t reserve = plan_reserve(basalt::platform::ram_reserve());
     const uint64_t keep = file_cache_keep(avail, reserve, pin, want, file_cache_);
-    const uint64_t room =
+    uint64_t room =
         ram_tier_room(avail, reserve + (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep), pin);
+    if (pin && (platform::kBoundHostRegistration || platform::gpu_memory_pages()))
+        room = detail::pinned_arena_roof(room, platform::total_physical_memory(), complement_bytes_);
+    if (!room) return 0;
     // hottest first, as many as fit
     std::vector<std::pair<int32_t, int32_t>> pick;
     std::vector<uint64_t> at;
@@ -252,7 +255,13 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     const uint8_t* device = nullptr;
     bool pinned_ok = false;
     uint64_t locked = 0;
-    if (pin && cudaHostAlloc(&arena, (size_t) total, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+    bool try_pin = pin;
+    if constexpr (platform::kBoundHostRegistration) {
+        uint64_t allowance = 0;
+        std::string why;
+        try_pin = pin && host_pin_budget(allowance, why) && total <= allowance;
+    }
+    if (try_pin && cudaHostAlloc(&arena, (size_t) total, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
         void* alias = nullptr;
         if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
             device = (const uint8_t*) alias;
@@ -266,7 +275,8 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     if (arena == nullptr) {
         arena = std::malloc((size_t) total);
         if (arena == nullptr) return 0;
-        if (pin) locked = basalt::platform::lock_resident(arena, total).locked_bytes;
+        if (pin && !platform::kBoundHostRegistration)
+            locked = basalt::platform::lock_resident(arena, total).locked_bytes;
     }
     LoadPlan top_plan;
     const int top_file = fd_ >= 0 ? top_plan.file_fd(fd_) : top_plan.file(path_);
