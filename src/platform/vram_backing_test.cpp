@@ -64,7 +64,6 @@ int main() {
         MEMORY_BASIC_INFORMATION m{};
         check(b && VirtualQuery(b, &m, sizeof m) == sizeof m && m.State == MEM_COMMIT && b[0] == 0x6a,
               "trimmed buffer remains committed and intact");
-        if (b) VirtualFree(b, 0, MEM_RELEASE);
     }
     const size_t n = (size_t) 1 << 30;
     uint8_t* d = nullptr;
@@ -107,6 +106,8 @@ int main() {
     check(back >= 2 * n && refused == 0, "restore commits every released region again");
     check(private_bytes() >= low + 2 * n, "the commit is charged again");
     check(release_vram_backing().released_bytes == 0, "a restored region is never released again");
+    for (auto* b : {context, command})
+        if (b) VirtualFree(b, 0, MEM_RELEASE);
     check(cudaFree(d) == cudaSuccess && cudaFree(d3) == cudaSuccess, "cudaFree after release and restore");
 #endif
     std::printf("%s\n", fail ? "FAILED" : "all passed");

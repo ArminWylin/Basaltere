@@ -68,19 +68,30 @@ template<typename T> std::vector<T> down(const T* d, size_t n) {
     return h;
 }
 
-// `rows` rows of `n` values: random codes, a finite fp16 block scale (2^-13 .. 2^-6) at every block's start
+// Random finite weights. K blocks have correlated scale and minimum fields, so use the reference quantizer.
 std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& rng) {
     const size_t rb = ggml_row_size((ggml_type) t, n), bs = ggml_type_size((ggml_type) t);
     std::vector<uint8_t> w((size_t) rows * rb);
+    if (t == 12 || t == 13) {
+        std::normal_distribution<float> weight(0.f, 1.f / std::sqrt((float) n));
+        std::vector<float> row((size_t) n);
+        const auto quantize = ggml_get_type_traits((ggml_type) t)->from_float_ref;
+        for (int64_t i = 0; i < rows; ++i) {
+            for (float& x : row) x = weight(rng);
+            quantize(row.data(), w.data() + i * rb, n);
+        }
+        return w;
+    }
     std::uniform_int_distribution<int> byte(0, 255), ex(2, 8), man(0, 1023), sgn(0, 1);
     for (auto& b : w) b = (uint8_t) byte(rng);
     for (size_t o = 0; o < w.size(); o += bs) {
-        const uint16_t h = (uint16_t) ((sgn(rng) ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
-        std::memcpy(&w[o], &h, 2);
-        if (t == 12 || t == 13) {   // K blocks have a second half scale for their minima
-            const uint16_t minimum = (uint16_t) ((ex(rng) << 10) | man(rng));
-            std::memcpy(&w[o + 2], &minimum, 2);
+        uint16_t h = (uint16_t) ((sgn(rng) ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
+        // Keep the wider IQ grids near the same weight range as the K rows.
+        if (t == 18 || t == 23) {
+            const float grid = t == 23 ? 1280.f : 128.f;
+            h = ggml_fp32_to_fp16(std::uniform_real_distribution<float>(0.5f, 1.5f)(rng) / (grid * std::sqrt((float) n)));
         }
+        std::memcpy(&w[o], &h, 2);
     }
     return w;
 }
