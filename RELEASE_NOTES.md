@@ -1,0 +1,107 @@
+# Basaltere — Release Notes (Windows x64, `sm_86`, Basalt-Ada 0.9.0 line)
+
+A fork of [Basalt](https://github.com/jesdga95/basalt) `0.9.0` through
+[Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.9.0-ada.1`, main `d3fd97d13`), ported to
+**NVIDIA Ampere (`sm_86`)** and optimized for low-VRAM and constrained-RAM setups.
+
+## v3.0 (staged locally; speed benchmarking and release packaging pending)
+
+- **Rebased on Basalt-Ada `v0.9.0-ada.1` (`d3fd97d13`)** — inherits upstream Basalt `0.9.0`: Mistral 5 Nano, Gemma 4,
+  GLM-5.3-Flash, ERNIE-5.5-Flash, Qwen3.8 / Qwen3.6 family updates, Qwen4 batched MTP drafts and QSA pair selection,
+  Inkling 2 wide-chunk recovery, Windows memory planning and the one-file `.basalt` v2 format. The release stack keeps
+  only Basaltere's `sm_86` port and the verified fixes below over the new base.
+- **Ampere (`sm_86`) port rebased and extended** — `-DCMAKE_CUDA_ARCHITECTURES=86` builds the full `0.9.0` model set
+  except `deepseek41` (needs `sm_90+` thread-block clusters and is left out with a configure note).
+  Software E4M3 conversion covers the Q8_0 tile kernel, expert tile kernels, FP4/FP8 dense stubs and the `narrow_bf16`
+  helpers; `mma.sync.m16n8k32.s8` + `cp.async` paths are enabled from `sm_80`; hardware FP8/MXFP8 paths log a named
+  refusal below `sm_89` instead of trapping or writing empty results. Mistral 5 kernels compile and pass their parity
+  suites on `sm_86` (software E4M3 where hardware FP8/MXFP8 is unavailable); Gemma 4 MXFP8 parity checks are skipped
+  below `sm_89` while the model refuses that path cleanly.
+- **Fused INT8 prefill and MoE coverage** — fused INT8 v2 prompt kernels cover the `IQ3_XXS` packs' `IQ3_S`, `IQ4_XS`
+  and i-quant down rows; the stream-all threshold follows the chunk an expert cache can lend; the device-planned MoE
+  tail includes `IQ4_XS` down projections; `IQ3_XXS+IQ4_XS` and `IQ4_XS+Q4_K` mixed gate/up pairs are supported.
+- **Zero-write stock `0.7` `NVFP4` packs** — packs carrying only E4M3 hyper-connection matrices are decoded to the
+  8-bit copies in RAM while the pack is read, including injection copies read from the pack's own BF16 rows; **0 B**
+  written to the pack and no cache tree.
+- **Low-VRAM, Windows and stability** — `vision: dynamic` warm-up fits a 6 GB card and its pinned host staging is
+  released until the first image; F16 projector tensors are served as BF16/F32 copies on first use; a 700 MiB VRAM
+  reserve floor applies on paged drivers; the Inkling 2 card plan credits kept scratch/spare above the 256 MiB WDDM
+  runtime floor once (still capped at NVML physical free memory and total) so 196K context loads on 6 GB WDDM cards;
+  one-row GDN windows commit correctly below `sm_90`; Windows console VT mode, job-object checks and privacy-safe
+  build paths are preserved. `POST /shutdown` stops the server gracefully (Ctrl+C's exit path, engine `QUIT` and
+  join), loopback-only without an API key; `--prompt-cache-every` periodic checkpoints are taken again.
+- **Grammar, parser and converter fixes** — Qwen's literal closing tag is handled (upstream) and an empty parameter can
+  use the short close; token-ref masks keep explicit `end_ids` bits; Qwen4 calls in reasoning are held until thinking
+  ends; Gemma 4 tool calls survive split Unicode escapes; GLM parser finish/schema decoding and non-dict tool
+  parameter validation are fixed; Mistral 5 accepts the Tekken pre-tokenizer alias; Inkling 2 UD conversion handles
+  mixed NVFP4 + stored layers with per-expert `.scale` sidecars and `--compat-bf16` Q8_0 heads; `split_in_place`
+  truncates outputs to the planned size; Swagger UI and ReDoc assets are pinned and verified.
+
+Reference benchmarks, hardware sweeps, PPL/task results and context ceilings for the v2.1 baseline are in
+**[docs/ampere-sm86.md](docs/ampere-sm86.md)**. No `0.9.0`-line throughput numbers are claimed until the full-power
+benchmark pass.
+
+## v2.1
+
+- **Rebased on Basalt-Ada `main` `985cb8031`** — includes `#71` (adaptive-swap fencing and recovery of cancelled
+  promotions and failed refills in the expert tiers), continued-reply prefill in the chat server, and the doctor /
+  idle-sleep notes. Host-side changes only; the binaries are 100 % `sm_86`.
+- **Speculative decode defaults (`--spec 8` + `--suffix-draft 3`)** — `--spec` sets the verify window ceiling (up to 8
+  rows for DFlash 2 / MTP drafters; the suffix-lookup drafter fills up to 7 drafts per window) and `--suffix-draft 3`
+  is the default suffix-lookup match length. Improves long-answer and code-repetition decode with prefill unchanged;
+  optimal values depend on workload and hardware.
+- **`--kv nvfp4` KV cache format** — 4-bit K/V (E2M1 codes with an E4M3 scale per 16 values, Hadamard-rotated K):
+  about half of `int8`'s memory, shares windows resident or streamed. For large contexts on constrained-RAM systems it
+  halves the host KV memory and avoids SSD expert spill; zero bytes written to model packs.
+- **Inkling 2 Mini support and Linux verified** — `tools/convert/convert.py` converts mixed Unsloth dynamic quants
+  (NVFP4 experts with per-expert `.scale` sidecars and stored i-quants) into a pack that runs on `sm_86`. Linux x64
+  is verified end-to-end on the same Qwen4 packs (CachyOS, GCC 16.2, CUDA 13.4, `ntfs3` `O_DIRECT`).
+
+## v2.0
+
+- **Rebased on Basalt-Ada `v0.8.0-ada.1`** — upstream Basalt `0.8.0` (one-file packs v2, fused int8 v2 prefill,
+  grammar fixes) plus the Ada port (`qsa_select`, `sm_80+` peer expert tiers).
+- **Native standalone `sm_86` build** — 100 % `sm_86` cubins, software E4M3 fallback where Ampere has no FP8 tensor
+  core, INT8 tensor cores (`m16n8k32.s8`) + `dp4a`, the `Q8_0` tile kernel and FP8 prefill library on Ampere, the
+  expert tile kernels (NVFP4 / MXFP8) on Ampere, and safe `< sm_90` gating.
+- **Zero-write stock `0.7` pack loading** — E4M3 hyper-connection rows are decoded to the 8-bit copies in RAM on open;
+  0 B written to any pack.
+- **Fused INT8 v2 prompt kernels and complete MoE coverage** — the fused kernels cover the `IQ3_XXS` pack's `IQ3_S` /
+  `IQ4_XS` down rows too (the stream-all threshold follows the chunk a card can lend), and all 40 expert layers run on
+  the device-planned MoE tail (`IQ4_XS` down projections included).
+- **Small-GPU vision, Windows hardening and grammar** — `vision: dynamic` warm-up sized for its own image and
+  released to the expert tier; clean abrupt process exit (no wedged CUDA teardown), process-lifeline job object
+  kill-on-close, sustained RAM floor guard, `cmd.exe` ANSI console fix and Basaltere naming across the web UI,
+  monitor and Swagger page titles; `grammar: true` handles bare-type unions, literal closing tags inside values and
+  empty `<parameter>` values.
+
+## Runtime requirements (exact PE imports)
+
+- `basalt.exe` links the CUDA runtime **statically** and imports only `KERNEL32.dll`, `ADVAPI32.dll`, `dxgi.dll`, the
+  MSVC runtime (`MSVCP140.dll`, `MSVCP140_ATOMIC_WAIT.dll`, `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`) and the Universal
+  CRT (`api-ms-win-crt-*.dll`). `basalt-vision.exe`, `basalt-device.exe` and `basalt-bench.exe` import the same set
+  without `dxgi.dll`.
+- At run time the engine loads `nvcuda.dll` (**NVIDIA driver**, R580+ / CUDA 13) and cuBLAS (`cublas64_13.dll`,
+  `cublasLt64_13.dll` from the **CUDA 13 runtime**, beside the executable or on `PATH`); `basalt doctor` names what is
+  missing.
+- Needs: Windows 10 1903+ / Windows 11 x64, a CUDA 13 driver, the CUDA 13 cuBLAS DLLs on `PATH`, the **Visual C++
+  2015–2022 x64 Redistributable**, and a Python 3.12+ environment from `requirements.txt` (`python -m venv .venv`, then
+  `.venv\Scripts\pip install -r requirements.txt`). Video input optionally uses FFmpeg's `avformat-*.dll` (not shipped).
+
+Run: `bin\basalt.exe serve --config basalt_config.json` — web UI `http://127.0.0.1:8080`, API under `/v1`.
+
+## Verified binaries (v2.1)
+
+- `cuobjdump --list-elf`: `basalt.exe` 127/127 `sm_86`, `basalt-vision.exe` 2/2 `sm_86`, `basalt-device.exe` 1/1
+  `sm_86`; `basalt-bench.exe` host-only.
+- `strings -a` across the four executables: no builder paths; no data written beside model packs (engine log only).
+- SHA-256:
+  - `basalt.exe` `31617811210c21123f2f7510a75102853a59a986e98cda7c5e3dcdfda77171b8`
+  - `basalt-vision.exe` `a9354d13744c46b210c563cb1b7fdadf94ddb9cbf1adf2584d9fd413b71f887d`
+  - `basalt-bench.exe` `08947f0d9b568a72cd08788e815a0f01b1a3f994c613d76d8a850c005233252a`
+  - `basalt-device.exe` `de562cf710cc88c61ce01042202ab8527b14c7eb82b74cfa6e32ab5c2a364e94`
+
+## Archive SHA-256
+
+- `basaltere-v2.1-win64-sm86.zip`: `6c57cc5be859fcb6802bda466659e731ea62ad567500d878c60ac0677f86267e`
+- `basaltere-v2.0-win64-sm86.zip`: `8ae1829981528015db3b968449fd54438957b2518846779141c52f1c7ef111bd`
