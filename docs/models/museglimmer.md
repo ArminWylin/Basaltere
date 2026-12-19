@@ -29,8 +29,9 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
   the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
   and merges them, so a row's result does not depend on the rows beside it.
-- **Prompt:** chunks of up to 2,048 positions, each ending at a multiple of 2,048 (a piece of 16 rows or fewer runs as a
-  decode window), so a prompt's rows get the same arithmetic however it is split. On Ada, the W4A4 path widens
+- **Prompt:** chunks of up to 2,048 positions, each ending at a multiple of 2,048 (a piece that ends within its chunk's
+  first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
+  part ends within a chunk's first 16 rows. On Ada, the W4A4 path widens
   NVFP4 operands for FP16 tensor cores. The MLP uses the release's static input scales and quantizes the SwiGLU
   output in a separate step. The attention projections use per-token scales for the normed residual and gated attention.
   The attention runs flash style on the fp16 tensor cores. The chunk does not run the head.
