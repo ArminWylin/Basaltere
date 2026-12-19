@@ -13,6 +13,7 @@
 #else
 #include "kernels/cuda/expert_tile.cuh"
 #endif
+#include "kernels/cuda/nvint4_rot.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -244,6 +245,8 @@ void check_shape(const Experts& e, const TilePlan& p, const char* what) {
 
 }  // namespace
 
+void set_nvint4_rot_symbol(int v) { xt::set_nvint4_mode(v); }
+
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
@@ -271,8 +274,12 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         else gate_up_one<GateUp>(e, p, xh, h, s);
     }
 #else
-    const int words = rows * kHidden / 2;
-    launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
+    if (dec_use_nvint4_rot()) {
+        launch_pdl(fwht_rows_2048_kernel, dim3((unsigned) rows), dim3(512), 0, s, x, rows, reinterpret_cast<uint32_t*>(xh));
+    } else {
+        const int words = rows * kHidden / 2;
+        launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
+    }
     if (p.pairs < kMxNarrow) nv_gate_up_one<NvNarrow<kHidden>>(e, p, xh, h, s);
     else if (p.pairs < kMxMid) nv_gate_up_one<NvSmall<kHidden>>(e, p, xh, h, s);
     else if (p.pairs < kMxWide) nv_gate_up_one<NvMid<kHidden>>(e, p, xh, h, s);
@@ -323,6 +330,11 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
     }
 #else
     const cudaStream_t s = (cudaStream_t) stream;
+    if (dec_use_nvint4_rot()) {
+        launch_pdl(fwht_h_inplace_512_kernel, dim3((unsigned) p.pairs), dim3(128), 0, s,
+                   reinterpret_cast<uint32_t*>(const_cast<uint16_t*>(h)), p.pairs);
+    } else {
+    }
     if (p.pairs < kMxNarrow) nv_down_one<NvNarrow<kFf>>(e, p, h, y, s);
     else if (p.pairs < kMxMid) nv_down_one<NvSmall<kFf>>(e, p, h, y, s);
     else if (p.pairs < kMxWide) nv_down_one<NvMid<kFf>>(e, p, h, y, s);
