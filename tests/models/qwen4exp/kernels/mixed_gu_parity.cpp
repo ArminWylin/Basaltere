@@ -77,6 +77,10 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
     for (size_t o = 0; o < w.size(); o += bs) {
         const uint16_t h = (uint16_t) ((sgn(rng) ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
         std::memcpy(&w[o], &h, 2);
+        if (t == 12 || t == 13) {   // K blocks have a second half scale for their minima
+            const uint16_t minimum = (uint16_t) ((ex(rng) << 10) | man(rng));
+            std::memcpy(&w[o + 2], &minimum, 2);
+        }
     }
     return w;
 }
@@ -124,6 +128,10 @@ struct Err {
 void add_err(Err& e, const float* got, const double* ref) {
     double me = 0, mr = 0;
     for (int64_t o = 0; o < H; ++o) {
+        if (!std::isfinite(got[o]) || !std::isfinite(ref[o])) {
+            check(false, "non-finite GPU result or reference");
+            return;
+        }
         me = std::max(me, std::fabs((double) got[o] - ref[o]));
         mr = std::max(mr, std::fabs(ref[o]));
     }
@@ -226,6 +234,24 @@ void gpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
         run(0, om, gm, um);
         check(std::memcmp(gm.data(), ga.data(), gm.size() * 4) == 0 && std::memcmp(um.data(), ub.data(), um.size() * 4) == 0,
               "T " + std::to_string(T) + ", " + std::to_string(ng) + " groups: grouped gate rows = uniform gate type's, up rows = uniform up type's");
+        if (T == 8) {
+            cudaEvent_t begin, end;
+            ck(cudaEventCreate(&begin), "timer start");
+            ck(cudaEventCreate(&end), "timer end");
+            constexpr int reps = 100;
+            ck(cudaEventRecord(begin, s), "record start");
+            for (int i = 0; i < reps; ++i)
+                k::native_expert_grouped(LM, ptr, start, n, dst, tok, cap, cap, xq, scr, out, s);
+            ck(cudaEventRecord(end, s), "record end");
+            ck(cudaEventSynchronize(end), "time grouped");
+            float ms = 0;
+            ck(cudaEventElapsedTime(&ms, begin, end), "elapsed");
+            const double us = ms * 1000.0 / reps;
+            std::printf("  grouped T=8, %d entries: %.2f us, %.2f TFLOP/s (three projections)\n",
+                        ne, us, 6.0 * ne * H * FF / (us * 1e6));
+            cudaEventDestroy(begin);
+            cudaEventDestroy(end);
+        }
         // the persistent kernel's items on the same plan (its pointers are the mixed blobs now); only for DM_MIX triples
         for (const bool g2 : {false, true}) {
             if (!expect_dm) break;
@@ -278,8 +304,8 @@ void gpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
             }
         }
     }
-    std::printf("  vs the double reference (max abs / worst row's max rel): mixed %.3e / %.3e, all-IQ2_S %.3e / %.3e, "
-                "all-IQ2_XXS %.3e / %.3e\n", em.max_abs, em.max_rel, ea.max_abs, ea.max_rel, eb.max_abs, eb.max_rel);
+    std::printf("  vs the double reference (max abs / worst row's max rel): mixed %.3e / %.3e, uniform gate %.3e / %.3e, "
+                "uniform up %.3e / %.3e\n", em.max_abs, em.max_rel, ea.max_abs, ea.max_rel, eb.max_abs, eb.max_rel);
     check(em.max_rel <= 2.0 * std::max(ea.max_rel, eb.max_rel), "the mixed rows' error is that of the uniform layers");
     cudaFree(blobs); cudaFree(dx); cudaFree(xq); cudaFree(scr); cudaFree(pscr); cudaFree(out);
     cudaFree(ptr); cudaFree(start); cudaFree(n); cudaFree(dst); cudaFree(tok);
@@ -380,6 +406,10 @@ void cpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
                         ud += (double) e.wu[(size_t) (r * H + c)] * xq[(size_t) c];
                     }
                     const double ref = silu(gd) * ud;
+                    if (!std::isfinite(ref) || !std::isfinite(fp[t][r])) {
+                        check(false, "non-finite CPU result or reference");
+                        return;
+                    }
                     me = std::max(me, std::fabs(ref - fp[t][r]));
                     mr = std::max(mr, std::fabs(ref));
                 }
@@ -389,8 +419,7 @@ void cpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
     }
     std::printf("  CPU (%s): SwiGLU rows vs the double reference, worst row's max rel %.3e\n", avx512 ? "AVX-512" : "AVX2", max_rel);
     check(diff == 0, "CPU native_gu_rows = the uniform row kernels of each half (" + std::to_string(diff) + " differ)");
-    if (!is_kq(TG) && !is_kq(TU))
-        check(tok_diff == 0, "CPU: a token's rows the same alone as among 1..8 (" + std::to_string(tok_diff) + " differ)");
+    check(tok_diff == 0, "CPU: a token's rows the same alone as among 1..8 (" + std::to_string(tok_diff) + " differ)");
     check(max_rel < 1e-4, "CPU: within float rounding of the reference");
 }
 
