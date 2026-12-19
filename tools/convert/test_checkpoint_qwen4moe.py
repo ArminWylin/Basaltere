@@ -18,7 +18,7 @@ import checkpoint as C  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q  # noqa: E402
 from model_file import ModelFile  # noqa: E402
-from test_checkpoint import bf16, needs_regex, write_safetensors  # noqa: E402
+from test_checkpoint import bf16, needs_regex, small_checkpoint, write_safetensors  # noqa: E402
 
 FIXTURE = json.loads((Path(__file__).resolve().parent / "testdata" / "qwen4moe_tiny.json").read_text())
 PREFIX = "model.language_model."
@@ -227,6 +227,31 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
         L = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
         want = b"".join(S.iq4_nl(self.v[L + f"shard_{i}.weight"].reshape(-1)) for i in range(s.ple_parts))
         self.assertEqual(got, want)
+
+    def test_ple_table_from_bf16_shards_as_bf16(self):
+        """--ple-q bf16: the table's BF16 rows come back byte for byte, as stored."""
+        s = self.spec
+        ple = C.ple_table(self.ck, s.ple_head_dim, quant="bf16")
+        self.assertEqual((ple.type_name, ple.type_id, ple.nbytes),
+                         ("BF16", 30, s.ple_rows(0) * s.ple_head_dim * 2))
+        with multiprocessing.Pool(2) as pool:
+            got = b"".join(ple.chunks(pool))
+        L = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
+        want = b"".join(bf16(self.v[L + f"shard_{i}.weight"].reshape(-1)).tobytes() for i in range(s.ple_parts))
+        self.assertEqual(got, want)
+
+    def test_ple_table_from_f32_shards_as_bf16_rounds_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            rng = np.random.default_rng(3)
+            x = (rng.integers(-64, 64, size=(3, 128)) / 64).astype(np.float32)
+            small_checkpoint(d, {PREFIX + "layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight":
+                                 ("F32", (3, 128), x.tobytes())})
+            ple = C.ple_table(C.Checkpoint(d), 128, quant="bf16")
+            self.assertEqual((ple.type_name, ple.nbytes), ("BF16", 3 * 128 * 2))
+            with multiprocessing.Pool(2) as pool:
+                got = b"".join(ple.chunks(pool))
+            self.assertEqual(got, C._round_bf16(x).tobytes())
 
 
 class Bf16ExpertsTest(unittest.TestCase):
