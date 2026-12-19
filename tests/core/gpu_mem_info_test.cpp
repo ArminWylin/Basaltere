@@ -63,6 +63,14 @@ int main() {
     check(paged_free_after_reserve((size_t) gib(20), (size_t) gib(20), card_total, res_700) == card_total - res_700,
           "WDDM nvml_free above total is clamped to total");
 
+    // a caller whose plan keeps scratch/spare beside what it allocates: the WDDM fallback reserve is credited once
+    const size_t keep = (size_t) gib(1.73);
+    check(paged_free_with_keep((size_t) gib(3.57), (size_t) gib(4.32), (size_t) gib(5.81), keep) == (size_t) gib(4.32),
+          "keep above the runtime floor is credited once, capped at NVML free");
+    check(paged_free_with_keep((size_t) gib(3.57), (size_t) gib(3.0), (size_t) gib(5.81), keep) == (size_t) gib(3.0),
+          "co-tenant VRAM still lowers the physical cap");
+    check(paged_free_with_keep((size_t) gib(3.57), (size_t) gib(4.32), (size_t) gib(5.81), res_128) == (size_t) gib(3.57),
+          "keep within the runtime floor is not credited");
     std::printf("gpu_mem_info_test: %d checks passed\n", checks);
     return 0;
 }
