@@ -160,7 +160,12 @@ def _ple_float_job(args):
         return S.iq4_nl(x)
     if quant == "q8_0":
         return S.q8_0(x)
-    return raw.tobytes() if raw is not None else _round_bf16(x).tobytes()   # bf16: as stored, F32 rounded once
+    if raw is not None:
+        return raw.tobytes()
+    bits = _round_bf16(x)
+    if ((bits & 0x7FFF) == 0x7F80).any():
+        raise S.ConvertError("the F32 table overflows BF16")
+    return bits.tobytes()
 
 
 def _ple_nvfp4_job(args):

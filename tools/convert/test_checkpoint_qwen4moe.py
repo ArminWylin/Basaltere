@@ -240,6 +240,16 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
         want = b"".join(bf16(self.v[L + f"shard_{i}.weight"].reshape(-1)).tobytes() for i in range(s.ple_parts))
         self.assertEqual(got, want)
 
+    def test_f32_table_rejects_bf16_overflow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            x = np.full((1, 128), np.finfo(np.float32).max, dtype=np.float32)
+            small_checkpoint(d, {PREFIX + "layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight":
+                                 ("F32", x.shape, x.tobytes())})
+            ple = C.ple_table(C.Checkpoint(d), 128, quant="bf16")
+            with multiprocessing.Pool(1) as pool, self.assertRaisesRegex(S.ConvertError, "overflows BF16"):
+                b"".join(ple.chunks(pool))
+
     def test_ple_table_from_f32_shards_as_bf16_rounds_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
