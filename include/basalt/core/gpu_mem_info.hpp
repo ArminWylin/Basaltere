@@ -147,6 +147,31 @@ inline size_t paged_free_with_keep(size_t runtime_free, size_t nvml_free, size_t
     return (size_t) std::min<uint64_t>({effective, (uint64_t) nvml_free, (uint64_t) total});
 }
 
+/// Free memory from the card's physical free memory (NVML) after setting aside `reserve` bytes, capped at the card's
+/// total.  An explicit reserve on a paged driver is sized against the card's free memory, since WDDM's runtime reading
+/// withholds its fallback reserve on an idle card.
+inline size_t paged_free_after_reserve_card(size_t nvml_free, size_t total, size_t reserve) {
+    const size_t card_free = std::min(nvml_free, total);
+    return card_free > reserve ? card_free - reserve : 0;
+}
+
+/// Device memory available for allocations after setting aside `reserve` bytes, sized against NVML's physical card
+/// free memory on a paged discrete GPU.  Elsewhere this equals `gpu_mem_info_after_reserve()`.
+inline cudaError_t gpu_mem_info_after_reserve_card(size_t reserve, size_t* avail_bytes, size_t* total_bytes) {
+    size_t rt_free = 0, total = 0;
+    if (basalt::platform::gpu_memory_pages() && !current_device_integrated()) {
+        size_t nvml_free = 0, nvml_total = 0;
+        if (nvml_device_memory(nvml_free, nvml_total)) {
+            const cudaError_t e = cudaMemGetInfo(&rt_free, &total);
+            if (e != cudaSuccess) return e;
+            *avail_bytes = paged_free_after_reserve_card(nvml_free, total, reserve);
+            if (total_bytes) *total_bytes = total;
+            return e;
+        }
+    }
+    return gpu_mem_info_after_reserve(reserve, avail_bytes, total_bytes);
+}
+
 /// Device memory available for a caller that will keep `keep` bytes unallocated beside what it allocates, on a
 /// discrete card with driver paging (WDDM).  Elsewhere this equals `gpu_mem_info()`.
 inline cudaError_t gpu_mem_info_with_keep(uint64_t keep, size_t* free_bytes, size_t* total_bytes) {

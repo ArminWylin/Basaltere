@@ -30,11 +30,17 @@ inline constexpr VramReserveDefault kQwen4A3bReserve = {
     "qwen4exp-a3b", 544, 544,
     "the graphs, the hit scratch and the head beside an expert cache that already counts what loads after it, where a "
     "full card fails an allocation; a driver that pages device memory keeps qwen4exp's",
-    "544 on Qwen4-35B-A3B (700 on Windows and WSL2, which page device memory: a smaller given reserve is raised to 700 "
-    "and the 300 small-card reserve is not used), lowered to 300 on a card that fails an allocation"};
+    "544 on Qwen4-35B-A3B (700 on Windows and WSL2, which page device memory; a smaller given reserve is kept down to "
+    "the driver's 256 MiB floor and the 300 small-card reserve is not used), lowered to 300 on a card that fails an allocation"};
 
 /// The reserve an unset value shrinks to on a card the default leaves too few expert slots (qwen4exp).
 inline constexpr int kQwen4expSmallCardReserveMib = 300;
+
+/// The floor qwen4exp applies to a reserve: a driver that pages device memory keeps the 700 MiB default for an unset
+/// reserve, but an explicit value stays at the platform floor (256 MiB on Windows/WSL2).
+inline constexpr int qwen4exp_vram_reserve_floor_mib(bool pages, bool given, int platform_floor) {
+    return pages && !given && platform_floor < kQwen4expReserve.mib ? kQwen4expReserve.mib : platform_floor;
+}
 
 inline constexpr VramReserveDefault kHy4flashReserve = {
     "hy4flash", 1536, 512,

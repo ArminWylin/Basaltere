@@ -35,6 +35,13 @@ int main(int argc, char** argv) {
     // the floors on top of the defaults
     check(resolve_vram_reserve(false, 0, kQwen4expReserve.mib, kFloor).mib == 700, "qwen4exp: the default clears the platform floor");
     check(resolve_vram_reserve(true, 64, kQwen4expReserve.mib, kFloor).mib == kFloor, "qwen4exp: a value under the floor is raised");
+    check(qwen4exp_vram_reserve_floor_mib(false, false, 128) == 128, "qwen4exp: an unset reserve keeps the Linux floor");
+    check(qwen4exp_vram_reserve_floor_mib(true, false, 256) == 700, "qwen4exp: an unset reserve keeps 700 on a paged driver");
+    check(qwen4exp_vram_reserve_floor_mib(true, true, 256) == 256, "qwen4exp: a given reserve keeps the paged driver floor");
+    check(resolve_vram_reserve(true, 256, 700, qwen4exp_vram_reserve_floor_mib(true, true, 256)).mib == 256,
+          "qwen4exp: an explicit 256 MiB reserve on Windows is kept");
+    check(resolve_vram_reserve(true, 64, 700, qwen4exp_vram_reserve_floor_mib(true, true, 256)).mib == 256,
+          "qwen4exp: an explicit reserve under the driver floor still rises to it");
     check(resolve_vram_reserve(false, 0, kGlm5nextReserve.mib, 512 + 900).mib == 512 + 900, "glm5next: unset takes its floor, 512 + the pass");
     check(resolve_vram_reserve(true, 0, kGlm5nextReserve.mib, 512 + 900).how == How::Raised, "glm5next: a given 0 is raised to its floor");
     check(kQwen4expSmallCardReserveMib == 300 && kQwen4expSmallCardReserveMib < kQwen4expReserve.mib, "qwen4exp: small-card reserve 300");
