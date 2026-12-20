@@ -50,6 +50,8 @@ if(BUILD_TESTING)
   add_executable(museglimmer_attn_parity tests/models/museglimmer/attn_parity.cpp)
   target_link_libraries(museglimmer_attn_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target} warnings)
   basalt_gpu_test(NAME museglimmer_attn_parity COMMAND museglimmer_attn_parity)
+  set_tests_properties(museglimmer_forward museglimmer_draft museglimmer_batch_draft museglimmer_kv_state
+    museglimmer_attn_w4a4 museglimmer_attn_parity PROPERTIES SKIP_RETURN_CODE 77)
   # the glue kernels and the decode attention's merge against plain references: the same bits (GPU, synthetic)
   add_executable(museglimmer_glue_parity tests/models/museglimmer/glue_parity.cu)
   target_link_libraries(museglimmer_glue_parity PRIVATE museglimmer_kernels window_gemm ${_gpu_runtime_target})
