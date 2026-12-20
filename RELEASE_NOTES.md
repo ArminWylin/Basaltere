@@ -4,7 +4,7 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.9.0` through
 [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.9.0-ada.1`, main `d3fd97d13`), ported to
 **NVIDIA Ampere (`sm_86`)** and optimized for low-VRAM and constrained-RAM setups.
 
-## v3.0 (staged locally; speed benchmarking and release packaging pending)
+## v3.0
 
 - **Rebased on Basalt-Ada `v0.9.0-ada.1` (`d3fd97d13`)** — inherits upstream Basalt `0.9.0`: Mistral 5 Nano, Gemma 4,
   GLM-5.3-Flash, ERNIE-5.5-Flash, Qwen3.8 / Qwen3.6 family updates, Qwen4 batched MTP drafts and QSA pair selection,
@@ -24,9 +24,9 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.9.0` through
   8-bit copies in RAM while the pack is read, including injection copies read from the pack's own BF16 rows; **0 B**
   written to the pack and no cache tree.
 - **Low-VRAM, Windows and stability** — `vision: dynamic` warm-up fits a 6 GB card and its pinned host staging is
-  released until the first image; F16 projector tensors are served as BF16/F32 copies on first use; a 700 MiB VRAM
-  reserve floor applies on paged drivers; the Inkling 2 card plan credits kept scratch/spare above the 256 MiB WDDM
-  runtime floor once (still capped at NVML physical free memory and total) so 196K context loads on 6 GB WDDM cards;
+  released until the first image; F16 projector tensors are served as BF16/F32 copies on first use; an explicit
+  `--vram-reserve-mib` is respected down to 256 MiB on paged drivers while 700 MiB remains the unset default; Inkling 2
+  free-memory planning avoids double-counting the WDDM runtime reserve, so 196K context loads on 6 GB WDDM cards;
   one-row GDN windows commit correctly below `sm_90`; Windows console VT mode, job-object checks and privacy-safe
   build paths are preserved. `POST /shutdown` stops the server gracefully (Ctrl+C's exit path, engine `QUIT` and
   join), loopback-only without an API key; `--prompt-cache-every` periodic checkpoints are taken again.
@@ -38,8 +38,23 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.9.0` through
   truncates outputs to the planned size; Swagger UI and ReDoc assets are pinned and verified.
 
 Reference benchmarks, hardware sweeps, PPL/task results and context ceilings for the v2.1 baseline are in
-**[docs/ampere-sm86.md](docs/ampere-sm86.md)**. No `0.9.0`-line throughput numbers are claimed until the full-power
-benchmark pass.
+**[docs/ampere-sm86.md](docs/ampere-sm86.md)**. No v3.0 throughput numbers are claimed until a benchmark refresh is
+run; the reference table remains the published v2.1 baseline.
+
+## Verified binaries (v3.0)
+
+- `cuobjdump --list-elf`: `basalt.exe` **172/172 `sm_86`**, `basalt-vision.exe` 2/2 `sm_86`,
+  `basalt-device.exe` 1/1 `sm_86`; `basalt-bench.exe` host-only.
+- `strings -a` across all four executables: 0 builder/local path strings; no data written beside model packs.
+- SHA-256:
+  - `basalt.exe` `3ed91fb25c993a9acfdf57f90e30e633ab841fe964e1f963e078a110adbfdfad`
+  - `basalt-vision.exe` `2c14f3125e7f02f4d8e39b002165f1bd14d6e3acdc974943d8b45ef1d8be259c`
+  - `basalt-bench.exe` `fab2b8029d2ce014af61fd60d6808869023ff5d825a26ab86b9e1ad06a6160a6`
+  - `basalt-device.exe` `e25a021eb320bc8c384abdfbe36b536962050011f86c1dbea36f83e8e4f19b17`
+
+## Archive SHA-256 (v3.0)
+
+- `basaltere-v3.0-win64-sm86.zip`: `1a47cec3588df268b5b298d23b5c8d5753b4d4775bd697761f6787c34722e9cd`
 
 ## v2.1
 

@@ -16,7 +16,7 @@ Every `.cu` kernel compiled for `sm_86` is 100% `sm_86`; the build compiles all 
 (left out below `sm_90` with a configure note). Mistral 5 compiles and its kernel/SDSA parity suites pass on `sm_86`
 (software E4M3 paths; hardware FP8/MXFP8 paths refuse cleanly below `sm_89`). Gemma 4 kernels pass their parity suite
 with the MXFP8-only checks skipped below `sm_89` (the engine refuses that prompt product cleanly). Inkling 2's
-wide-chunk recovery test passes. No `0.9.0`-line throughput benchmark has been run yet; the quantitative tables in this
+wide-chunk recovery test passes. No full v3.0 throughput benchmark has been run yet; the quantitative tables in this
 document are the published v2.1 baseline on the `0.8.0` line unless a section says otherwise.
 
 **Base update (v2.1 restage):** the branch is rebased from `v0.8.0-ada.1` onto Basalt-Ada `main` **`985cb8031`**
@@ -49,19 +49,19 @@ and adds three things this pass:
 This document says what changed and why. It is the long form of the README's "What Basaltere Adds Over Basalt-Ada",
 with the full benchmark tables, task results, PPL measurements and hardware notes.
 
-## v3 rebase notes: Windows memory planning and Inkling 2 on 6 GB WDDM
+## v3.0 notes: Windows memory planning and Inkling 2 on 6 GB WDDM
 
-The `0.9.0` Windows memory-planning update caps a plan at both WDDM's per-process runtime budget and NVML's physical
-card free memory. Inkling 2's card plan already compares its free figure against the scratch, spare and least KV pool it
-must keep, so on WDDM the runtime fallback reserve was subtracted twice and a 196,608-token context was refused 752 MiB
-short. `gpu_mem_info_with_keep` credits the part of the kept buffers above the 256 MiB WDDM runtime floor once and still
-caps the result at NVML's physical card free memory and total; the card plan uses it for every free-memory read. The
-same commit adds a 700 MiB VRAM reserve floor for `qwen4exp` on paged drivers (below that, WDDM can page decode
-allocations to host memory) while leaving Linux unchanged. A 6 GB Windows laptop now loads Inkling 2 Mini at 196,608
-context and serves tools with 0 B written to the pack. `POST /shutdown` (empty JSON object; loopback-only when no API
-key is configured) takes the same graceful path as Ctrl+C: router stop, engine QUIT and join, `[server] stopped`.
-These are correctness/stability checks; no `0.9.0`-line throughput measurement was taken under the low-power test
-constraint.
+On Windows, memory planning now accounts for both WDDM's per-process runtime budget and NVML's physical card free
+memory. Inkling 2's card planner avoids double-counting the WDDM runtime reserve for buffers it already budgets, so a
+196,608-token context loads and serves tools on a 6 GB Windows laptop with 0 B written to the pack.
+
+On paged drivers, an explicit `--vram-reserve-mib` is respected down to the platform's 256 MiB floor, while 700 MiB
+remains the default when the reserve is unset; expert-cache and elastic-KV sizing use the card's physical free memory
+when an explicit reserve is given. Linux behavior is unchanged. `POST /shutdown` (empty JSON object; loopback-only when
+no API key is configured) takes the same graceful path as Ctrl+C: router stop, engine QUIT/join and server stop.
+
+These are correctness and stability guarantees; the quantitative tables in this document remain the published v2.1
+baseline until a v3.0 benchmark refresh is run.
 
 ## One build, one architecture
 

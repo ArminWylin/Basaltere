@@ -14,8 +14,8 @@ The full licence texts are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES); the 
 Basaltere's own contribution on this line is the `sm_86` port of `0.9.0` (`v0.9.0-ada.1`), including the Fused INT8 v2
 prompt kernels for the IQ3 pack's down rows and the stream-all threshold that follows a small card's prompt chunk,
 the in-RAM E4M3-to-8-bit hyper-connection reader for a stock `0.7` pack, the 6 GB vision / Windows hardening
-(`vision: dynamic` staging release, `cmd.exe` VT colour fix, 700 MiB paged-driver VRAM reserve floor, WDDM keep-aware
-Inkling 2 card planning), the `sm_86` GDN one-row commit fix, Qwen grammar short-empty-close and tool-call parser
+(`vision: dynamic` staging release, `cmd.exe` VT colour fix, explicit low `--vram-reserve-mib` on paged drivers
+with a 700 MiB unset default, WDDM-aware Inkling 2 free-memory planning), the `sm_86` GDN one-row commit fix, Qwen grammar short-empty-close and tool-call parser
 fixes, `IQ4_XS` down projection and mixed IQ gate/up pairs in the device-planned MoE tail, the `deepseek41` cmake
 exclusion below `sm_90`, the Inkling 2 Mini mixed-quant GGUF converter support, the F16 vision projector conversion,
 the graceful `POST /shutdown` endpoint and the verified upstream parser/tokenizer/converter fixes listed in
