@@ -71,8 +71,11 @@ int64_t Engine::read_kv_vram_room(int side, int64_t reserve) const {
     // (kv_ceiling_note runs inside a stage's kv_fit_side / kv_release_side). One card: -1, no switch.
     const basalt::core::OnDevice on(side > 0 ? stages[(size_t) side - 1]->dev : (stages.empty() ? -1 : 0));
     const size_t base_res = o.vram_reserve_mib > 0 ? ((size_t) o.vram_reserve_mib << 20) : 0;
+    const bool card_free = o.vram_reserve_given && basalt::platform::gpu_memory_pages();
     size_t avail_b = 0, free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info_after_reserve(base_res, &avail_b, &total_b) == cudaSuccess) {
+    const cudaError_t me = card_free ? basalt::core::gpu_mem_info_after_reserve_card(base_res, &avail_b, &total_b)
+                                     : basalt::core::gpu_mem_info_after_reserve(base_res, &avail_b, &total_b);
+    if (me == cudaSuccess) {
         if (avail_b > 0) free_b = avail_b + base_res;
         else (void) basalt::core::gpu_mem_info(&free_b, &total_b);
     } else if (repro_budget(side)) {
@@ -813,8 +816,10 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     int64_t reserve = ((int64_t) o.vram_reserve_mib << 20) + keep_free;
     const auto read_live_free = [&](size_t& out) -> cudaError_t {
         const size_t base_res = o.vram_reserve_mib > 0 ? ((size_t) o.vram_reserve_mib << 20) : 0;
+        const bool card_free = o.vram_reserve_given && basalt::platform::gpu_memory_pages();
         size_t avail = 0, tb = 0;
-        const cudaError_t me = basalt::core::gpu_mem_info_after_reserve(base_res, &avail, &tb);
+        const cudaError_t me = card_free ? basalt::core::gpu_mem_info_after_reserve_card(base_res, &avail, &tb)
+                                         : basalt::core::gpu_mem_info_after_reserve(base_res, &avail, &tb);
         if (me != cudaSuccess) return me;
         if (avail > 0) { out = avail + base_res; return cudaSuccess; }
         return basalt::core::gpu_mem_info(&out, &tb);

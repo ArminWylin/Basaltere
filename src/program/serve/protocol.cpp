@@ -523,7 +523,9 @@ int Runtime::init_protocol() {
 // for good
 void Runtime::note_free_vram() {
     size_t free_b = 0, total_b = 0;
-    const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b);
+    const bool card_free = o.vram_reserve_given && basalt::platform::gpu_memory_pages();
+    const cudaError_t e = card_free ? basalt::core::gpu_mem_info_after_reserve_card(0, &free_b, &total_b)
+                                    : basalt::core::gpu_mem_info(&free_b, &total_b);
     if (e != cudaSuccess) {
         basalt::log::warn("basalt", "could not measure free VRAM after loading (%s)", cudaGetErrorString(e));
         return;
