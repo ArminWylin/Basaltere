@@ -253,15 +253,19 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
     def test_ple_table_from_f32_shards_as_bf16_rounds_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
-            rng = np.random.default_rng(3)
-            x = (rng.integers(-64, 64, size=(3, 128)) / 64).astype(np.float32)
+            # raw F32 patterns around BF16 midpoints, with their nearest-even codes fixed independently of the
+            # production rounding: a tie to even down, a value just above that tie, a tie to even up, and a tie
+            # carrying into the exponent. Truncation would give 0x3F80, 0x3F80, 0x3F81, 0x3FFF instead.
+            pats = np.tile(np.array([0x3F808000, 0x3F808001, 0x3F818000, 0x3FFF8000], np.uint32), 3 * 128 // 4)
+            x = pats.view(np.float32).reshape(3, 128)
+            want = np.tile(np.array([0x3F80, 0x3F81, 0x3F82, 0x4000], "<u2"), 3 * 128 // 4)
             small_checkpoint(d, {PREFIX + "layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight":
                                  ("F32", (3, 128), x.tobytes())})
             ple = C.ple_table(C.Checkpoint(d), 128, quant="bf16")
             self.assertEqual((ple.type_name, ple.nbytes), ("BF16", 3 * 128 * 2))
             with multiprocessing.Pool(2) as pool:
                 got = b"".join(ple.chunks(pool))
-            self.assertEqual(got, C._round_bf16(x).tobytes())
+            self.assertEqual(got, want.tobytes())
 
 
 class Bf16ExpertsTest(unittest.TestCase):
