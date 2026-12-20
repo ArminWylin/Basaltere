@@ -117,13 +117,20 @@ int cache_size(Context& context) {
     const uint64_t max_cache_blob = basalt::kernels::cpu::expert_layout().max_blob;
     const uint64_t cache_slot_bytes = profile.empty() ? max_cache_blob : (max_cache_blob + 255) / 256 * 256;
     const bool auto_cache = o.expert_cache < 0;
+    // An explicit reserve on a paged driver is sized against the card's physical free memory: WDDM's runtime reading
+    // withholds its fallback reserve and would collapse the prompt chunk on a small card.
+    const bool physical_free = o.vram_reserve_given && basalt::platform::gpu_memory_pages();
+    const auto free_after_reserve = [&](size_t reserve, size_t* avail, size_t* total) {
+        return physical_free ? basalt::core::gpu_mem_info_after_reserve_card(reserve, avail, total)
+                             : basalt::core::gpu_mem_info_after_reserve(reserve, avail, total);
+    };
     if (o.expert_cache < 0) {
         // the prompt path's cuBLAS handle is made now, so the free figure below already has its device memory out
         if (o.serve && o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err)) return fatal_start_error(err);
         if (o.serve) basalt::core::Verifier::prepare_device();   // and the verify windows' kernel tables on this card
         const int64_t reserve_b = (int64_t) o.vram_reserve_mib << 20;
         size_t avail_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info_after_reserve((size_t) reserve_b, &avail_b, &total_b) != cudaSuccess)
+        if (free_after_reserve((size_t) reserve_b, &avail_b, &total_b) != cudaSuccess)
             return fatal_start_error("cannot read free VRAM for the expert cache");
         size_t free_b = avail_b + (size_t) reserve_b;
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here - an over-subscribed
@@ -249,7 +256,7 @@ int cache_size(Context& context) {
             reserve -= (int64_t) *context.kPairMib0 << 20;
             // A smaller physical reserve need not buy any more room in the runtime budget.
             const size_t reduced = (size_t) o.vram_reserve_mib << 20;
-            if (basalt::core::gpu_mem_info_after_reserve(reduced, &avail_b, &total_b) != cudaSuccess)
+            if (free_after_reserve(reduced, &avail_b, &total_b) != cudaSuccess)
                 return fatal_start_error("cannot read free VRAM after releasing the pipe reserve");
             free_b = avail_b + reduced;
             slots = ((int64_t) free_b - reserve) / blob;
@@ -291,7 +298,7 @@ int cache_size(Context& context) {
             if (fit_mib >= kSmallReserveMib) {
                 const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
                 size_t avail_r = 0;
-                if (basalt::core::gpu_mem_info_after_reserve((size_t) r << 20, &avail_r, nullptr) != cudaSuccess)
+                if (free_after_reserve((size_t) r << 20, &avail_r, nullptr) != cudaSuccess)
                     return fatal_start_error("cannot read free VRAM for the smaller reserve");
                 int64_t s2 = ((int64_t) avail_r - (((int64_t) prefill_mib << 20) + draft_bind + late_b)) / blob;
                 if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
@@ -334,7 +341,7 @@ int cache_size(Context& context) {
         // fails with "device buffers ... do not fit" (with borrowing - the default with a profile - the path lends
         // slots instead and `prefill_mib` is 0, so only the reserve is checked)
         size_t avail_b = 0;
-        if (basalt::core::gpu_mem_info_after_reserve((size_t) o.vram_reserve_mib << 20, &avail_b, nullptr) != cudaSuccess)
+        if (free_after_reserve((size_t) o.vram_reserve_mib << 20, &avail_b, nullptr) != cudaSuccess)
             return fatal_start_error("cannot read free VRAM for the split cache");
         const int64_t prefill_mib = (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
         const auto slots_that_fit = [&] {
@@ -343,7 +350,7 @@ int cache_size(Context& context) {
         int64_t fit = slots_that_fit();
         if (*context.pipe_batch_want && std::min<int64_t>(o.expert_cache, fit) < (int64_t) (*context.split_at)[0] * g.n_expert) {
             chain_b_off(context, 0);   // o.vram_reserve_mib has just lost kPairMib0: the reserve and the fit follow it
-            if (basalt::core::gpu_mem_info_after_reserve((size_t) o.vram_reserve_mib << 20, &avail_b, nullptr) != cudaSuccess)
+            if (free_after_reserve((size_t) o.vram_reserve_mib << 20, &avail_b, nullptr) != cudaSuccess)
                 return fatal_start_error("cannot read free VRAM after releasing the pipe reserve");
             fit = slots_that_fit();
         }
@@ -362,7 +369,7 @@ int cache_size(Context& context) {
     if (o.expert_cache > 0 && !profile.empty()) {
         const int64_t reserve_b = (int64_t) o.vram_reserve_mib << 20;
         size_t avail_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info_after_reserve((size_t) reserve_b, &avail_b, &total_b) != cudaSuccess)
+        if (free_after_reserve((size_t) reserve_b, &avail_b, &total_b) != cudaSuccess)
             return fatal_start_error("cannot read free VRAM for the expert cache");
         const size_t free_b = avail_b + (size_t) reserve_b;
         const auto& lay = basalt::kernels::cpu::expert_layout();
@@ -437,8 +444,9 @@ int cache_size(Context& context) {
             bool ok = false;
             {
                 ok = sized_slots.empty()
-                    ? xcache.open(o.expert_cache, g.n_layers, g.n_expert, (int64_t) basalt::kernels::cpu::expert_layout().max_blob, err)
-                    : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err);
+                    ? xcache.open(o.expert_cache, g.n_layers, g.n_expert,
+                                  (int64_t) basalt::kernels::cpu::expert_layout().max_blob, err, nullptr, physical_free)
+                    : xcache.open_sized(sized_slots, g.n_layers, g.n_expert, err, nullptr, physical_free);
             }
             if (!ok) {
                 // A device allocation can also be charged to the system commit (RAM + page file), so with a small page
@@ -460,7 +468,11 @@ int cache_size(Context& context) {
             const size_t rt_floor = std::min((size_t) want, basalt::core::kPagedRuntimeFloor);
             const auto read_free = [&]() -> size_t {
                 size_t avail = 0, rt = 0, tb = 0;
-                if (basalt::core::gpu_mem_info_after_reserve((size_t) want, &avail, &tb) != cudaSuccess) return 0;
+                if (physical_free) {
+                    if (basalt::core::gpu_mem_info_after_reserve_card(0, &avail, &tb) != cudaSuccess) return 0;
+                    return avail;
+                }
+                if (free_after_reserve((size_t) want, &avail, &tb) != cudaSuccess) return 0;
                 if (basalt::core::gpu_mem_info(&rt, &tb) == cudaSuccess && rt < rt_floor) return rt;
                 return avail > 0 ? avail + (size_t) want : rt;
             };
