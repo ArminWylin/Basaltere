@@ -5,6 +5,7 @@
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
@@ -200,9 +201,10 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
-    if (w.native()) bk::dequant_bf16(w.type, w.w, 0, w.rows, w.K, wb_, st);
-    else bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
     const uint16_t* wb = wb_;
+    if (w.type == 30) wb = reinterpret_cast<const uint16_t*>(w.w);
+    else if (w.native()) bk::dequant_bf16(w.type, w.w, 0, w.rows, w.K, wb_, st);
+    else bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
     cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
@@ -230,14 +232,27 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         cudaMemcpyAsync(bounds_ + 1, ids_ + rows, sizeof(int32_t), cudaMemcpyDeviceToDevice, st);
     }
     const auto mul = [&](const Mat& mat, const float* x, float* y, int64_t ld) {
-        namespace mmq = prefill::mmq;
-        mmq::quantize(x, nullptr, q8_, mat.type, mat.K, mat.K, rows, st);
-        mmq::Product p;
-        p.w = mat.w, p.type = mat.type, p.w_rows = mat.rows, p.w_cols = mat.K;
-        p.expert_bytes = mmq::matrix_bytes(mat.type, mat.rows, mat.K);
-        p.n = 1, p.xq = q8_, p.bounds = bounds_, p.ids = ids_, p.total_rows = p.max_rows = rows;
-        p.dst = y, p.ld_dst = ld;
-        mmq_->run(p, st);
+        // BF16 and scaled NVFP4 need packed rows. Q/G/K/V share a wider row before the MLP uses gate_.
+        const bool packed = mat.type == 30 || mat.gguf_scale != 1.0f;
+        float* dst = packed && ld != mat.rows ? gate_ : y;
+        if (mat.type == 30) {
+            bk::bf16_rows_dot(x, reinterpret_cast<const uint16_t*>(mat.w), dst, rows, mat.rows, mat.K, st);
+        } else {
+            namespace mmq = prefill::mmq;
+            mmq::quantize(x, nullptr, q8_, mat.type, mat.K, mat.K, rows, st);
+            mmq::Product p;
+            p.w = mat.w, p.type = mat.type, p.w_rows = mat.rows, p.w_cols = mat.K;
+            p.expert_bytes = mmq::matrix_bytes(mat.type, mat.rows, mat.K);
+            p.n = 1, p.xq = q8_, p.bounds = bounds_, p.ids = ids_, p.total_rows = p.max_rows = rows;
+            p.dst = dst, p.ld_dst = packed ? mat.rows : ld;
+            mmq_->run(p, st);
+            if (mat.gguf_scale != 1.0f) bk::scale_inplace(dst, rows * mat.rows, mat.gguf_scale, st);
+        }
+        if (dst != y) {
+            const size_t width = mat.rows * sizeof(float);
+            if (cudaMemcpy2DAsync(y, ld * sizeof(float), dst, width, width, rows, cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+                throw std::runtime_error("museglimmer prompt: failed to interleave attention rows");
+        }
     };
     const auto attn_input = [&](int l) {
         if (g.native) bk::rms_norm_rows(x_, m.layer(l).attn_norm, tmp_, rows, E, g.rms_eps, st);

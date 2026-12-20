@@ -3,6 +3,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -11,7 +12,8 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 
 import museglimmer_gguf as mg  # noqa: E402
-from gguf_writer import GGUFWriter  # noqa: E402
+from gguf_reader import BLOCK_GEOMETRY, GGML_TYPES  # noqa: E402
+from gguf_writer import GGUFWriter, TYPE_IDS  # noqa: E402
 
 
 class GlimmerBlocks(unittest.TestCase):
@@ -23,6 +25,11 @@ class GlimmerBlocks(unittest.TestCase):
         w.add("general.architecture", "muse-glimmer")
         self.q = np.arange(256*66, dtype=np.uint8).reshape(256, 66)
         w.add_raw("q", [256, 256, 1, 1], "IQ2_XXS", self.q)
+        self.nv = np.arange(256*144, dtype=np.uint8).reshape(256, 144)
+        w.add_raw("nv", [256, 256], "NVFP4", self.nv)
+        w.add_f32("nv.scale", np.array([0.125], dtype="<f4"))
+        self.b = np.arange(256*256, dtype="<u2").reshape(256, 256)
+        w.add_raw("bf", [256, 256], "BF16", self.b)
         self.fc = np.arange(7*5*18, dtype=np.uint8).reshape(7, 5, 18)
         w.add_raw("fc.weight", [160, 7], "Q4_0", self.fc)
         self.norm = np.linspace(.5, 1.5, 32, dtype="<f4")
@@ -32,8 +39,8 @@ class GlimmerBlocks(unittest.TestCase):
         self.plan = mg.Plan.__new__(mg.Plan)
         self.plan.items = []
 
-    def data(self):
-        n, ty, tid, shape, size, read, how = self.plan.items[-1]
+    def data(self, index=-1):
+        n, ty, tid, shape, size, read, how = self.plan.items[index]
         raw = b"".join(read().chunks)
         self.assertEqual(size, len(raw))
         return raw
@@ -49,11 +56,47 @@ class GlimmerBlocks(unittest.TestCase):
             self.plan.matrix(self.src, "fc.weight", 32, 7, draft=True, part=j)
             self.assertEqual(self.data(), self.fc[:, j].tobytes())
 
+    def test_native_precision_and_rotation(self):
+        order = np.arange(256).reshape(2, 64, 2).transpose(0, 2, 1).reshape(-1)
+        for key, ty, tid, raw in (("nv", "NVFP4", 40, self.nv), ("bf", "BF16", 30, self.b)):
+            index = len(self.plan.items)
+            self.plan.matrix(self.src, key, 256, 256, rotary=True)
+            self.assertEqual(self.plan.items[index][1:4], (ty, tid, [256, 256]))
+            self.assertEqual(self.data(index), raw[order].tobytes())
+            if tid == 40:
+                self.assertEqual(self.plan.items[-1][0], "nv.scale")
+                self.assertEqual(self.data(), np.float32(.125).tobytes())
+        self.plan.matrix(self.src, "bf", 256, 256, draft=True)
+        self.assertEqual(self.data(), self.b.tobytes())
+
+    def test_mixed_text_blocks(self):
+        # Unsloth varies the quantizer by matrix. Exercise all the text block sizes in one file.
+        formats = (6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30)
+        w = GGUFWriter()
+        w.add("general.architecture", "muse-glimmer")
+        expected = {}
+        for tid in formats:
+            ty = GGML_TYPES[tid]
+            block, size = BLOCK_GEOMETRY[ty]
+            expected[ty] = np.arange(256 * 3 // block * size, dtype=np.uint8).tobytes()
+            w.add_raw(ty, [256, 3], ty, expected[ty])
+        path = self.file.with_name("mixed.gguf")
+        with patch.dict(TYPE_IDS, {GGML_TYPES[t]: t for t in formats}):
+            w.write(path)
+        src = mg.Source(path, "muse-glimmer")
+        for ty, raw in expected.items():
+            with self.subTest(ty=ty):
+                self.plan.matrix(src, ty, 256, 3)
+                self.assertEqual(self.data(), raw)
+
     def test_norm_is_already_folded(self):
         self.plan.norm(self.src, "norm", 32)
         self.assertEqual(self.data(), self.norm.tobytes())
 
     def test_reject_wrong_shape_type_and_truncation(self):
+        del self.src.ts["nv.scale"]
+        with self.assertRaises(mg.S.ConvertError):
+            self.plan.matrix(self.src, "nv", 256, 256)
         with self.assertRaises(mg.S.ConvertError):
             self.plan.matrix(self.src, "q", 256, 128)
         with self.assertRaises(mg.S.ConvertError):

@@ -11,8 +11,8 @@ import model_sections as S
 from gguf_reader import GGUFFile
 from model_file import ModelFile, Stream
 
-TEXT = {6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29}
-DRAFT = {2, 8, 12, 13, 14}
+TEXT = {6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 40}
+DRAFT = {2, 8, 12, 13, 14, 30}
 A = "museglimmer."
 
 
@@ -120,6 +120,14 @@ class Plan:
         dst = f"fc.{part}.weight" if part is not None else key
         self.add(("dflash." if draft else "")+dst, t.type_name, t.type_id, [cols, rows], n, read,
                  "rotary_rows" if rotary else "fc_slice" if part is not None else "as_stored")
+        if t.type_id == 40:
+            # GGUF stores an extra multiplier per NVFP4 projection. Activations here are Q8_1.
+            scale = key.removesuffix(".weight") + ".scale"
+            factor = src.need(scale, 1)
+            check(factor.type_id == 0, f"{scale}: expected F32")
+            value = src.values(factor)[0]
+            check(np.isfinite(value) and value > 0, f"{scale}: expected a positive finite multiplier")
+            self.add(scale, "F32", 0, [1], 4, lambda: value.tobytes(), "as_stored")
 
     def small(self, src, key, dst, *shape):
         t = src.need(key, *shape)

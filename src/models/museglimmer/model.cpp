@@ -253,12 +253,22 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
         const int ty = t ? t->type : -1;
         const bool draft = name.compare(0, 7, "dflash.") == 0;
         const bool embed = name == "token_embd";
-        const bool ok = draft ? (ty == 2 || ty == 8 || ty == 12 || ty == 13 || ty == 14)
-                              : ((ty >= 6 && ty <= 8) || (ty >= 10 && ty <= 14) || (ty >= 16 && ty <= 23) || ty == 29);
+        if (ty == 40) {
+            const auto* s = pack_.find(name + ".scale");
+            if (embed || !s || s->type != kTypeF32 || s->bytes != sizeof(float) ||
+                !platform::pread_all(fd_, &m.gguf_scale, sizeof(float), s->offset) ||
+                !std::isfinite(m.gguf_scale) || m.gguf_scale <= 0) {
+                err = "unsupported NVFP4 embedding or invalid scale for " + name;
+                return false;
+            }
+        }
+        const bool ok = draft ? (ty == 2 || ty == 8 || ty == 12 || ty == 13 || ty == 14 || ty == kTypeBF16)
+                              : ((ty >= 6 && ty <= 8) || (ty >= 10 && ty <= 14) || (ty >= 16 && ty <= 23) ||
+                                 ty == 29 || ty == kTypeBF16 || ty == 40);
         const uint64_t rb = ty == 2 ? bk::native_mmvq_weight_bytes(ty, (int) K, 1) : bk::iq_row_bytes(ty, K);
         if (!ok || K <= 0 || K % 256 || rows <= 0 || !rb || t->bytes != rb * rows || t->shape.size() != 2 ||
             t->shape[0] != (uint64_t) K || t->shape[1] != (uint64_t) rows ||
-            (!draft && !embed && name != "output" && !prefill::mmq::fits(ty, rows))) {
+            (!draft && !embed && name != "output" && ty != kTypeBF16 && !prefill::mmq::fits(ty, rows))) {
             err = "missing, invalid or unsupported GGUF matrix " + name;
             return false;
         }
@@ -313,7 +323,8 @@ uint64_t card_weights(const Pack& pack, int64_t want, bool drafter) {
     uint64_t weights = 0;
     for (const auto& [name, t] : pack.tensors) {
         if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // the drafter's, below
-        if (t.type == kTypeBF16) {   // a norm: its fp32 factors
+        if (g.native && name.ends_with(".scale")) continue;  // GGUF multipliers stay on the host
+        if (!g.native && t.type == kTypeBF16) {   // release norms widen to fp32, GGUF matrices stay BF16
             weights += core::cuda_malloc_bytes(t.bytes * 2);
             continue;
         }

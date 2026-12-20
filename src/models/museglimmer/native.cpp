@@ -27,6 +27,7 @@ void product(const Mat& m, const void* q, float* y, int rows, cudaStream_t st) {
         bk::native_mmvq(m.type, m.w, q, y, (int) m.K, (int) m.rows, rows, st);
     else
         bk::iq_mmvq(m.type, m.w, q, y, (int) m.K, (int) m.rows, rows, st);
+    if (m.gguf_scale != 1.0f) bk::scale_inplace(y, m.rows * rows, m.gguf_scale, st);
 }
 }  // namespace
 

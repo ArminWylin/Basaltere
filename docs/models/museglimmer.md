@@ -22,7 +22,14 @@ basalt serve glimmer.basalt --max-context 8192 --kv int8 --spec 0
 ```
 
 Use the same sources with `--verify glimmer.basalt` in place of `--out glimmer.basalt` to check the pack.
-Tested text layouts include Unsloth UD-IQ2_XXS and UD-IQ3_XXS and AtomicChat IQ2_XXS and IQ3_XXS.
+The converter preserves the text matrix formats in mixed IQ and K quants, Q8_0, BF16 and NVFP4.
+For NVFP4 GGUF it also preserves each projection's F32 multiplier. Use the GGUF command above for
+that file. The original NVFP4 checkpoint uses a separate pack layout and activation path.
+
+Full text packs tested on Ada include Unsloth UD-IQ2_XXS, UD-IQ3_XXS and NVFP4, and AtomicChat
+IQ2_XXS and IQ3_XXS. BF16 projections were tested in a mixed pack. Individual Unsloth variants
+can use different combinations of tensor formats and have different memory requirements.
+
 The AtomicChat Q4_0 drafter and F16 projector can be supplied in the same way. Use `--vision dynamic`
 with the server to read pictures. Glimmer GGUF packs default to plain decoding. To try the embedded
 drafter, pass `--spec 16`. Check throughput with your own prompts since verification can cost more than
@@ -32,7 +39,10 @@ A GGUF pack uses one GPU. If VRAM is tight, the GPU can read the embedding and t
 from mapped system RAM over PCIe. This slows generation, especially when layers spill. The default
 placement budget is up to 4 GiB of mapped RAM, keeping at least 4 GiB available when planning.
 `--resident-budget-gib` sets the mapped weight budget. A larger context, vision or drafting can
-increase the spill. The projector is staged separately in pinned RAM. The figures below describe
+increase the spill. For example, the Unsloth NVFP4 GGUF on a 12 GiB card used about 5.6 GiB of
+mapped RAM with `--max-context 2048 --kv int8 --spec 0 --vram-reserve-mib 256 --resident-budget-gib 8`.
+The mapped budget is a ceiling. A full BF16 model needs substantially more memory.
+The projector is staged separately in pinned RAM. The figures below describe
 the original NVFP4 checkpoint.
 
 ## Architecture
