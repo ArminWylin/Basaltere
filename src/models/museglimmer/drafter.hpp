@@ -162,6 +162,7 @@ struct DraftOps {
             c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
         } else {
             const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
+            if (m.native()) return native_product(m, a, y, R, ws, s);
             c.fmt = kernels::wgemm::Format::Nvfp4;
             c.K = m.K;
             c.m[0] = mat(m, y, m.rows);
@@ -173,6 +174,11 @@ struct DraftOps {
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
+        if (L.q.native()) {
+            native_product(L.q, a, q, R, ws, s);
+            native_product(L.k, a, k, R, ws, s);
+            return native_product(L.v, a, v, R, ws, s);
+        }
         c.m[0] = mat(L.q, q, L.q.rows);
         c.m[1] = mat(L.k, k, L.k.rows);
         c.m[2] = mat(L.v, v, L.v.rows);
@@ -184,6 +190,7 @@ struct DraftOps {
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
+        if (L.gate.native()) return native_swiglu(L.gate, L.up, a, nullptr, h, R, ws, s);
         c.m[0] = mat(L.gate, h, L.gate.rows);
         c.m[1] = mat(L.up, nullptr, L.up.rows);
         c.n = 2;
@@ -195,6 +202,10 @@ struct DraftOps {
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
+        if (L.k.native()) {
+            native_product(L.k, a, k, n, ws, s);
+            return native_product(L.v, a, v, n, ws, s);
+        }
         c.m[0] = mat(L.k, k, L.k.rows);
         c.m[1] = mat(L.v, v, L.v.rows);
         c.n = 2;

@@ -54,6 +54,14 @@ Eight prompts: the first 101 tokens through the prompt path, then the next 601 r
 
 Rounding the attention's projections too moves the rows after the prompt three to four times as far.
 
+## GGUF packs on Ada
+
+The NVFP4 measurements above do not cover GGUF. The single-card GGUF path uses Q8_1 activations
+with GGUF matrix-vector products for decode and MMQ for prompts in chunks of 256. The optional
+projector is converted to BF16 and uses BF16 matrix products with FP32 accumulation.
+Greedy replay and source-byte checks cover repeatability and conversion. A paired quality run against
+the BF16 model is still needed to quantify the difference in output distributions.
+
 ## KV cache
 
 `--kv fp16` (the default) keeps the keys and values in fp16; `int8` keeps signed 8-bit codes with an fp16 scale per 64

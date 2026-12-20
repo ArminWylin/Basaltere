@@ -38,6 +38,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         return j && j->is_number() ? j->num() : 0.0;
     };
     Geometry& g = p.geo;
+    if (const Json* native = kv->get("museglimmer.native_gguf")) g.native = native->b;
     g.n_layers = (int) num("block_count");
     g.n_embd = (int) num("embedding_length");
     g.n_ff = (int) num("feed_forward_length");
@@ -70,6 +71,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
               std::to_string(kMaxHeads) + " query heads, a power of two up to " + std::to_string(kMaxGroup) + " per key head)";
         return false;
     }
+    if (g.native && (g.n_layers != 52 || g.n_embd != 6656 || g.n_ff != 19968 || g.n_vocab != 202048 ||
+                     g.n_head != 32 || g.n_kv != 2 || g.window != 2048)) {
+        err = path + ": expected Glimmer 1.5 30B GGUF geometry";
+        return false;
+    }
     if (kv->get("museglimmer.dflash.block_count")) {   // the drafter (tools/convert/checkpoint_museglimmer_drafter.py)
         DraftGeometry& d = g.draft;
         d.layers = (int) num("dflash.block_count");
@@ -93,6 +99,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         bool targets_ok = (int) d.targets.size() == kTaps;
         for (int j = 0; targets_ok && j < kTaps; ++j) targets_ok = d.targets[(size_t) j] == kTapLayers[j];
+        if (g.native && (d.layers != 5 || d.n_head != 32 || d.n_kv != 8 || d.n_ff != g.n_ff || d.rank != 256 ||
+                         d.conv_group != 16 || d.window != 2048)) {
+            err = path + ": expected Glimmer 1.5 DFlash GGUF geometry";
+            return false;
+        }
         if (d.layers < 1 || d.block < 2 || d.block > kRows || d.mask_id < 0 || d.mask_id >= g.n_vocab || !targets_ok ||
             d.conv_kernel != 2 || d.conv_group < 1 || g.n_embd % d.conv_group || d.hd != 128 || d.n_kv < 1 || d.n_head % d.n_kv ||
             d.rank % 32 || d.rank < 32 || d.top_k < 1 || d.top_k > 64 || d.window < 1 || d.rope_base <= 0.f || d.eps <= 0.f) {
@@ -115,7 +126,12 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
-        r.offset = sec->offset + t.get("offset")->u64();
+        const Json* off = t.get("offset");
+        if (!off || !off->is_number() || off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
+            err = path + ": tensor outside its section: " + name;
+            return false;
+        }
+        r.offset = sec->offset + off->u64();
         p.tensors.emplace(name, std::move(r));
     }
     return true;

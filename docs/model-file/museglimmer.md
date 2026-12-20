@@ -1,5 +1,17 @@
 # Muse Glimmer 1.5 pack
 
+## GGUF conversion on Ada
+
+`museglimmer.native_gguf` identifies the single-card GGUF layout. Text matrices keep their original
+block types and unpadded vocabulary. The Q, attention gate, K and V matrices remain separate. Q/K
+rotary pairs move as whole rows into NeoX order. The layer norms already include the unit offset.
+The converter checks all synthesized Q/K scales and stores the shared query factor once.
+DFlash FC is sliced by tap, keeping the original blocks. Draft norms, convolutions and selector
+tensors are stored as BF16. A GGUF projector uses `museglimmer.vision.bf16`. Its two patch slabs
+are joined per output channel and the attention weights and biases are stacked in Q/K/V order.
+
+## NVFP4 checkpoint
+
 The pack (`Muse-Glimmer-1.5-30B-NVFP4.basalt`) is built from Meta's NVFP4 release alone
 ([meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), Apache-2.0):
 NVIDIA Model Optimizer's `MIXED_PRECISION` export of the quantization-aware trained weights.

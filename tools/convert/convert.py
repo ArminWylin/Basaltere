@@ -717,7 +717,7 @@ def main():
     ap.add_argument("--ngram-from-base", action="store_true",
                     help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
-    ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
+    ap.add_argument("--drafter", metavar="PATH", help="with a Muse Glimmer --gguf: its matching DFlash GGUF; with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
@@ -844,6 +844,10 @@ def main():
     if a.verify:
         if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
             ap.error("--verify takes --gguf and nothing else")
+        if len(a.gguf) == 1 and source_architecture(Path(a.gguf[0])) == "muse-glimmer":
+            import museglimmer_gguf
+            museglimmer_gguf.build(a, Job, fingerprint, die)
+            return
         import verify_pack
         try:
             ok = verify_pack.verify(a.verify, a.gguf, a.workers)
@@ -977,6 +981,12 @@ def main():
         convert_bf16(a)
         return
     src_arch = source_architecture(Path(a.gguf[0]))
+    if src_arch == "muse-glimmer":
+        if len(a.gguf) != 1 or a.sections_from or a.dry_run or a.mtp_source or a.compat_bf16 or a.head or a.dfly or a.dspark or (a.mmproj and a.no_vision):
+            ap.error("Muse Glimmer needs one --gguf, optional --drafter and --mmproj, and --out")
+        import museglimmer_gguf
+        museglimmer_gguf.build(a, Job, fingerprint, die)
+        return
     if src_arch in ("inkling2_loop", "inkling2"):
         if a.dry_run:
             ap.error("--dry-run is not supported for inkling2 GGUF conversions")

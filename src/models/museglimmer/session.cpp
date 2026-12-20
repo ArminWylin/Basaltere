@@ -21,8 +21,8 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
     s.qg = f(R * QG), s.qp = f(R * qd);
-    s.act = a(wg::act_bytes(std::max<int64_t>(E, qd)));
-    s.act_h = a(wg::act_bytes(g.n_ff));
+    s.act = a((size_t) std::max<int64_t>(R, kRows) * std::max<int64_t>(E, qd) * 2);
+    s.act_h = a((size_t) std::max<int64_t>(R, kRows) * g.n_ff * 2);
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
     s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
@@ -33,8 +33,8 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
     s.ws.partial_floats *= (size_t) groups;
     s.ws.tickets_n *= (size_t) groups;
+    if (s.ws.partial_floats) s.ws.partial = f((int64_t) s.ws.partial_floats);
     if (s.ws.tickets_n) {
-        s.ws.partial = f((int64_t) s.ws.partial_floats);
         s.ws.tickets = (int32_t*) a(s.ws.tickets_n * 4);
     }
 }
@@ -72,6 +72,11 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions, bool draf
         if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft);   // the side scratch
     }
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft));
+    if (g.native) {
+        int device = 0;
+        cudaGetDevice(&device);
+        sum += core::cuda_malloc_bytes(prefill::mmq::Context::fixup_bytes(device)) + core::cuda_malloc_bytes(4100);
+    }
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;

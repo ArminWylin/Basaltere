@@ -104,6 +104,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
 }
 
 void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
+    if (m.native()) return native_product(m, act, y, rows, x.ws, st);
     wg::Call c;
     c.fmt = wg::Format::Nvfp4;
     c.K = m.K;
@@ -121,7 +122,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
     const int32_t* tok = x.io;
     bk::PdlScope pdl(true, true);
     const Mat& em = m_.embedding();
-    embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
+    embedding_rows(em, tok, rows, g_.rms_eps, x.x, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
     if (head <= 0) return;
@@ -142,9 +143,22 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         Prep p;
-        p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
+        p.q = x.qg;
+        float* gate = x.qg + qd;
+        if (g_.native) {
+            gate = x.qg + qd * rows;
+            float* k = gate + qd * rows;
+            float* v = k + kd * rows;
+            native_product(w.q, x.act, x.qg, rows, x.ws, st);
+            native_product(w.attn_gate, x.act, gate, rows, x.ws, st);
+            native_product(w.k, x.act, k, rows, x.ws, st);
+            native_product(w.v, x.act, v, rows, x.ws, st);
+            p.k = k, p.v = v, p.ldq = qd, p.ldk = p.ldv = kd;
+        } else {
+            product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+            p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
+        }
         p.pos = pos;
         p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
         p.sh = s;
@@ -155,7 +169,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.warm_keys = kWarmKeys;
         attn_prep(p, rows, st);
         Attn a;
-        a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
+        a.q = x.qp, a.pos = pos, a.gate = gate, a.ld_gate = p.ldq, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
         a.max_keys = s.window > 0 ? s.window : full_keys;
         a.scratch = x.attn_scr;
@@ -166,7 +180,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out as the down product's bf16 rows
-        {
+        if (g_.native) {
+            native_swiglu(w.gate, w.up, x.act, x.act_h, nullptr, rows, x.ws, st);
+        } else {
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
             c.K = E;

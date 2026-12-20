@@ -4,6 +4,8 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "models/museglimmer/model.hpp"
@@ -36,18 +38,24 @@ struct PromptPath::Carve {
 };
 
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter) {
-    const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+    const size_t C = (size_t) prompt_chunk(g), E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
-    io_ = c.take<int32_t>(2 * C);
+    io_ = c.take<int32_t>(2 * kChunk);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
     qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
-    a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
-    gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
+    if (g.native) {
+        gate_ = c.take<float>(C * F), up_ = c.take<float>(C * F), hidden_ = c.take<float>(C * F);
+        q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, std::max({F, E, qd})));
+        ids_ = c.take<int32_t>(C + 1), bounds_ = c.take<int32_t>(2);
+    } else {
+        a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
+        gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
+    }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
         wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
         blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
-        zero_ = c.take<float>(1);
+        zero_ = c.take<float>(2);
         dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
     }
 }
@@ -90,6 +98,13 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         cudaGetLastError();
         err = "cannot create the prompt path's stream";
         return false;
+    }
+    if (m.geo().native) {
+        mmq_ = std::make_unique<prefill::mmq::Context>();
+        if (!mmq_->reserve_fixup()) {
+            err = "cannot reserve GGUF prompt MMQ workspace";
+            return false;
+        }
     }
     if (use_draft) {
         cublasHandle_t h = nullptr;
@@ -138,7 +153,13 @@ bool PromptPath::unpark(std::string& err) {
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m_->geo(), use_draft);
-    if (zero_) cudaMemset(zero_, 0, sizeof(float));
+    if (zero_) {
+        const float constants[] = {0.f, 1.f};
+        if (cudaMemcpy(zero_, constants, sizeof(constants), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "cannot initialize drafter scalars";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -171,7 +192,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
     const Mat& em = m.embedding();
-    embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    embedding_rows(em, io_, rows, g.rms_eps, x_, st);
     const int32_t* pos = io_ + kChunk;
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
 }
@@ -179,7 +200,8 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
-    bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
+    if (w.native()) bk::dequant_bf16(w.type, w.w, 0, w.rows, w.K, wb_, st);
+    else bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
     const uint16_t* wb = wb_;
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
@@ -189,7 +211,7 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
             throw std::runtime_error("museglimmer prompt: the main card's cuBLAS algorithm does not run on this card");
         return;
     }
-    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) w.rows, rows, (int) w.K, w.scale, wb, CUDA_R_16BF,
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) w.rows, rows, (int) w.K, w.native() ? zero_ + 1 : w.scale, wb, CUDA_R_16BF,
                                           (int) w.K, act, CUDA_R_16BF, (int) w.K, zero_, y, CUDA_R_32F, (int) ld,
                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
@@ -202,7 +224,25 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
-    const auto attn_input = [&](int l) { fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st); };
+    if (g.native) {
+        prefill::mmq::iota(ids_, rows + 1, st);
+        cudaMemsetAsync(bounds_, 0, sizeof(int32_t), st);
+        cudaMemcpyAsync(bounds_ + 1, ids_ + rows, sizeof(int32_t), cudaMemcpyDeviceToDevice, st);
+    }
+    const auto mul = [&](const Mat& mat, const float* x, float* y, int64_t ld) {
+        namespace mmq = prefill::mmq;
+        mmq::quantize(x, nullptr, q8_, mat.type, mat.K, mat.K, rows, st);
+        mmq::Product p;
+        p.w = mat.w, p.type = mat.type, p.w_rows = mat.rows, p.w_cols = mat.K;
+        p.expert_bytes = mmq::matrix_bytes(mat.type, mat.rows, mat.K);
+        p.n = 1, p.xq = q8_, p.bounds = bounds_, p.ids = ids_, p.total_rows = p.max_rows = rows;
+        p.dst = y, p.ld_dst = ld;
+        mmq_->run(p, st);
+    };
+    const auto attn_input = [&](int l) {
+        if (g.native) bk::rms_norm_rows(x_, m.layer(l).attn_norm, tmp_, rows, E, g.rms_eps, st);
+        else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
+    };
     if (l0 == 0) attn_input(0);
     constexpr int kSlice = 4;
     for (int l = l0; l < l1; ++l) {
@@ -215,7 +255,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         const LayerShape& s = w.sh;
         // the attention's products W4A4: their inputs (the normed residual, from the layer before; the gated attention)
         // rounded to NVFP4 with per-token scales
-        fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        if (g.native) {
+            mul(w.q, tmp_, qg_, QG);
+            mul(w.attn_gate, tmp_, qg_ + qd, QG);
+            mul(w.k, tmp_, qg_ + 2 * qd, QG);
+            mul(w.v, tmp_, qg_ + 2 * qd + kd, QG);
+        } else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         Prep p;
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
@@ -226,14 +271,25 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
         attn_prompt(a, rows, st);
-        fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
-        fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
+        if (g.native) mul(w.o, att_, tmp_, E);
+        else {
+            fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+            fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
+        }
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
         // the MLP W4A4 as the release's recipe runs it: its input and the SwiGLU rounded to NVFP4 with the release's
         // static activation scales, gate and up in one product, their SwiGLU in fp32 rounded once
-        fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
-        fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
-        fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+        if (g.native) {
+            bk::rms_norm_rows(x_, w.ffn_norm, tmp_, rows, E, g.rms_eps, st);
+            mul(w.gate, tmp_, gate_, F);
+            mul(w.up, tmp_, up_, F);
+            bk::swiglu_scaled(gate_, up_, nullptr, nullptr, hidden_, rows, F, F, st);
+            mul(w.down, hidden_, mlp_, E);
+        } else {
+            fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+            fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+            fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+        }
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         ffn_end(fe, rows, E, st);

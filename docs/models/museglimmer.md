@@ -11,6 +11,30 @@ or build it from Meta's NVFP4 release and its `assistant` checkpoint (the drafte
 --checkpoint DIR --drafter DIR` (16.24 GiB without `--drafter`). Every tensor in it is the release's bytes, the vision
 tower's included, and `convert.py --verify` checks that ([model file](../model-file/museglimmer.md)).
 
+### GGUF on Ada
+
+Convert a single [Unsloth Glimmer 1.5 30B GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
+before serving it. The matching drafter and image projector are optional.
+
+```sh
+python tools/convert/convert.py --gguf Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf --drafter dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --mmproj mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --out glimmer.basalt
+basalt serve glimmer.basalt --max-context 8192 --kv int8 --spec 0
+```
+
+Use the same sources with `--verify glimmer.basalt` in place of `--out glimmer.basalt` to check the pack.
+Tested text layouts include Unsloth UD-IQ2_XXS and UD-IQ3_XXS and AtomicChat IQ2_XXS and IQ3_XXS.
+The AtomicChat Q4_0 drafter and F16 projector can be supplied in the same way. Use `--vision dynamic`
+with the server to read pictures. Glimmer GGUF packs default to plain decoding. To try the embedded
+drafter, pass `--spec 16`. Check throughput with your own prompts since verification can cost more than
+the accepted drafts save.
+
+A GGUF pack uses one GPU. If VRAM is tight, the GPU can read the embedding and then layer matrices
+from mapped system RAM over PCIe. This slows generation, especially when layers spill. The default
+placement budget is up to 4 GiB of mapped RAM, keeping at least 4 GiB available when planning.
+`--resident-budget-gib` sets the mapped weight budget. A larger context, vision or drafting can
+increase the spill. The projector is staged separately in pinned RAM. The figures below describe
+the original NVFP4 checkpoint.
+
 ## Architecture
 
 The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,656 wide, dense.

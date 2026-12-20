@@ -8,6 +8,7 @@
 #pragma once
 
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
 #include <cuda_runtime.h>
@@ -73,6 +74,10 @@ private:
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
 
+    std::unique_ptr<prefill::mmq::Context> mmq_;
+    float *gate_ = nullptr, *up_ = nullptr, *hidden_ = nullptr;
+    void* q8_ = nullptr;
+    int32_t *ids_ = nullptr, *bounds_ = nullptr;
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
