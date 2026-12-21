@@ -454,7 +454,7 @@ int main() {
                     uint64_t avail = 0, total = 0;
                     CHECK(core::device_memory(-1, avail, total, err));
                     const uint64_t mapped = loan.slots_by_card()[0].bytes;
-                    CHECK(loan.lend(avail - loan.free_floor() + mapped - seg, /*scratch=*/true));
+                    CHECK(loan.lend(avail - loan.free_floor() + mapped - seg));
                     CHECK(loan.slots() == first_empty);
                     int retained = 0;
                     for (int e = 0; e < kExperts; ++e) {
