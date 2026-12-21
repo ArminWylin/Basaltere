@@ -14,7 +14,7 @@
 
 ## Overview
 
-**Basaltere** adapts [Basalt](https://github.com/jesdga95/basalt) (Blackwell `sm_120`) and [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (Ada `sm_89`) to **NVIDIA Ampere (`sm_86`)**. A model's attention and recurrent trunk, dense layers, KV cache, drafter and hottest routed experts stay in **VRAM**; colder experts sit pinned in **system RAM** (`AVX2` / `AVX-512`); any overflow spills cleanly to **NVMe** (`Direct I/O` / `mmap`). The engine is the same tree as upstream — one build, one architecture (`-DCMAKE_CUDA_ARCHITECTURES=86`). This branch sits on Basalt-Ada's `0.10.0` line, rebased onto `main` `417b5c4bd` (`v0.10.0-ada.1`: Muse Glimmer 1.5 text/vision/DFlash 2, Mistral 5 Nano, Qwen4 DFlash 2 CUDA graphs and image-loan slot refill, Inkling 2 pageable expert fallback, Windows commit-charge and locked-page planning and the 0.10 model registry).
+**Basaltere** adapts [Basalt](https://github.com/jesdga95/basalt) (Blackwell `sm_120`) and [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (Ada `sm_89`) to **NVIDIA Ampere (`sm_86`)**. A model's attention and recurrent trunk, dense layers, KV cache, drafter and hottest routed experts stay in **VRAM**; colder experts sit pinned in **system RAM** (`AVX2` / `AVX-512`); any overflow spills cleanly to **NVMe** (`Direct I/O` / `mmap`). The engine is the same tree as upstream — one build, one architecture (`-DCMAKE_CUDA_ARCHITECTURES=86`). This release is built on Basalt-Ada's `0.10.0` line (`main` `417b5c4bd`, `v0.10.0-ada.1`: Muse Glimmer 1.5 text/vision/DFlash 2, Mistral 5 Nano, Qwen4 DFlash 2 CUDA graphs and image-loan slot refill, Inkling 2 pageable expert fallback, Windows commit-charge and locked-page planning and the 0.10 model registry).
 
 ---
 
@@ -34,7 +34,7 @@
 - **GPU:** NVIDIA Ampere `sm_86` — RTX 3060 / 3070 / 3080 / 3090 and `sm_86` A-series cards
 - **Driver:** NVIDIA **R580 or newer** (CUDA 13 driver); the engine opens `nvcuda.dll` at run time
 - **CUDA 13 runtime:** cuBLAS `cublas64_13.dll` and `cublasLt64_13.dll` beside the executable or on `PATH` (the CUDA runtime itself is linked statically)
-- **Windows:** x64, with the **Visual C++ 2015–2022 x64 Redistributable** (`MSVCP140.dll`, `VCRUNTIME140*.dll`)
+- **Windows:** x64; the release executables link the MSVC runtime statically, so no Visual C++ redistributable is required at run time
 - **Python:** 3.12+ for the server, with `uv` (source checkout) or a venv from `requirements.txt` (release archive)
 - **Source build:** CUDA 13.x, CMake 3.24+, Ninja, MSVC 2022 (Windows) or GCC 13+ (Linux)
 - **Memory & storage:** enough system RAM for the pinned expert tier (the engine keeps a `ram-reserve-mib` floor free for the OS; the rest spills to NVMe), plus a fast PCIe NVMe SSD for cold experts
@@ -77,7 +77,7 @@ uv sync
 ```
 
 - `-DCMAKE_CUDA_ARCHITECTURES=86` selects `sm_86` (the configure accepts `86`, `89`, `120`, `121`).
-- Leave out `-DBASALT_MODELS` (or pass `all`) to build the `0.9.0` model set; `DeepSeek-V4.1-Flash` (`deepseek41`) is left out of a below-`sm_90` build automatically because its attention index needs thread-block clusters, and the other nine models build. `-DBASALT_MODELS=qwen4exp` builds only Qwen4; semicolon lists select any subset.
+- Leave out `-DBASALT_MODELS` (or pass `all`) to build the `0.10.0` model set; `DeepSeek-V4.1-Flash` (`deepseek41`) is left out of a below-`sm_90` build automatically because its attention index needs thread-block clusters, and the other ten models build. `-DBASALT_MODELS=qwen4exp` builds only Qwen4; semicolon lists select any subset.
 - Linux x64 uses the same commands (`-G Ninja`, GCC 13+); see [Linux x64 verification](docs/ampere-sm86.md#linux-x64-verification) for the test setup (`-DIQ_FIXTURE_PYTHON`) and `ntfs3` `O_DIRECT` notes.
 - With the Visual Studio generator, MSBuild does not track `.cuh` dependencies for `.cu` sources: after a header edit touch the affected `.cu` files or build with `--clean-first` (Ninja tracks them).
 
@@ -129,9 +129,9 @@ Invoke-RestMethod http://127.0.0.1:8080/v1/chat/completions -Method Post -Conten
 
 ## Support Matrix & Reference Benchmark
 
-**Functionality verified on the v4 development build (Windows 11 x64, RTX 3060 Laptop 6 GB):** Qwen4-35B-A3B loads with `kv: int8` (262K) and `kv: nvfp4` (524K), answers `2+2 → 4`, passes a grammar-constrained tool call and `vision: dynamic` (red image → `Red`, follow-up → `OK`), and writes **0 B** to its pack; Inkling 2 Mini (converted Unsloth UD-Q3_K_XL GGUF with mixed NVFP4 / `.scale`-sidecar layers) loads at 196K context, answers and calls tools with **0 B** written. CPU/parity suites pass across the built `0.10.0` models (Mistral 5 Nano, Gemma 4, Inkling 2, Qwen3.8/Qwen4 families, Hy4-flash, ERNIE-5.5-Flash, GLM-5.3-Flash, Muse Glimmer 1.5); `DeepSeek-V4.1-Flash` is left out below `sm_90`. The other models compile and their parity suites pass, but no live weights for them were loaded on this card; multi-GPU is untested. Linux x64 was verified on the earlier `0.8.0` line and is not re-verified for this development build.
+**Functionality verified on v4.0 (Windows 11 x64, RTX 3060 Laptop 6 GB):** Qwen4-35B-A3B loads with `kv: int8` (262K) and `kv: nvfp4` (524K), answers `2+2 → 4`, passes a grammar-constrained tool call and `vision: dynamic` (red image → `Red`, follow-up → `OK`), and writes **0 B** to its pack; Inkling 2 Mini (converted Unsloth UD-Q3_K_XL GGUF with mixed NVFP4 / `.scale`-sidecar layers) loads at 196K context, answers and calls tools with **0 B** written. CPU/parity suites pass across the built `0.10.0` models (Mistral 5 Nano, Gemma 4, Inkling 2, Qwen3.8/Qwen4 families, Hy4-flash, ERNIE-5.5-Flash, GLM-5.3-Flash, Muse Glimmer 1.5); `DeepSeek-V4.1-Flash` is left out below `sm_90`. The other models compile and their parity suites pass, but no live weights for them were loaded on this card; multi-GPU is untested. Linux x64 was verified on the earlier `0.8.0` line and is not re-verified for v4.0.
 
-**Reference Benchmark — single-machine results.** These measurements are from the published **v2.1** build (`0.8.0` line); the v4.0 development build has not had its full benchmark refresh, and optimal flags (`--spec`, `--kv`, memory budgets) vary with GPU, VRAM, CPU and system RAM. Only expect these numbers to replicate on the reference setup. Full hardware sweeps, PPL/task results and context ceilings are in **[docs/ampere-sm86.md](docs/ampere-sm86.md)**.
+**Reference Benchmark — single-machine results.** These measurements are from the published **v2.1** build (`0.8.0` line); v4.0 does not include a refreshed benchmark table, and optimal flags (`--spec`, `--kv`, memory budgets) vary with GPU, VRAM, CPU and system RAM. Only expect these numbers to replicate on the reference setup. Full hardware details, PPL/task results and context ceilings are in **[docs/ampere-sm86.md](docs/ampere-sm86.md)**.
 
 Reference setup: Windows 11 x64 · RTX 3060 Laptop **6 GB** (`sm_86`) · i7-12700H · 24 GB DDR5 · NVMe · CUDA 13.4 · `Qwen4-35B-A3B IQ3_XXS`.
 

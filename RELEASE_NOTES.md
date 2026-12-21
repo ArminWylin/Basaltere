@@ -1,13 +1,13 @@
 # Basaltere — Release Notes (Windows x64, `sm_86`, Basalt-Ada 0.10.0 line)
 
-A fork of [Basalt](https://github.com/jesdga95/basalt) `0.9.0` through
+A fork of [Basalt](https://github.com/jesdga95/basalt) `0.10.0` through
 [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.10.0-ada.1`, main `417b5c4bd`), ported to
 **NVIDIA Ampere (`sm_86`)** and optimized for low-VRAM and constrained-RAM setups.
 
-## v4.0 (local development)
+## v4.0
 
-- **Rebased on Basalt-Ada `v0.10.0-ada.1` (`417b5c4bd`)** — inherits Basalt `0.10.0` and the Ada line: Muse Glimmer
-  1.5 (text, images, video, DFlash 2) with its converter and metadata path; Qwen4 DFlash 2 drafter CUDA graphs and
+- **Built on Basalt-Ada `v0.10.0-ada.1` (`417b5c4bd`)** — inherits Basalt `0.10.0` and the Ada line: Muse Glimmer 1.5
+  (text, images, video, DFlash 2) with its converter and metadata path; Qwen4 DFlash 2 drafter CUDA graphs and
   image-loan slot refill; Inkling 2 pageable expert fallback and lower pin pressure; Mistral 5 shared prompt staging;
   Windows available-RAM commit-charge accounting and `VirtualLock` working-set headroom; and the 0.10 model registry.
 - **Ampere (`sm_86`) coverage** — a single `-DCMAKE_CUDA_ARCHITECTURES=86` build compiles the 10-model registry with
@@ -19,26 +19,43 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.9.0` through
   platform's 256 MiB floor on paged drivers while 700 MiB stays the unset default; when an explicit reserve is given,
   expert-cache sizing, cache allocation checks and elastic-KV room use the card's physical free memory. The Inkling 2
   card plan keeps its 196K-context fit beside the new commit-charge planning, and the warm-up vision staging continues
-  to be released before the expert tiers are sized.
+  to be released before the expert tiers are sized. Windows builds link the MSVC runtime statically (the CUDA runtime
+  is linked statically too), so no Visual C++ redistributable is required at run time.
 - **Post-0.10 correctness fixes** — `max-queue` and `queue-timeout` now cover requests waiting for a slot; Mistral 5
   grown expert slots are released under prompt/image/KV pressure and KV growth can use the prompt reserve before
   refusing; expert-tier residency is preserved across mixed-size cache loans and rebalancing; grammar accepts
   object-form `tool_choice` for required/none and rejects leading zeros in negative maximum-only integer schemas; bench
   integer options reject trailing text and overflow; Inkling 2 DFlash 2 post-convolution add and fused norm/pack match
   bitwise on `sm_86`. The Glimmer multi-tool-call fixes from the 0.10 base are retained.
-- **Runtime** — Windows builds link the MSVC runtime statically (no redistributable required at run time); cuBLAS
-  13 DLLs remain loaded dynamically beside the executable or on `PATH`.
+- **Runtime** — Windows 10 1903+ / Windows 11 x64; NVIDIA driver R580+ (CUDA 13); `cublas64_13.dll` and
+  `cublasLt64_13.dll` beside the executable or on `PATH`; Python 3.12+ with `requirements.txt`. Video input optionally
+  uses FFmpeg's `avformat-*.dll` (not shipped). No CUDA runtime DLL or Visual C++ redistributable is needed at run time.
+- **Reference benchmark** — the v2.1 single-machine table remains the historical reference in
+  **[docs/ampere-sm86.md](docs/ampere-sm86.md)**; v4.0 makes no new throughput claims. Binary hashes are listed below; the archive SHA-256 is published beside the
+  release archive.
 
-Reference benchmarks for the published v2.1 baseline remain in **[docs/ampere-sm86.md](docs/ampere-sm86.md)**; the v4.0
-development branch makes no new throughput claims. Archive and binary hashes for v3.0 are listed below.
+## Verified binaries (v4.0)
+
+- `cuobjdump --list-elf`: `basalt.exe` **177/177 `sm_86`**, `basalt-vision.exe` 2/2 `sm_86`,
+  `basalt-device.exe` 1/1 `sm_86`; `basalt-bench.exe` host-only.
+- `strings -a` across all four executables: 0 builder/local path strings; no data written to model packs.
+- SHA-256:
+  - `basalt.exe` `9123ad38ef7764d2b8645f168a60f472ea57cf881621649bd4347cfcfa985aac`
+  - `basalt-vision.exe` `35622dec7e6478db94ec1b95f4774665d0a290ac6c747334e802ad14d7ff651b`
+  - `basalt-bench.exe` `f36547654b856294a5cd7c926a19821da979bd88ff56672ebfb5aa821de617c6`
+  - `basalt-device.exe` `8f13467e151bc30ac013941176c90f5bb95312d58e93961c7590e362313c4b97`
+
+## Archive SHA-256 (v4.0)
+
+- `basaltere-v4.0-win64-sm86.zip`: `7e5efaa5229e17509c526a1637aa59d4989f4b146213425bd442f0133bdf9b0d`
 
 ## v3.0
 
-- **Rebased on Basalt-Ada `v0.9.0-ada.1` (`d3fd97d13`)** — inherits upstream Basalt `0.9.0`: Mistral 5 Nano, Gemma 4,
+- **Built on Basalt-Ada `v0.9.0-ada.1` (`d3fd97d13`)** — inherits upstream Basalt `0.9.0`: Mistral 5 Nano, Gemma 4,
   GLM-5.3-Flash, ERNIE-5.5-Flash, Qwen3.8 / Qwen3.6 family updates, Qwen4 batched MTP drafts and QSA pair selection,
   Inkling 2 wide-chunk recovery, Windows memory planning and the one-file `.basalt` v2 format. The release stack keeps
   only Basaltere's `sm_86` port and the verified fixes below over the new base.
-- **Ampere (`sm_86`) port rebased and extended** — `-DCMAKE_CUDA_ARCHITECTURES=86` builds the full `0.9.0` model set
+- **Ampere (`sm_86`) port expanded** — `-DCMAKE_CUDA_ARCHITECTURES=86` builds the full `0.9.0` model set
   except `deepseek41` (needs `sm_90+` thread-block clusters and is left out with a configure note).
   Software E4M3 conversion covers the Q8_0 tile kernel, expert tile kernels, FP4/FP8 dense stubs and the `narrow_bf16`
   helpers; `mma.sync.m16n8k32.s8` + `cp.async` paths are enabled from `sm_80`; hardware FP8/MXFP8 paths log a named
@@ -65,7 +82,7 @@ development branch makes no new throughput claims. Archive and binary hashes for
   mixed NVFP4 + stored layers with per-expert `.scale` sidecars and `--compat-bf16` Q8_0 heads; `split_in_place`
   truncates outputs to the planned size; Swagger UI and ReDoc assets are pinned and verified.
 
-Reference benchmarks, hardware sweeps, PPL/task results and context ceilings for the v2.1 baseline are in
+Reference benchmarks, PPL/task results and context ceilings for the v2.1 baseline are in
 **[docs/ampere-sm86.md](docs/ampere-sm86.md)**. The reference table remains the published v2.1 baseline.
 
 ## Verified binaries (v3.0)
@@ -85,7 +102,7 @@ Reference benchmarks, hardware sweeps, PPL/task results and context ceilings for
 
 ## v2.1
 
-- **Rebased on Basalt-Ada `main` `985cb8031`** — includes `#71` (adaptive-swap fencing and recovery of cancelled
+- **Built on Basalt-Ada `main` `985cb8031`** — includes `#71` (adaptive-swap fencing and recovery of cancelled
   promotions and failed refills in the expert tiers), continued-reply prefill in the chat server, and the doctor /
   idle-sleep notes. Host-side changes only; the binaries are 100 % `sm_86`.
 - **Speculative decode defaults (`--spec 8` + `--suffix-draft 3`)** — `--spec` sets the verify window ceiling (up to 8
@@ -101,7 +118,7 @@ Reference benchmarks, hardware sweeps, PPL/task results and context ceilings for
 
 ## v2.0
 
-- **Rebased on Basalt-Ada `v0.8.0-ada.1`** — upstream Basalt `0.8.0` (one-file packs v2, fused int8 v2 prefill,
+- **Built on Basalt-Ada `v0.8.0-ada.1`** — upstream Basalt `0.8.0` (one-file packs v2, fused int8 v2 prefill,
   grammar fixes) plus the Ada port (`qsa_select`, `sm_80+` peer expert tiers).
 - **Native standalone `sm_86` build** — 100 % `sm_86` cubins, software E4M3 fallback where Ampere has no FP8 tensor
   core, INT8 tensor cores (`m16n8k32.s8`) + `dp4a`, the `Q8_0` tile kernel and FP8 prefill library on Ampere, the

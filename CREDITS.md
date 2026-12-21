@@ -11,7 +11,7 @@ The full licence texts are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES); the 
 | [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) | KurrynDev13 | MIT (inherited) | The `0.10.0-ada.1` line (main through `417b5c4bd`) this fork builds on: the Ada (`sm_89`) port, the hybrid MoE, DFlash 2 drafting and CUDA graphs, QSA decode/segment attention, elastic KV with `kv-resident`, resident RAM tiers, Muse Glimmer 1.5 and the start-log/WebUI work. Most of what makes a 35B-A3B model run on a consumer card is this project. |
 | Basalt-Ampere / Basalt-RTX40 | dunkman, FahadAlAlawi | MIT (inherited) | Prior art for running this engine below Blackwell, and the review notes this fork's deferred-commit and split-GPU audit came from. |
 
-Basaltere's own contribution on this line is the `sm_86` port of the `0.10.0` line (`v0.10.0-ada.1`), including the Muse Glimmer 1.5 `sm_86` build/converter coverage, the DFlash 2 rounding parity fix and the post-0.10 expert-tier, Mistral 5 KV-growth and serving fixes, beside the Fused INT8 v2
+Basaltere's own contribution on this line is the `sm_86` port of the `0.10.0` line (`v0.10.0-ada.1`) in v4.0, including the Muse Glimmer 1.5 `sm_86` build/converter coverage, the DFlash 2 rounding parity fix and the post-0.10 expert-tier, Mistral 5 KV-growth and serving fixes, beside the Fused INT8 v2
 prompt kernels for the IQ3 pack's down rows and the stream-all threshold that follows a small card's prompt chunk,
 the in-RAM E4M3-to-8-bit hyper-connection reader for a stock `0.7` pack, the 6 GB vision / Windows hardening
 (`vision: dynamic` staging release, `cmd.exe` VT colour fix, explicit low `--vram-reserve-mib` on paged drivers
