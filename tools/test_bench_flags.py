@@ -235,6 +235,23 @@ class BenchFlags(unittest.TestCase):
         self.assertIn("--kld-t T", r.stdout)
         self.assertNotIn("--quality-t ", r.stdout)
 
+    def test_scaled_prefill_depth_must_fit_the_prompt(self):
+        (self.fixtures / "prefill.ids").write_text("1\n" + "2," * 16384 + "2\n3\n")
+
+        def run(depth: str, *args: str):
+            return subprocess.run([str(BENCH), "--engine", str(ENGINE), "--fixtures", str(self.fixtures),
+                                   "--print-command", "-p", depth, *args, "--", "test"], capture_output=True, text=True)
+
+        valid = run("16k")
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        self.assertIn("--max-context 16435", valid.stdout)   # 16385 body tokens, two ends, 32 decode and 16 spare
+        for args in ([], ["--max-context", "8192"]):
+            with self.subTest(args=args):
+                r = run(str(2**63 - 1), *args)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn("-p: bad depth", r.stderr)
+                self.assertFalse(r.stdout)
+
     def test_integer_options_reject_trailing_text_and_overflow(self):
         self.command("-r", "2", "--quality", "ref.safetensors", "--quality-boot", "0")
         for flag, value in (("-r", "2x"), ("-r", str(2**31)), ("--quality-top", "12x"),

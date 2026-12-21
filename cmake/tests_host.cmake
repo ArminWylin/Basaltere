@@ -85,7 +85,8 @@ set_tests_properties(load_summary_test PROPERTIES TIMEOUT 60)
 if(Python3_Interpreter_FOUND)
   basalt_cpu_test(NAME bench_integers_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_bench_flags.py
-                          BenchFlags.test_integer_options_reject_trailing_text_and_overflow)
+                          BenchFlags.test_integer_options_reject_trailing_text_and_overflow
+                          BenchFlags.test_scaled_prefill_depth_must_fit_the_prompt)
   set_tests_properties(bench_integers_test PROPERTIES
     ENVIRONMENT "BASALT_BIN=$<TARGET_FILE:basalt>;BASALT_BENCH_BIN=$<TARGET_FILE:basalt-bench>")
 endif()
