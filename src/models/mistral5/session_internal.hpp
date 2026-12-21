@@ -152,6 +152,7 @@ public:
     model::Result kv_back(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
     void kv_trim(int64_t positions) override;
+    void kv_room_take() override;
     std::string kv_pool_line() const override;
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
