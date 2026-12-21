@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/vram_backing.hpp"
 #include "engine.hpp"
+#include "prompt_chunk.hpp"
 
 #include "basalt/core/host_plan.hpp"
 
@@ -30,26 +31,17 @@ void Engine::vram_commit_sweep() {
 
 // the prompt path's loan with `live` slots: its chunk as large as fits, and the first slot it covers
 int32_t Engine::loan_plan(const PfPart& p, int64_t live, int64_t& chunk) {
-    auto fits = [&](int64_t c) {
-        const int64_t k = part_slots(p, c);
-        return k > 0 && k + 128 <= live && !(o.prefill_auto && k * 100 > auto_lend_pct * live);
-    };
-    // auto: the largest chunk on the start-up's 256-token grid, so a few slots lent away cost a few tokens
-    // of chunk, not half of it
-    int64_t c = chunk_full;
-    if (o.prefill_auto && !fits(c)) {
-        c = engine_local::biggest_chunk(chunk_full, fits);
-        if (c == 0) c = 256;
-    }
-    while (c > 256 && !fits(c)) c = std::max<int64_t>(256, c / 2 / 256 * 256);
-    chunk = c;
-    return (int32_t) std::max<int64_t>(0, live - part_slots(p, c));
+    const int64_t ceiling = chunk_full > 0 ? chunk_full : o.prefill_chunk;
+    return plan_loan_chunk(live, ceiling, o.prefill_auto, auto_lend_pct,
+                           [&](int64_t c) { return part_slots(p, c); }, chunk);
 }
 
 void Engine::relend() {   // the prompt path's loans: each part's end of the slots left; one chunk for all of them
     bool any = false;
     for (const PfPart& p : pf_parts) any = any || p.first >= 0;
     if (!any) return;
+    const int64_t ceiling = chunk_full > 0 ? chunk_full : o.prefill_chunk;
+    const int64_t was = o.prefill_chunk;
     // each loaned part's largest chunk on its own card and cache; the shared chunk is the least of them
     int64_t shared = INT64_MAX;
     for (const PfPart& p : pf_parts) {
@@ -59,6 +51,9 @@ void Engine::relend() {   // the prompt path's loans: each part's end of the slo
         loan_plan(p, p.cache->slots(), c);
         shared = std::min<int64_t>(shared, c);
     }
+    // chunk_full stays the ceiling: a temporary KV shrink may lower the current loan, but the next relend() once slots
+    // return must be able to restore the full-cache chunk.
+    shared = std::min<int64_t>(shared, ceiling);
     for (PfPart& p : pf_parts) {
         if (p.first < 0) continue;
         const basalt::core::OnDevice on(p.dev);
@@ -66,6 +61,9 @@ void Engine::relend() {   // the prompt path's loans: each part's end of the slo
         p.first_now = -1;   // laid out again at the next loan
     }
     o.prefill_chunk = shared;
+    if (o.prefill_auto && chunk_full > 0 && shared == chunk_full && was < chunk_full)
+        basalt::log::info("basalt serve", "prompt chunk restored: %lld -> %lld tokens",
+                          (long long) was, (long long) shared);
 }
 
 // The resident RAM mode holds only the experts no slot holds, so an expert in a slot about to go has no RAM

@@ -353,7 +353,7 @@ bool Engine::pipe_give_back(std::string& e) {
 // layer's most-routed expert that no GPU holds and RAM does
 bool Engine::cache_regrow(std::string& e) { return cache_regrow_side(kv_side(0), e); }
 
-bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
+bool Engine::cache_regrow_side(const KvSide& sd, std::string& e, bool elastic_reclaim) {
     basalt::core::ExpertCache& xc = *sd.cache;
     if (!xc.segmented()) return true;
     // a full-size cache may still owe slots their experts: an earlier refill whose copies failed left its entries listed
@@ -366,7 +366,9 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - kv_mapped_at).count() < 15.0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
+    // absorb paged-driver jitter without thrashing; a prompt reclaim has just freed KV cells for this cache and needs
+    // the same reserve + window-graph headroom kv_fit kept, or it cannot map the tail back to its pre-grow size
+    const int64_t cushion = basalt::platform::gpu_memory_pages() && !elastic_reclaim ? (64LL << 20) : 0;
     const int64_t room = xc.mapped_bytes() >= xc.full_bytes() ? 0 :
         read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
     if (room <= 0 && !owed) return true;

@@ -571,6 +571,9 @@ private:
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
     void relend();
+    /// Before a prompt read settles for a smaller loan chunk: return spare elastic KV cells (never below the active
+    /// request's cells) and regrow the expert cache, then relend so chunk_full can return.
+    bool reclaim_prompt_kv(int slot, int64_t last, std::string& e);
     bool home_given_up(int64_t live, std::string& e);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr,
                       const std::function<bool(std::string&)>& before_reclaim = {});
@@ -654,7 +657,7 @@ private:
     int peers_with_cells(const KvSide& sd, const basalt::core::SessionState& self);
     bool kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
-    bool cache_regrow_side(const KvSide& sd, std::string& e);
+    bool cache_regrow_side(const KvSide& sd, std::string& e, bool elastic_reclaim = false);
     /// `keep_free`: device bytes that stay free beside `bytes` above the reserve (a KV grow's headroom for window graphs).
     /// `cut`: where the cache is cut when this reading of the free memory lacks `bytes`, as the caller planned it from its
     /// own reading (the KV floor's cut, pool_floor_cut); -1: at the bytes this reading lacks.
@@ -683,6 +686,7 @@ private:
     void enc_command(const std::string& cmd);
     // ---- the solo path: a start without slots runs the verifier's solo windows (solo.cpp)
     int64_t pool_headroom() const { return (int64_t) pool_graph_headroom(!bslot_ss.empty(), !turns); }   ///< device memory a pool keeps free for window graphs
+    int prompt_max_window() const { return solo() ? (mtp_on || df_on ? S : 1) : batch_spec ? S : 1; }
     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
