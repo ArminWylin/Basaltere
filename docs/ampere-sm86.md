@@ -7,19 +7,20 @@
 > limits. Only expect these numbers and settings to replicate on that exact setup — re-tune on other Ampere GPUs or RAM
 > sizes.
 
-**v4.0 development base:** this branch is rebased onto Basalt-Ada **`v0.10.0-ada.1` / `main` `417b5c4bd`**, which brings
+**v4.0 base:** this release is built on Basalt-Ada **`v0.10.0-ada.1` / `main` `417b5c4bd`**, which brings
 Basalt `0.10.0` and the Ada line: Muse Glimmer 1.5 (text, images, video, DFlash 2) and its converter metadata path,
 Qwen4 DFlash 2 drafter CUDA graphs and image-loan slot refill, Inkling 2 pageable expert fallback and lower pin
 pressure, Mistral 5 shared prompt staging, Windows available-RAM commit-charge accounting and `VirtualLock` working-set
 headroom, plus the v3.0 `sm_86` delta preserved on the new base. The 10-model registry compiles for `sm_86` with
 `deepseek41` left out below `sm_90`; Muse Glimmer 1.5 compiles with the below-`sm_90` prompt/attention fallback and no
-`sm_90+` TMA/mbarrier PTX in the binary. No full v4.0 throughput benchmark has been run; the quantitative tables in
-this document remain the published v2.1 baseline unless a section says otherwise.
+`sm_90+` TMA/mbarrier PTX in the binary. No v4.0 throughput benchmark table is included; unless a section is explicitly
+labeled otherwise, the quantitative tables in this document are historical v2.1 reference measurements on the earlier
+`0.8.0` line.
 
-**v3.0 base update:** the branch is rebased onto Basalt-Ada **`v0.9.0-ada.1` / `main` `d3fd97d13`**, which rebases
+**v3.0 base update:** v3.0 was built on Basalt-Ada **`v0.9.0-ada.1` / `main` `d3fd97d13`**, which brings
 Basalt `0.9.0` (Mistral 5 Nano, Gemma 4, GLM-5.3-Flash, ERNIE-5.5-Flash, Qwen3.8/Qwen4 updates, Qwen4 batched MTP drafts
 and QSA pair selection, Inkling 2 wide-chunk recovery, Windows memory planning, one-file `.basalt` v2 format) plus Ada
-fixes. The `sm_86` delta is replayed on that base; duplicates already upstream (for example the literal closing tag in
+fixes. The `sm_86` delta sits on that base; duplicates already upstream (for example the literal closing tag in
 Qwen free text and the `Q8_0` dense-kernel arch guard's upstream notes) are dropped and the remaining fixes adapted.
 Every `.cu` kernel compiled for `sm_86` is 100% `sm_86`; the build compiles all `0.9.0` models except `deepseek41`
 (left out below `sm_90` with a configure note). Mistral 5 compiles and its kernel/SDSA parity suites pass on `sm_86`
@@ -27,16 +28,16 @@ Every `.cu` kernel compiled for `sm_86` is 100% `sm_86`; the build compiles all 
 with the MXFP8-only checks skipped below `sm_89` (the engine refuses that prompt product cleanly). Inkling 2's
 wide-chunk recovery test passes. The v3.0 quantitative tables were not refreshed beyond the published v2.1 baseline; the historical v2.1 tables remain labeled as such.
 
-**Base update (v2.1 restage):** the branch is rebased from `v0.8.0-ada.1` onto Basalt-Ada `main` **`985cb8031`**
+**Base update (v2.1 restage):** the branch moved from `v0.8.0-ada.1` to Basalt-Ada `main` **`985cb8031`**
 (7 commits: adaptive-swap fencing + cancelled-promotion/failed-refill recovery in the serve tiers
 `287c53abd` `3696aee40` `985cb8031`; continued-reply prefill in `serve/service_prompt.py` `6354b2407`; Qwen4 edited-reply
 tests `68cf49d15`; doctor config hint + idle-sleep note `16e8a1ac8`; benchmark issue template `f616d72ec`). Those
 commits are host-side C++/Python only — no CUDA kernel, PTX/`sm_89` intrinsic or platform header changed — and none
-duplicates the `sm_86` fixes. Rebase conflict: `README.md` only (the upstream doctor-hint lines landed in the old README;
+duplicates the `sm_86` fixes. Conflict: `README.md` only (the upstream doctor-hint lines landed in the old README;
 the Basaltere product README already documents `basalt doctor --config`), resolved to the Basaltere README. Gates were
-re-run on the new base (see §Gates after the rebase below).
+re-run on the new base (see §Gates on the `985cb8031` base below).
 
-The `v0.8.0` rebase already carries what the previous pass ported by hand (the bare-type-union grammar fix #2301 and
+The `v0.8.0` base already carries what the previous pass ported by hand (the bare-type-union grammar fix #2301 and
 its `_text_kinds` twin, the grammar_spec shallow copy #2540, the token-cap tool-call drop, the fused int8 v2 prefill
 for 2048×512 and Q4_K/Q8_0/IQ4_XS, one-file packs at version 2) plus the Ada work (`qsa_select` on the indexer,
 `sm_86`/`sm_80` peer expert tiers, runtime acceptance of `sm_80+`). The `sm_86` delta below is re-applied on top of it
@@ -589,11 +590,11 @@ Audit findings per item:
   (fused int8 v2 fires on every run: `prompt experts on the v2 native kernels`). These are single-machine tuning
   observations, not defaults; re-tune for your card and RAM.
 
-## Gates after the `985cb8031` rebase (v2.1 restage)
+## Gates on the `985cb8031` base (v2.1 restage)
 
-- Rebase: 34 commits (`d55dc5a0b..b475faa33`) replayed onto Basalt-Ada `main` `985cb8031`, all author/committer
+- Base sync: 34 commits (`d55dc5a0b..b475faa33`) on Basalt-Ada `main` `985cb8031`, all author/committer
   `ArminWylin <ArminWylin@users.noreply.github.com>`; only `README.md` conflicted (resolved to the Basaltere product
-  README, identical to the pre-rebase one). No `sm_89`-only PTX/intrinsics or Windows/Linux header regressions in the
+  README, identical to the previous one). No `sm_89`-only PTX/intrinsics or Windows/Linux header regressions in the
   7 new commits (host-side tiers / serve / doctor / tests only).
 - Build: Ninja Release, `-DCMAKE_CUDA_ARCHITECTURES=86 -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=ON`; `basalt.exe`
   **127/127 `sm_86`**, `basalt-vision.exe` 2/2, `basalt-device.exe` 1/1, `basalt-bench.exe` host-only (no device code);
@@ -602,8 +603,8 @@ Audit findings per item:
   (`qsa_prompt_union_parity`, `dense_ops_parity`, `moe_ffn_parity`, `peer_tile_parity`, `hc8_parity`, `i8p_head_parity`,
   `kv_q4_parity`, `prefill_fused_iq_test`, `dec_moe_parity_{nvfp4,a3b,a3b_mxfp8,kq,a3b_kq}`, `dec_moe_peer_tile_parity`)
   all pass (`dec_moe_parity_a3b_kq` failed once inside the sequence and passed alone in 10.1 s, the same transient seen
-  pre-rebase). `serve/tests`: **2349 passed, 55 skipped, 13 failed** — the pre-rebase failure set (verified on the
-  pre-rebase tree: Windows temp-file/signal/path tests, `test_lifecycle` WinError text, `test_salty_api` doc-search
+  previously observed). `serve/tests`: **2349 passed, 55 skipped, 13 failed** — the previously observed failure set (verified on the
+  previously observed tree: Windows temp-file/signal/path tests, `test_lifecycle` WinError text, `test_salty_api` doc-search
   ranking) after refreshing the LF `serve/web` files; `node` `.cjs` 6/6; `test_inkling2_gguf.py` 6/6. No CUDA source
   changed: `compute-sanitizer --tool memcheck` (0 errors) and `--tool racecheck` (0 hazards) re-run on
   `dec_moe_parity --a3b-gsq`.
@@ -611,8 +612,8 @@ Audit findings per item:
   97.7 → **115.4 (+17.7 %)**, 36K prefill 0 %, T2 ten-pair median 90.2 → 96.5 (+7 %), fresh 128-token −3.4 %;
   524K 36K prefill **2.1×** (2,533–2,538 vs 1,182–1,228), long-answer **+22 %** (tables above).
 - Live (IQ3 reference config, `spec: 8`): two sweeps 36K T1 pp **2,776–2,793**, T2 **94.1–94.9**, long-answer **89.8–92.4**
-  (n=379) — within the ±2–3 % / ±5–8 % band of the pre-rebase 2,810–2,849 / 96.2–99.7 / 89.1–91.6; I/O check
+  (n=379) — within the ±2–3 % / ±5–8 % band of the previously observed 2,810–2,849 / 96.2–99.7 / 89.1–91.6; I/O check
   **0.000 GiB** on all three packs, packs unchanged; `vision: dynamic` `Red → OK` (`cache_n 294`); SSE tool edges pass
   (`anyOf`, literal `</parameter>`, `tool_choice: none` with `cache_n 39`, code fence not a call); 42 grammar tasks
   (grammar on) **41/42 greedy (one borderline task), 42/42 seed 11, 42/42 seed 29**; 85 hard tasks **78/85 greedy, 78/85 seed 11** (+2 on seed 11 vs
-  pre-rebase 76/85); PPL slice A **7.1861**; 6-domain mean **3.0753** (identical to pre-rebase).
+  previously observed 76/85); PPL slice A **7.1861**; 6-domain mean **3.0753** (identical to previously observed).
