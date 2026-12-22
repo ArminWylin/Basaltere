@@ -17,6 +17,8 @@
 // next to non-zero ones, tokens scaled by 1e-30 and 1e30, one huge sub-block in a tiny token: finite, zero stays zero,
 // and the gate/up product follows the A4 reference.  Then a microbench line (--no-bench skips it).  Exit 77 without a
 // CUDA device.
+// Builds below sm_100 run the FP16-activation fallback of moe_fp4_ada.cuh (no A4 token planes or FP4 tensor cores):
+// there the same checks compare against the fallback's own fp16-row contract instead of the A4 roundings.
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
@@ -329,7 +331,6 @@ void run_fp4(F4& f, Bufs& b, const Layer& L, const float* x_dev, const int32_t* 
 bool token_planes_match(const F4& f, const Layer& L, const float* x_dev, const int32_t* src_dev, cudaStream_t s) {
     const int64_t rows = (int64_t) L.T * K;
     const size_t n = L.order.size();
-    constexpr int NKT = N / 128, ST = 4608;
     Dev a4t(fp4::token_bytes(L.T, N)), gst((size_t) L.T * 4), bounds((n + 1) * 4);
     ck(cudaMemcpyAsync(bounds.p, L.bh.data(), (n + 1) * 4, cudaMemcpyHostToDevice, s), "bounds");
     fp4::plan(bounds.as<int32_t>(), (int) n, f.tox.as<int32_t>(), s);
@@ -337,6 +338,26 @@ bool token_planes_match(const F4& f, const Layer& L, const float* x_dev, const i
                   rows, s);
     fp4::quantize_tokens(x_dev, L.T, N, N, a4t.p, gst.as<float>(), s);
     ck(cudaStreamSynchronize(s), "sync planes");
+#if BASALT_CUDA_CC < 100
+    // The FP16-activation fallback keeps each row as fp16 with an optional per-row scale (moe_fp4_ada.cuh): the rows
+    // quantize() writes for each expert row must be the token's fp16 row and scale, bitwise.
+    std::vector<uint16_t> tiles((size_t) rows * N), tok((size_t) L.T * N);
+    std::vector<float> gs((size_t) rows), gt((size_t) L.T);
+    ck(cudaMemcpy(tiles.data(), f.a4x.p, tiles.size() * 2, cudaMemcpyDeviceToHost), "d");
+    ck(cudaMemcpy(tok.data(), a4t.p, tok.size() * 2, cudaMemcpyDeviceToHost), "d");
+    ck(cudaMemcpy(gs.data(), f.gsx.p, gs.size() * 4, cudaMemcpyDeviceToHost), "d");
+    ck(cudaMemcpy(gt.data(), gst.p, gt.size() * 4, cudaMemcpyDeviceToHost), "d");
+    int64_t bad = 0;
+    for (int64_t r = 0; r < rows; ++r) {
+        const int32_t t = L.src[(size_t) r];
+        bad += std::memcmp(&gs[(size_t) r], &gt[(size_t) t], 4) != 0;
+        bad += std::memcmp(tiles.data() + (size_t) r * N, tok.data() + (size_t) t * N, (size_t) N * 2) != 0;
+    }
+    std::printf("  token rows == the tiles' rows and scales (FP16 fallback, bitwise, %lld rows): %s\n", (long long) rows,
+                bad == 0 ? "yes" : "NO");
+    return bad == 0;
+#else
+    constexpr int NKT = N / 128, ST = 4608;
     std::vector<uint8_t> tiles(f.a4x.bytes), tok(a4t.bytes);
     std::vector<float> gs(f.gsx.bytes / 4), gt((size_t) L.T);
     std::vector<int32_t> tox(n + 1);
@@ -364,6 +385,7 @@ bool token_planes_match(const F4& f, const Layer& L, const float* x_dev, const i
     std::printf("  token planes == the tiles' codes, scales and token scales (bitwise, %lld rows): %s\n", (long long) rows,
                 bad == 0 ? "yes" : "NO");
     return bad == 0;
+#endif
 }
 
 // The gate/up product from the token planes with the SwiGLU in its epilogue, every group at once into absolute H rows.
@@ -523,12 +545,25 @@ bool edge_activations(const std::vector<std::vector<uint8_t>>& host, const std::
     bool ok = true;
     std::vector<float> x4(N);
     for (int t = 0; t < R; ++t) {
-        a4_round(x.data() + (size_t) t * N, x4.data(), N);
+        const float* xt = x.data() + (size_t) t * N;
+#if BASALT_CUDA_CC >= 100
+        float ref_scale = 1.0f;
+        a4_round(xt, x4.data(), N);
+#else
+        // the FP16-activation fallback: the row rounded to fp16, divided by its amax only when that amax is extreme
+        float amax = 0.0f;
+        for (int c = 0; c < N; ++c) amax = std::max(amax, std::fabs(xt[c]));
+        const bool extreme = amax > 1024.0f || (amax > 0.0f && amax < 1e-3f);
+        const float ref_scale = extreme ? amax : 1.0f;
+        const float inv = extreme ? 1.0f / amax : 1.0f;
+        for (int c = 0; c < N; ++c) x4[(size_t) c] = f16(xt[c] * inv);
+#endif
         double e2 = 0, r2 = 0;
         bool finite = true, zero = true;
         for (int o = 0; o < 1280; ++o) {
             double ref = 0;
             for (int c = 0; c < N; ++c) ref += (double) w[(size_t) o * N + c] * x4[(size_t) c];
+            ref *= (double) ref_scale;
             const float v = y[(size_t) t * 1280 + o];
             finite &= std::isfinite(v);
             zero &= v == 0.0f;
@@ -538,8 +573,17 @@ bool edge_activations(const std::vector<std::vector<uint8_t>>& host, const std::
         const double rel = r2 > 0 ? std::sqrt(e2 / r2) : (e2 > 0 ? 1e30 : 0.0);
         // a token whose A4 reference is exactly zero must give exactly zero
         const bool ref_zero = r2 == 0;
+#if BASALT_CUDA_CC >= 100
         const bool good = finite && rel <= 1e-4 && (!ref_zero || zero);
-        std::printf("  edge token %d: gate/up vs A4 reference rel rms %.3e, finite %s%s -> %s\n", t, rel, finite ? "yes" : "NO",
+#else
+        const bool good = finite && rel <= 2e-3 && (!ref_zero || zero);
+#endif
+#if BASALT_CUDA_CC >= 100
+        const char* ref_name = "A4 reference";
+#else
+        const char* ref_name = "fp16 reference";
+#endif
+        std::printf("  edge token %d: gate/up vs %s rel rms %.3e, finite %s%s -> %s\n", t, ref_name, rel, finite ? "yes" : "NO",
                     ref_zero ? ", reference exactly zero" : "", good ? "ok" : "FAIL");
         ok &= good;
     }
@@ -658,7 +702,7 @@ int parity(cudaStream_t s) {
     // the references, an expert at a time on all cores
     std::vector<float> r_same((size_t) rows * N), r_dbl((size_t) rows * N), r_f16((size_t) rows * N),
                        r_gu((size_t) rows * 1280), r_gu4((size_t) rows * 1280), r_dn4((size_t) rows * N),
-                       r_h4((size_t) rows * FF);
+                       r_h4((size_t) rows * FF), r_gu16((size_t) rows * 1280), r_h16((size_t) rows * FF);
     const auto* tr = ggml_get_type_traits(GGML_TYPE_NVFP4);
     parallel(E, [&](int e) {
         if (L.cnt[(size_t) e] == 0) return;
@@ -669,6 +713,11 @@ int parity(cudaStream_t s) {
         std::vector<float> wgu16(wgu.size()), wd16(wd.size());
         for (size_t i = 0; i < wgu.size(); ++i) wgu16[i] = f16(wgu[i] * (i < (size_t) FF * N ? sg : su));
         for (size_t i = 0; i < wd.size(); ++i) wd16[i] = f16(wd[i] * sd);
+#if BASALT_CUDA_CC < 100
+        // the FP16 fallback's gate/up weights: the block's exact E2M1*UE4M3 value rounded to fp16 (tail applied later)
+        std::vector<float> wgu16raw(wgu.size());
+        for (size_t i = 0; i < wgu.size(); ++i) wgu16raw[i] = f16(wgu[i]);
+#endif
         std::vector<float> xr(N), x16(N), h(FF), hr(FF), hd(FF), h16(FF), x4(N), h4(FF), h4r(FF);
         for (int32_t p = L.off[(size_t) e]; p < L.off[(size_t) e + 1]; ++p) {
             const float* xt = x.data() + (size_t) L.src[(size_t) p] * N;
@@ -681,7 +730,16 @@ int parity(cudaStream_t s) {
                 const float* wg16 = wgu16.data() + (size_t) k * N;
                 const float* wu16 = wgu16.data() + (size_t) (FF + k) * N;
                 double g = 0, u = 0, gd = 0, ud = 0, g16 = 0, u16 = 0, g4 = 0, u4 = 0;
+#if BASALT_CUDA_CC < 100
+                double gr = 0, ur = 0;
+                const float* wgr = wgu16raw.data() + (size_t) k * N;
+                const float* wur = wgu16raw.data() + (size_t) (FF + k) * N;
+#endif
                 for (int c = 0; c < N; ++c) {
+#if BASALT_CUDA_CC < 100
+                    gr += (double) wgr[c] * x16[(size_t) c];
+                    ur += (double) wur[c] * x16[(size_t) c];
+#endif
                     g += (double) wg[c] * xr[(size_t) c];
                     u += (double) wu[c] * xr[(size_t) c];
                     gd += (double) wg[c] * xt[c];
@@ -702,6 +760,12 @@ int parity(cudaStream_t s) {
                 h[(size_t) k] = (float) (g / (1.0 + std::exp(-g)) * u * sd);   // MMQ's H carries s_down
                 hd[(size_t) k] = (float) (gd / (1.0 + std::exp(-gd)) * ud);
                 h16[(size_t) k] = f16((float) (g16 / (1.0 + std::exp(-g16)) * u16));
+#if BASALT_CUDA_CC < 100
+                r_gu16[(size_t) p * 1280 + k] = (float) gr;
+                r_gu16[(size_t) p * 1280 + FF + k] = (float) ur;
+                const double g1 = gr * sg, u1 = ur * su;
+                r_h16[(size_t) p * FF + k] = (float) (g1 / (1.0 + std::exp(-g1)) * u1 * sd);
+#endif
             }
             q8_round(h.data(), hr.data(), FF);
             a4_round(h4.data(), h4r.data(), FF);
@@ -785,8 +849,12 @@ int parity(cudaStream_t s) {
     }
     std::printf("  FP4 layer output vs double:  rms %.3e worst row %.3e (tol rms 0.2);  vs MMQ output: rms %.3e (tol 0.2)\n",
                 fe.rms, fe.worst, fm.rms);
+#if BASALT_CUDA_CC >= 100
     std::printf("  FP4 gate/up vs A4-rounding reference: rms %.3e (tol 1e-5)\n", f4gu);
     std::printf("  FP4 down vs A4-rounding reference:    rms %.3e worst row %.3e (tol rms 1e-4)\n", f4dn.rms, f4dn.worst);
+#else
+    (void) f4gu; (void) f4dn;
+#endif
     std::printf("  FP4 output independent of tile position and neighbours (bitwise): %s\n", indep ? "yes" : "NO");
     std::printf("  FP4 output hashes (FNV-1a): H %016llx, layer %016llx\n", (unsigned long long) fnv(fh),
                 (unsigned long long) fnv(fy));
@@ -801,7 +869,32 @@ int parity(cudaStream_t s) {
         if (mr > 0) hw = std::max(hw, me / mr);
     }
     const double hrms = hr2 > 0 ? std::sqrt(h2 / hr2) : 0;
+#if BASALT_CUDA_CC >= 100
     std::printf("  fused SwiGLU H vs A4-rounding reference: rms %.3e worst row %.3e (tol rms 1e-5)\n", hrms, hw);
+    const bool f4_ok = f4gu <= 1e-5 && f4dn.rms <= 1e-4 && hrms <= 1e-5;
+#else
+    (void) hrms; (void) hw;
+    // The FP16-activation fallback (moe_fp4_ada.cuh): gate/up and H against the same fp16 rounded inputs and weights in
+    // double, and the layer output against the fp16 reference (r_f16, tails folded in its fp16 weights).
+    double gu2 = 0, gar2 = 0;
+    for (size_t i = 0; i < (size_t) rows * 1280; ++i) {
+        const double d = (double) fgu[i] - r_gu16[i];
+        gu2 += d * d; gar2 += (double) r_gu16[i] * r_gu16[i];
+    }
+    const double f16gu = gar2 > 0 ? std::sqrt(gu2 / gar2) : 0;
+    double hh2 = 0, hhr2 = 0;
+    for (int64_t i = 0; i < rows * FF; ++i) {
+        const double d = (double) hf[(size_t) i] - r_h16[(size_t) i];
+        hh2 += d * d; hhr2 += (double) r_h16[(size_t) i] * r_h16[(size_t) i];
+    }
+    const double f16hrms = hhr2 > 0 ? std::sqrt(hh2 / hhr2) : 0;
+    const Err f16dn = compare(fy, r_f16, (size_t) rows);
+    std::printf("  FP16 fallback gate/up vs fp16 reference: rms %.3e (tol 2e-3);  H vs fp16 reference: rms %.3e (tol 2e-3)\n",
+                f16gu, f16hrms);
+    std::printf("  FP16 fallback layer output vs fp16 reference: rms %.3e worst row %.3e (tol rms 1e-2)\n", f16dn.rms,
+                f16dn.worst);
+    const bool f4_ok = f16gu <= 2e-3 && f16hrms <= 2e-3 && f16dn.rms <= 1e-2;
+#endif
     bool zero_ok = true;
     for (int64_t p = 0; p < rows; ++p)
         if (L.src[(size_t) p] == ZERO)
@@ -860,7 +953,7 @@ int parity(cudaStream_t s) {
     }
     const bool ok = split_ok && edge_ok && f16_tok_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
                     ef.rms <= 2e-2 && same_gather && zero_ok &&
-                    f4gu <= 1e-5 && f4dn.rms <= 1e-4 && indep && planes_ok && fused_same && hrms <= 1e-5;
+                    f4_ok && indep && planes_ok && fused_same;
     std::printf("parity: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
