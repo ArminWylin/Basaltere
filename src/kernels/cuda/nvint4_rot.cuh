@@ -2,7 +2,7 @@
 // the NVINT4-rotated tile decode (moe_tile.cu's gate_up/down and the peer layout path in moe_tile_peer.cu).
 #pragma once
 
-#include "basalt/pdl.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -21,7 +21,7 @@ inline bool dec_use_nvint4_rot() {
 }
 
 // Rademacher H_2048 -> xh_pos pair layout (word g*8+j holds rotated values g*16+j and g*16+j+8)
-__global__ void fwht_rows_2048_kernel(const float* __restrict__ x, int rows, uint32_t* __restrict__ xh) {
+static __global__ void fwht_rows_2048_kernel(const float* __restrict__ x, int rows, uint32_t* __restrict__ xh) {
     pdl_wait();
     pdl_launch_dependents();
     const int row = (int) blockIdx.x;
@@ -75,7 +75,7 @@ __global__ void fwht_rows_2048_kernel(const float* __restrict__ x, int rows, uin
 }
 
 // In-place Rademacher H_512 on h [pairs, 512] stored in xh_pos pair layout
-__global__ void fwht_h_inplace_512_kernel(uint32_t* __restrict__ h_u32, int pairs) {
+static __global__ void fwht_h_inplace_512_kernel(uint32_t* __restrict__ h_u32, int pairs) {
     pdl_wait();
     pdl_launch_dependents();
     const int row = (int) blockIdx.x;

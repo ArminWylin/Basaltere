@@ -252,6 +252,13 @@ bool hc_fp8_to_hc8_table(const ModelFile& mf, std::string& err) {
     return true;
 }
 
+#else
+
+namespace basalt::core {
+
+// sm_89 and up read hc_fp8 through the FP8 tensor cores or the pack's own hc8 copies: nothing is synthesized in RAM.
+bool hc8_synthesized() { return false; }
+
 }  // namespace basalt::core
 
 #endif  // BASALT_CUDA_CC < 89
