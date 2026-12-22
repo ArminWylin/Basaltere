@@ -1,6 +1,8 @@
-"""Tests for tools/qwen4_optimize.py: pack validation, feasibility refusal, pack audit, bounded grid and JSON CLI."""
+"""Tests for tools/qwen4_optimize.py: pack validation, feasibility refusal, pack audit, bounded grid, JSON CLI,
+sweep trade-offs, probe sizing and row selection (interactive, --pick, --auto)."""
 from __future__ import annotations
 
+import copy
 import json
 import sys
 from pathlib import Path
@@ -251,3 +253,157 @@ def test_infeasible_json_cli_exit_code(tmp_path, capsys):
     assert doc["plan"]["ok"] is False
     assert doc["plan"]["max_feasible_context"] < 1048576
     assert not out.exists()       # a refused context writes no config
+
+
+# ------------------------------------------------------------------ 6. sweep trade-offs, probe length and row choice
+def _row(pack, hw, label: str, kv: str, tg: float, pp: float, *, ok: bool = True, post: int = 0,
+         ctx: int = 262144, error: str = None) -> dict:
+    cfg = Q.make_config(pack, hw, ctx, kv, 32768, "dflash2")
+    r = {"label": label, "config": cfg, "ok": ok, "load_s": 19.1, "pp_tok_s": pp, "tg_tok_s": tg,
+         "peak_vram_mib": 5520, "post_vram_mib": post, "prompt_tokens": 4096, "completion_tokens": 128}
+    if error:
+        r["error"] = error
+    return r
+
+
+def test_tradeoff_summary_lists_tested_kv_spec_probe_and_dual_gpu(tmp_path):
+    pack = Q.read_pack(str(make_pack(tmp_path / "q4.basalt")))
+    hw = hw_6gb()
+    base = Q.recommend(pack, hw, 262144)["config"]
+    rows = [_row(pack, hw, "base", "int8", 56, 290), _row(pack, hw, "kv=nvfp4", "nvfp4", 57, 295),
+            _row(pack, hw, "kv=k8v4", "k8v4", 44, 150)]
+    text = "\n".join(Q.tradeoff_summary(base, rows))
+    assert "plain-English trade-offs:" in text
+    assert "kv=int8:" in text and "best quality" in text and "default" in text
+    assert "kv=nvfp4:" in text and "50%" in text and "512K" in text and "PPL" in text
+    assert "kv=k8v4:" in text and "K8/V4" in text and "slower prefill" in text and "ceiling" in text
+    assert "dflash2" in text and "spec" in text
+    assert str(Q.PROBE_PROMPT_TOKENS) in text and "noise" in text
+    assert "--gpu-mode peer" in text and "not swept on single GPU" in text
+    # an untested KV format is not listed, and a pack without a drafter says so
+    nodraft = Q.recommend(Q.read_pack(str(make_pack(tmp_path / "nd.basalt", drafter=None))), hw, 262144)["config"]
+    text2 = "\n".join(Q.tradeoff_summary(nodraft, rows[:1]))
+    assert "kv=nvfp4:" not in text2 and "kv=int8:" in text2
+    assert "no drafter in this pack" in text2 and "dflash2" not in text2
+
+
+def test_probe_prompt_is_long_enough_and_flagged():
+    assert Q.PROBE_PROMPT_TOKENS >= 2048 and Q.PROBE_DECODE_TOKENS >= 96
+    txt = Q.probe_prompt()
+    assert txt.startswith("Summarize the following note")
+    assert 0.9 * Q.PROBE_PROMPT_TOKENS * 4.0 <= len(txt) <= 1.1 * Q.PROBE_PROMPT_TOKENS * 4.6
+    assert Q.probe_prompt(1024) != txt
+
+
+def test_pick_recommended_keeps_int8_in_noise_and_takes_clear_nvfp4(tmp_path):
+    pack = Q.read_pack(str(make_pack(tmp_path / "q4.basalt")))
+    hw = hw_6gb()
+    base = Q.recommend(pack, hw, 262144)["config"]
+    int8 = _row(pack, hw, "base", "int8", 56.0, 290.0)          # score 114.0
+    nv = _row(pack, hw, "kv=nvfp4", "nvfp4", 57.0, 295.0)       # score 116.0: +1.8% -> noise
+    nv_big = _row(pack, hw, "kv=nvfp4", "nvfp4", 70.0, 350.0)   # score 140.0: +23% -> clear win
+    best, note = Q.pick_recommended([int8, nv], base)
+    assert best is int8 and "noise" in note
+    best, note = Q.pick_recommended([int8, nv_big], base)
+    assert best is nv_big and note == ""
+    # at 512K+ nvfp4 is taken on its own merit
+    base524 = Q.recommend(pack, hw, 524288)["config"]
+    slow = _row(pack, hw, "base", "int8", 50.0, 250.0, ctx=524288)
+    best, note = Q.pick_recommended([slow, _row(pack, hw, "kv=nvfp4", "nvfp4", 56.0, 290.0, ctx=524288)], base524)
+    assert best["label"] == "kv=nvfp4" and note == ""
+
+
+def test_choose_row_auto_pick_errors_and_interactive_prompt(tmp_path):
+    pack = Q.read_pack(str(make_pack(tmp_path / "q4.basalt")))
+    hw = hw_6gb()
+    rows = [_row(pack, hw, "base", "int8", 56, 290), _row(pack, hw, "kv=nvfp4", "nvfp4", 57, 295),
+            _row(pack, hw, "bad", "k8v4", 0, 0, ok=False, post=12, error="load timeout")]
+    # auto / no ask -> the recommended default
+    row, idx, err = Q.choose_row(rows, "base", auto=True)
+    assert idx == 1 and row["label"] == "base" and err == ""
+    row, idx, err = Q.choose_row(rows, "base", ask=None)
+    assert idx == 1 and err == ""
+    # --pick N (1-based) and its refusals
+    row, idx, err = Q.choose_row(rows, "base", pick=2)
+    assert idx == 2 and row["label"] == "kv=nvfp4"
+    assert "expected a row 1-3" in Q.choose_row(rows, "base", pick=0)[2]
+    assert "expected a row 1-3" in Q.choose_row(rows, "base", pick=9)[2]
+    assert "did not complete cleanly" in Q.choose_row(rows, "base", pick=3)[2]
+    # interactive: prompt names the range and default; empty answer = default; bad input re-prompts
+    seen = []
+
+    def ask(prompt):
+        seen.append(prompt)
+        return ["", ""][len(seen) - 1]
+
+    row, idx, err = Q.choose_row(rows, "kv=nvfp4", ask=ask)
+    assert seen == ["Pick config [1-3, 2]: "] and idx == 2 and row["label"] == "kv=nvfp4"
+    replies = iter(["9", "3", "1"])
+
+    def ask2(prompt):
+        seen.append(prompt)
+        return next(replies)
+
+    row, idx, err = Q.choose_row(rows, "base", ask=ask2)
+    assert idx == 1 and row["label"] == "base"
+    assert seen[-1] == "Pick config [1-3, 1]: "
+    assert Q.choose_row(rows, "base", ask=lambda _p: (_ for _ in ()).throw(EOFError()))[1] == 1
+
+
+def test_sweep_cli_auto_pick_json_and_interactive(tmp_path, monkeypatch, capsys):
+    pack = make_pack(tmp_path / "q4.basalt")
+    hw = tmp_path / "hw.json"
+    hw.write_text(json.dumps({"os": "Windows", "wddm": True, "cpu_logical": 20, "ram_total_gib": 23.7,
+                              "ram_avail_gib": 18.5, "gpu": "RTX 3060 Laptop GPU", "gpu_arch": "8.6",
+                              "vram_total_gib": 6.0}), encoding="utf-8")
+    loaded = Q.read_pack(str(pack))
+    hwc = hw_6gb()
+    rows = [_row(loaded, hwc, "base", "int8", 56, 290), _row(loaded, hwc, "kv=nvfp4", "nvfp4", 57, 295),
+            _row(loaded, hwc, "kv=k8v4", "k8v4", 44, 150)]
+    sweep = {"ok": True, "rows": rows, "recommended": "base", "note": "", "disclaimer": "hardware-specific",
+             "probe": {"prompt_tokens_target": Q.PROBE_PROMPT_TOKENS, "decode_tokens": Q.PROBE_DECODE_TOKENS}}
+    monkeypatch.setattr(Q, "run_sweep", lambda *a, **k: copy.deepcopy(sweep))
+    # --auto: writes the recommended row, prints the table and the trade-offs
+    out = tmp_path / "auto.json"
+    assert Q.main(["--pack", str(pack), "--context", "262144", "--sweep", "--auto", "--hw-json", str(hw),
+                   "--out", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "plain-English trade-offs:" in text and "kv=int8:" in text and "kv=nvfp4:" in text
+    assert "Pick config" not in text and "selected 1 (base)" in text
+    assert "  1*" in text and "recommended" in text
+    assert json.loads(out.read_text(encoding="utf-8"))["models"][0]["kv"] == "int8"
+    # --pick 2: saves row 2 and JSON reports the selection and trade-offs
+    out2 = tmp_path / "pick.json"
+    assert Q.main(["--pack", str(pack), "--context", "262144", "--sweep", "--pick", "2", "--json",
+                   "--hw-json", str(hw), "--out", str(out2)]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["sweep"]["selected_index"] == 2 and doc["sweep"]["selected"] == "kv=nvfp4"
+    assert doc["sweep"]["recommended"] == "base"
+    assert doc["sweep"]["probe"]["prompt_tokens_target"] == Q.PROBE_PROMPT_TOKENS
+    assert any("kv=nvfp4:" in t for t in doc["sweep"]["tradeoffs"])
+    assert any("--gpu-mode peer" in t for t in doc["sweep"]["tradeoffs"])
+    assert json.loads(out2.read_text(encoding="utf-8"))["models"][0]["kv"] == "nvfp4"
+    # --pick out of range: refused, nothing written
+    out3 = tmp_path / "bad.json"
+    assert Q.main(["--pack", str(pack), "--context", "262144", "--sweep", "--pick", "9", "--hw-json", str(hw),
+                   "--out", str(out3)]) == 2
+    assert not out3.exists()
+    # interactive: a TTY prompt picks row 2 ("Pick config [1-3, 1]: ")
+    class TTY:
+        def isatty(self):
+            return True
+
+    prompts = []
+
+    def fake_input(prompt):
+        prompts.append(prompt)
+        return "2"
+
+    monkeypatch.setattr(Q.sys, "stdin", TTY())
+    monkeypatch.setattr("builtins.input", fake_input)
+    out4 = tmp_path / "interactive.json"
+    assert Q.main(["--pack", str(pack), "--context", "262144", "--sweep", "--hw-json", str(hw),
+                   "--out", str(out4)]) == 0
+    assert prompts == ["Pick config [1-3, 1]: "]
+    assert json.loads(out4.read_text(encoding="utf-8"))["models"][0]["kv"] == "nvfp4"
+    assert "selected 2 (kv=nvfp4)" in capsys.readouterr().out

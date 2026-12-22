@@ -12,9 +12,10 @@ What it does, in order:
   B. Audits the pack read-only (never writes to the pack) for optional sections: DFlash 2 / MTP drafter, vision
      tower, `hc8` vs legacy `hc_fp8`, expert quant mix and expert blob size.  Prints upgrade/conversion advice.
   C. With `--sweep`, starts one server at a time on port 8080 with a bounded, hardware-aware grid of configs derived
-     from the recommendation (a base config plus one-axis variants, never a full Cartesian product), probes a short
-     prompt and a reused-prefix decode, records wall/token rates, peak VRAM/RAM and pack writes, stops the server
-     gracefully, and writes the winning `basalt_config.json` plus the CLI line to run it.
+     from the recommendation (a base config plus one-axis variants, never a full Cartesian product), probes a
+     ~4096-token prompt and a reused-prefix decode, records wall/token rates, peak VRAM/RAM and pack writes, stops
+     the server gracefully, prints a comparison table and plain-English KV/spec trade-offs, and lets you pick the
+     row to save (`--pick N`, `--auto`, or an interactive prompt; default = the recommended row) as `basalt_config.json`.
 
 `--plan-only` (alias `--dry-run`) stops after A+B and prints the plan (text or `--json`).
 
@@ -46,6 +47,17 @@ MIB = 1 << 20
 PORT = 8080
 PACK_ARCH = "qwen4exp"
 KV_FORMATS = ("int8", "nvfp4", "k8v4", "fp16")
+KV_TRADEOFFS = {
+    "int8": "best quality and the default KV when RAM fits (1 byte per value plus fp16 scales)",
+    "nvfp4": "about 50% less host KV RAM than int8 with a minor PPL dip; best for 512K+ contexts",
+    "k8v4": "asymmetric K8/V4 (slower prefill); pushes the maximum context ceiling",
+    "fp16": "full precision at twice int8's memory; only for short contexts on roomy cards",
+}
+PROBE_PROMPT_TOKENS = 4096
+PROBE_DECODE_TOKENS = 128
+NVFP4_NOISE_MARGIN = 1.08       # below 512K, nvfp4 must beat int8 by more than this to be recommended
+DUAL_GPU_NOTE = ("dual-GPU: `--gpu 0,1 --gpu-mode peer` (peer-capable build) uses a second card for the expert tier; "
+                 "not swept on single GPU here")
 # VRAM/RAM planning constants for Qwen4-35B-A3B on an Ampere/Ada card (see module docstring).
 FIXED_VRAM = 3.3 * GIB
 CACHE_KEEP = 1.25 * GIB
@@ -618,8 +630,27 @@ def _stop_server(proc, timeout: float = 40.0) -> None:
             proc.kill()
 
 
+def probe_prompt(target_tokens: int = PROBE_PROMPT_TOKENS) -> str:
+    sentence = "The engine streams cold mixture-of-experts weights from NVMe while resident experts stay pinned in RAM. "
+    return "Summarize the following note in two sentences. " + sentence * max(1, round(target_tokens * 4.2 / len(sentence)))
+
+
+def score_row(r: dict) -> float:
+    return (r.get("tg_tok_s") or 0.0) + 0.2 * (r.get("pp_tok_s") or 0.0)
+
+
+def pick_recommended(good: list[dict], base: dict) -> tuple[dict, str]:
+    """Best clean row by tg + 0.2*pp; below 512K int8 stays recommended unless nvfp4 wins by > NVFP4_NOISE_MARGIN."""
+    best = max(good, key=score_row)
+    if int(base["models"][0]["max-context"]) < 524288 and best["config"]["models"][0]["kv"] == "nvfp4":
+        int8 = next((r for r in good if r["config"]["models"][0]["kv"] == "int8"), None)
+        if int8 is not None and score_row(best) <= score_row(int8) * NVFP4_NOISE_MARGIN:
+            return int8, "int8 kept: nvfp4's probe advantage is within the short-probe noise margin"
+    return best, ""
+
+
 def probe_config(pack: Qwen4Pack, basalt_exe: str, python_exe: str, cfg: dict, log_dir: Path,
-                 prompt_tokens_target: int = 1500, max_decode: int = 96) -> dict:
+                 prompt_tokens_target: int = PROBE_PROMPT_TOKENS, max_decode: int = PROBE_DECODE_TOKENS) -> dict:
     """Start one server, run a prefill and a reused-prefix decode probe, measure, and stop it gracefully."""
     import subprocess
     vram0 = _vram_used_mib()
@@ -673,8 +704,8 @@ def probe_config(pack: Qwen4Pack, basalt_exe: str, python_exe: str, cfg: dict, l
             return res
         res["load_s"] = round(time.time() - t0, 1)
         writes0 = _engine_write_bytes()
-        text = "Summarize the following note in two sentences. " + (
-            "The engine streams cold mixture-of-experts weights from NVMe while resident experts stay pinned in RAM. " * 12)
+        text = probe_prompt(prompt_tokens_target)
+        res["probe"] = {"prompt_target_tokens": prompt_tokens_target, "decode_tokens": max_decode}
         # A: prefill (one completion token)
         ta = time.time()
         da = _http_json(f"http://127.0.0.1:{PORT}/v1/chat/completions",
@@ -717,8 +748,8 @@ def probe_config(pack: Qwen4Pack, basalt_exe: str, python_exe: str, cfg: dict, l
 
 
 def run_sweep(pack: Qwen4Pack, hw: Hardware, base: dict, basalt_exe: str, python_exe: str,
-              max_configs: int = 12, out: str | None = None, workdir: str | None = None) -> dict:
-    """Probe the bounded grid one server at a time and write the winning config."""
+              max_configs: int = 12, workdir: str | None = None) -> dict:
+    """Probe the bounded grid one server at a time; return the rows and the recommended row."""
     if workdir:
         log_dir = Path(workdir)
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -734,26 +765,85 @@ def run_sweep(pack: Qwen4Pack, hw: Hardware, base: dict, basalt_exe: str, python
         print(f"    load {r.get('load_s', '?')} s  pp {r.get('pp_tok_s', '?')}  tg {r.get('tg_tok_s', '?')}  "
               f"peak VRAM {r.get('peak_vram_mib', '?')} MiB  post VRAM {r.get('post_vram_mib', '?')} MiB"
               + (f"  error: {r['error']}" if r.get("error") else ""), file=sys.stderr, flush=True)
-    good = [r for r in rows if r.get("ok") and r.get("tg_tok_s") is not None and r.get("post_vram_mib") == 0]
+    good = [r for r in rows if _clean_row(r)]
     if not good:
         return {"ok": False, "rows": rows, "error": "no config completed cleanly; nothing written"}
-    # rank by a balanced score: total throughput of the reused-prefix decode probe, then prefill
-    def score(r):
-        return (r.get("tg_tok_s") or 0.0) + 0.2 * (r.get("pp_tok_s") or 0.0)
-    winner = max(good, key=score)
-    result = {"ok": True, "rows": rows, "winner": winner["label"], "config": winner["config"],
-              "disclaimer": ("Hardware-specific: these probe numbers and the winning flags were measured on "
-                             f"{hw.gpu_name} ({hw.gpu_arch}, {hw.vram_total_gib:.1f} GiB VRAM), "
-                             f"{hw.cpu_logical} logical CPUs, {hw.ram_total_gib:.1f} GiB RAM, {hw.os}. "
-                             "Optimal --spec, --kv and memory budgets vary with GPU, VRAM, CPU, RAM and workload; "
-                             "re-tune on other hardware.")}
-    if out:
-        Path(out).write_text(json.dumps(winner["config"], indent=1) + "\n", encoding="utf-8")
-        result["written"] = str(Path(out).resolve())
+    best, note = pick_recommended(good, base)
+    result = {"ok": True, "rows": rows, "recommended": best["label"], "note": note,
+              "probe": {"prompt_tokens_target": PROBE_PROMPT_TOKENS, "decode_tokens": PROBE_DECODE_TOKENS,
+                        "note": "short probe: gaps under ~8% are noise; confirm a close pick with a longer run"},
+              "disclaimer": (f"Hardware-specific: measured on {hw.gpu_name} ({hw.gpu_arch}, {hw.vram_total_gib:.1f} GiB VRAM), "
+                             f"{hw.cpu_logical} logical CPUs, {hw.ram_total_gib:.1f} GiB RAM, {hw.os}; optimal --spec, --kv and "
+                             "memory budgets vary with GPU, VRAM, CPU, RAM and workload: re-tune on other hardware.")}
     return result
 
 
 # ---------------------------------------------------------------- CLI
+def _clean_row(r: dict) -> bool:
+    return bool(r.get("ok")) and r.get("tg_tok_s") is not None and r.get("post_vram_mib") == 0
+
+
+def choose_row(rows: list[dict], recommended: str, pick: int | None = None, auto: bool = False, ask=None):
+    """Pick the row to save (1-based in the printed table): --pick, --auto or an interactive prompt; (row, idx, error)."""
+    default = next((i + 1 for i, r in enumerate(rows) if r["label"] == recommended), 1)
+    if pick is not None:
+        if not 1 <= pick <= len(rows):
+            return None, None, f"--pick {pick}: expected a row 1-{len(rows)}"
+        if not _clean_row(rows[pick - 1]):
+            return None, None, f"--pick {pick}: {rows[pick - 1]['label']} did not complete cleanly"
+        return rows[pick - 1], pick, ""
+    if auto or ask is None:
+        return rows[default - 1], default, ""
+    while True:
+        try:
+            ans = (ask(f"Pick config [1-{len(rows)}, {default}]: ") or "").strip()
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if not ans:
+            return rows[default - 1], default, ""
+        if ans.isdigit() and 1 <= int(ans) <= len(rows):
+            idx = int(ans)
+            if _clean_row(rows[idx - 1]):
+                return rows[idx - 1], idx, ""
+            print(f"  row {idx} did not complete cleanly; choose another", file=sys.stderr)
+            continue
+        print(f"  enter a number 1-{len(rows)}, or press Enter for the default ({default})", file=sys.stderr)
+
+
+def _print_sweep_table(res: dict) -> None:
+    rows = res["rows"]
+    rec = res.get("recommended")
+    print(f"sweep: {len(rows)} configs (probe: about {PROBE_PROMPT_TOKENS} prompt tokens + {PROBE_DECODE_TOKENS}-token "
+          "reused-prefix decode; short probes are noisy, confirm small gaps with a longer run)")
+    print(f"  {'#':>2}  {'config':30}  {'load s':>7}  {'pp tok/s':>8}  {'tg tok/s':>8}  {'peak VRAM':>9}  {'post VRAM':>9}  status")
+
+    def num(v, fmt="{:.1f}"):
+        return fmt.format(v) if isinstance(v, (int, float)) else "?"
+    for i, r in enumerate(rows, 1):
+        mark = "*" if r["label"] == rec else " "
+        status = "recommended" if r["label"] == rec else ("ok" if _clean_row(r) else (r.get("error") or "failed")[:26])
+        print(f"  {i:>2}{mark} {r['label'][:30]:30}  {num(r.get('load_s')):>7}  {num(r.get('pp_tok_s')):>8}  "
+              f"{num(r.get('tg_tok_s')):>8}  {num(r.get('peak_vram_mib'), '{:.0f}'):>7} MiB  "
+              f"{num(r.get('post_vram_mib'), '{:.0f}'):>7} MiB  {status}")
+
+
+def tradeoff_summary(base: dict, rows: list[dict]) -> list[str]:
+    """Plain-English notes on the tested KV formats, spec/drafter and the probe, shown after the sweep table."""
+    tested = list(dict.fromkeys(r["config"]["models"][0]["kv"] for r in rows))
+    out = ["plain-English trade-offs:"]
+    out += [f"  - kv={kv}: {KV_TRADEOFFS.get(kv, '')}" for kv in tested]
+    m = base["models"][0]
+    if m.get("drafter"):
+        out.append(f"  - spec/drafter: spec windows use the pack's {m['drafter']} drafter; a larger spec drafts more tokens "
+                   "per window and helps decode when acceptance is high, while spec 0 disables speculation for the lowest memory.")
+    else:
+        out.append("  - spec/drafter: no drafter in this pack, so spec was not swept (attach DFlash 2 to enable it).")
+    out.append(f"  - probe: about {PROBE_PROMPT_TOKENS} prompt tokens + {PROBE_DECODE_TOKENS}-token decode per config; gaps "
+               "under ~8% are noise, so nvfp4 is only recommended over int8 below 512K when it wins clearly.")
+    out.append(f"  - {DUAL_GPU_NOTE}; the plan and probe above are one card only.")
+    return out
+
+
 def _print_plan(pack: Qwen4Pack, hw: Hardware, plan: dict, grid: list[dict]) -> None:
     print(f"pack: {pack.name} ({pack.path})")
     print(f"  Qwen4 geometry: {pack.block_count} layers, {pack.n_qsa} QSA, {pack.n_kv} KV heads x {pack.head_dim}, "
@@ -783,6 +873,7 @@ def _print_plan(pack: Qwen4Pack, hw: Hardware, plan: dict, grid: list[dict]) -> 
             print(f"  - {g['label']}: kv={m0['kv']} max-context={m0['max-context']} "
                   f"kv-resident={m0.get('kv-resident', 0)} spec={m0.get('spec', 0)} "
                   f"prefill={m0['prefill']} pool={g['config']['engine']['pool-workers']}")
+    print(f"hint: {DUAL_GPU_NOTE} (a peer build such as -DPEER_AMPERE=ON covers a second Ampere card); plan/probe one GPU.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -793,10 +884,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--python", default=None, help="python for `basalt serve` (default: the tree's .venv, else this interpreter)")
     ap.add_argument("--plan-only", "--dry-run", dest="plan_only", action="store_true",
                     help="validate, audit and print the grid; do not start a server")
-    ap.add_argument("--sweep", action="store_true", help="run the bounded config sweep and write the winner")
-    ap.add_argument("--out", default=None, help="write the winning/planned basalt_config.json here")
+    ap.add_argument("--sweep", action="store_true", help="run the bounded config sweep, print the table and save a config")
+    ap.add_argument("--out", default=None, help="write the chosen/planned basalt_config.json here")
     ap.add_argument("--max-configs", type=int, default=12, help="upper bound on swept configs (default 12)")
-    ap.add_argument("--json", action="store_true", help="print one JSON object instead of text")
+    ap.add_argument("--pick", type=int, default=None, help="save sweep table row N (1-based); skips the prompt")
+    ap.add_argument("--auto", action="store_true", help="save the recommended row without prompting (non-interactive/CI)")
+    ap.add_argument("--json", action="store_true", help="print one JSON object instead of text (implies --auto unless --pick)")
     ap.add_argument("--hw-json", default=None, help="use hardware readings from a JSON file instead of probing (tests, plan-only)")
     args = ap.parse_args(argv)
 
@@ -842,6 +935,8 @@ def main(argv: list[str] | None = None) -> int:
     grid = build_grid(pack, hw, plan["config"], args.max_configs) if plan["ok"] and plan.get("config") else []
     report = {"pack": pack_audit(pack), "hardware": hardware_dict(hw), "plan": plan,
               "grid": [{"label": g["label"], "config": g["config"]} for g in grid],
+              "dual_gpu_note": DUAL_GPU_NOTE,
+              "tradeoffs": tradeoff_summary(plan["config"], grid) if (plan["ok"] and grid) else [],
               "disclaimer": ("Feasibility and the grid use measured reference constants for Qwen4-35B-A3B and are "
                              "hardware-specific; optimal flags vary with GPU, VRAM, CPU, RAM and workload.")}
     if not plan["ok"]:
@@ -857,22 +952,47 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, indent=2))
         else:
             _print_plan(pack, hw, plan, grid)
-            m0 = plan["config"]["models"][0]
             print(f"run: {basalt_exe} serve --config basalt_config.json --python {args.python}")
         return 0
     out_path = args.out or "basalt_config.json"
-    res = run_sweep(pack, hw, plan["config"], basalt_exe, args.python, args.max_configs, out_path)
+    res = run_sweep(pack, hw, plan["config"], basalt_exe, args.python, args.max_configs)
     report["sweep"] = res
+    if not res.get("ok"):
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"sweep: {res.get('error')}")
+        return 4
+    trade = tradeoff_summary(plan["config"], res["rows"])
+    interactive = sys.stdin.isatty() and not args.json and not args.auto and args.pick is None
+    if not args.json:
+        _print_sweep_table(res)
+        for line in trade:
+            print(line)
+        if res.get("note"):
+            print(f"recommended default: {res['note']}")
+        if not interactive and args.pick is None and not args.auto:
+            print("no interactive terminal: saving the recommended default (use --pick N or --auto in scripts)")
+    row, idx, err = choose_row(res["rows"], res["recommended"], pick=args.pick,
+                               auto=args.auto or args.json or not interactive,
+                               ask=(input if interactive else None))
+    if row is None:
+        res.update({"ok": False, "error": err})
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"error: {err}", file=sys.stderr)
+        return 2
+    Path(out_path).write_text(json.dumps(row["config"], indent=1) + "\n", encoding="utf-8")
+    res.update({"selected": row["label"], "selected_index": idx, "written": str(Path(out_path).resolve()),
+                "tradeoffs": trade})
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        print(f"sweep: {len(res['rows'])} configs; winner: {res.get('winner') or res.get('error')}")
-        if res.get("written"):
-            print(f"wrote {res['written']}")
-            print(f"run: {basalt_exe} serve --config {res['written']} --python {args.python}")
-        if res.get("ok"):
-            print(res["disclaimer"])
-    return 0 if res.get("ok") else 4
+        print(f"selected {idx} ({row['label']}) -> wrote {res['written']}")
+        print(f"run: {basalt_exe} serve --config {res['written']} --python {args.python}")
+        print(res["disclaimer"])
+    return 0
 
 
 if __name__ == "__main__":
