@@ -1,8 +1,47 @@
 # Basaltere — Release Notes (Windows x64, `sm_86`, Basalt-Ada 0.10.0 line)
 
 A fork of [Basalt](https://github.com/jesdga95/basalt) `0.10.0` through
-[Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.10.0-ada.1`, main `417b5c4bd`), ported to
+[Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.10.0-ada.2`, main `349ca9f79`), ported to
 **NVIDIA Ampere (`sm_86`)** and optimized for low-VRAM and constrained-RAM setups.
+
+## v4.1
+
+- **Built on Basalt-Ada `v0.10.0-ada.2` (`349ca9f79`)** — inherits the 0.10.0 line and the Ada.2 fixes: Mistral 5
+  mixed GGUF experts and selective prompt reads, opt-in ZHA attention for Inkling 2 and Muse Glimmer, Muse Glimmer
+  streaming tool arguments, router and expert-plan geometry/ordering fixes for non-multiple-of-32 and 512-expert
+  cases, and the CPU gateless-tanh skip. The full Ampere (`sm_86`) 10-model build (Muse Glimmer 1.5, Mistral 5 Nano,
+  Qwen4, Inkling 2, Gemma 4, Qwen3.8/Qwen3.6, Hy4-flash, ERNIE-5.5-Flash, GLM-5.3-Flash) is preserved; `deepseek41`
+  remains left out below `sm_90`.
+- **Elastic-KV prompt-chunk recovery** — after elastic KV growth temporarily trims the expert cache, a prompt read
+  now reclaims spare KV cells, regrows the expert-cache tail and restores the full prompt chunk instead of staying
+  stuck at half size until a restart. The reclaim keeps the active request's needed cells and never trims reused
+  prefix cells; a host test covers the shrink/restore path.
+- **Post-0.10 correctness fixes** — parked conversations are retained when the KV pool refuses a sizing probe;
+  pinned expert-cache lookups require CUDA pinning on pageable RAM homes; benchmark prefill-depth parsing rejects
+  overflow in the count and scaled prompt; and an unknown-config error names a model flag the build intentionally
+  left out instead of reporting an unknown flag.
+- **Runtime** — Windows 10 1903+ / Windows 11 x64; NVIDIA driver R580+ (CUDA 13); `cublas64_13.dll` and
+  `cublasLt64_13.dll` beside the executable or on `PATH`; Python 3.12+ with `requirements.txt`. Video input optionally
+  uses FFmpeg's `avformat-*.dll` (not shipped). No CUDA runtime DLL or Visual C++ redistributable is needed at run time.
+- **Reference benchmark** — refreshed single-machine v4.1 results are in the README reference table and
+  **[docs/ampere-sm86.md](docs/ampere-sm86.md)**; optimal flags and throughput depend on GPU, VRAM, CPU, system RAM
+  and workload. Binary hashes are listed below; the archive SHA-256 is published beside the release archive.
+
+## Verified binaries (v4.1)
+
+- `cuobjdump --list-elf`: `basalt.exe` **178/178 `sm_86`** (0 other), `basalt-vision.exe` 2/2 `sm_86`,
+  `basalt-device.exe` 1/1 `sm_86`; `basalt-bench.exe` host-only.
+- `strings -a` across all four executables: 0 builder/local path strings; no data written to model packs.
+- Static CUDA runtime and static MSVC CRT (PE imports only `ADVAPI32.dll`, `KERNEL32.dll`, `dxgi.dll` for the engine).
+- SHA-256:
+  - `basalt.exe` `2a083eb69a9b044f859efda6539405627851771221a380c76eaad5008dbc95e6`
+  - `basalt-vision.exe` `d370ff110f2962a387700fcc5158aeefadf5be2684219743e709919a22d61cd1`
+  - `basalt-bench.exe` `97b64166cfd12478c6a8413ed1602b4b50ff13edcd0f76a2c9f3cbf34e67912f`
+  - `basalt-device.exe` `c2216236c448ec52b68aad38bd1771c658b416b131478caf2d7e3242f478327c`
+
+## Archive SHA-256 (v4.1)
+
+- `basaltere-v4.1-win64-sm86.zip`: `adc88cbf69248e4db9f5dee04b245c442a330dc82da7248b774c59b6975a0a6b`
 
 ## v4.0
 

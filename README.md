@@ -14,12 +14,13 @@
 
 ## Overview
 
-**Basaltere** adapts [Basalt](https://github.com/jesdga95/basalt) (Blackwell `sm_120`) and [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (Ada `sm_89`) to **NVIDIA Ampere (`sm_86`)**. A model's attention and recurrent trunk, dense layers, KV cache, drafter and hottest routed experts stay in **VRAM**; colder experts sit pinned in **system RAM** (`AVX2` / `AVX-512`); any overflow spills cleanly to **NVMe** (`Direct I/O` / `mmap`). The engine is the same tree as upstream — one build, one architecture (`-DCMAKE_CUDA_ARCHITECTURES=86`). This release is built on Basalt-Ada's `0.10.0` line (`main` `417b5c4bd`, `v0.10.0-ada.1`: Muse Glimmer 1.5 text/vision/DFlash 2, Mistral 5 Nano, Qwen4 DFlash 2 CUDA graphs and image-loan slot refill, Inkling 2 pageable expert fallback, Windows commit-charge and locked-page planning and the 0.10 model registry).
+**Basaltere** adapts [Basalt](https://github.com/jesdga95/basalt) (Blackwell `sm_120`) and [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (Ada `sm_89`) to **NVIDIA Ampere (`sm_86`)**. A model's attention and recurrent trunk, dense layers, KV cache, drafter and hottest routed experts stay in **VRAM**; colder experts sit pinned in **system RAM** (`AVX2` / `AVX-512`); any overflow spills cleanly to **NVMe** (`Direct I/O` / `mmap`). The engine is the same tree as upstream — one build, one architecture (`-DCMAKE_CUDA_ARCHITECTURES=86`). This release is built on Basalt-Ada's `0.10.0` line (`main` `349ca9f79`, `v0.10.0-ada.2`: Muse Glimmer 1.5 text/vision/DFlash 2, Mistral 5 Nano with mixed-expert and selective prompt-read fixes, opt-in ZHA attention for Inkling 2 and Muse Glimmer, Qwen4 DFlash 2 CUDA graphs and image-loan slot refill, router/MoE geometry fixes, Inkling 2 pageable expert fallback, Windows commit-charge and locked-page planning and the 0.10 model registry).
 
 ---
 
 ## What Basaltere Adds Over Basalt-Ada
 
+- **Elastic-KV prompt-chunk recovery:** when elastic KV growth trims the expert cache, the next prompt read reclaims spare KV cells, regrows the cache tail and restores the full prompt chunk instead of remaining stuck at half size until a restart. Active request and reused-prefix cells are never trimmed.
 - **Native standalone `sm_86` build:** one `-DCMAKE_CUDA_ARCHITECTURES=86` build with 100 % `sm_86` cubins, software E4M3 fallbacks where Ampere has no FP8 tensor core, INT8 tensor cores (`m16n8k32.s8`) + `dp4a` paths for the rest, and safe `< sm_90` gating (unsupported paths compile out and refuse clearly, never silently produce wrong output). All `0.10.0` models except `deepseek41` (which needs `sm_90+` thread-block clusters) compile on `sm_86`, including Muse Glimmer 1.5; the Qwen4, Inkling 2, Gemma 4, Mistral 5 and Muse Glimmer kernel/parity suites are covered on this build.
 - **Muse Glimmer 1.5 and 0.10 model coverage:** the 0.10 registry adds Muse Glimmer 1.5 (text, images, video and DFlash 2) and its converter/metadata path; the model compiles and runs its below-`sm_90` prompt/kernel fallback on `sm_86` with no `sm_90+` TMA/mbarrier PTX in the binary. `DeepSeek-V4.1-Flash` remains left out below `sm_90`. The 0.10 windows commit-charge and locked-page planning is carried alongside Basaltere's explicit low-reserve and Inkling 2 WDDM policies.
 - **Zero-write stock `0.7` `NVFP4` pack loading:** packs that store hyper-connection matrices in E4M3 only are decoded to the engine's 8-bit copies in RAM while the pack is read — no repack, no cache tree, **0 B written to disk**.
@@ -129,18 +130,18 @@ Invoke-RestMethod http://127.0.0.1:8080/v1/chat/completions -Method Post -Conten
 
 ## Support Matrix & Reference Benchmark
 
-**Functionality verified on v4.0 (Windows 11 x64, RTX 3060 Laptop 6 GB):** Qwen4-35B-A3B loads with `kv: int8` (262K) and `kv: nvfp4` (524K), answers `2+2 → 4`, passes a grammar-constrained tool call and `vision: dynamic` (red image → `Red`, follow-up → `OK`), and writes **0 B** to its pack; Inkling 2 Mini (converted Unsloth UD-Q3_K_XL GGUF with mixed NVFP4 / `.scale`-sidecar layers) loads at 196K context, answers and calls tools with **0 B** written. CPU/parity suites pass across the built `0.10.0` models (Mistral 5 Nano, Gemma 4, Inkling 2, Qwen3.8/Qwen4 families, Hy4-flash, ERNIE-5.5-Flash, GLM-5.3-Flash, Muse Glimmer 1.5); `DeepSeek-V4.1-Flash` is left out below `sm_90`. The other models compile and their parity suites pass, but no live weights for them were loaded on this card; multi-GPU is untested. Linux x64 was verified on the earlier `0.8.0` line and is not re-verified for v4.0.
+**Functionality verified on v4.1 (Windows 11 x64, RTX 3060 Laptop 6 GB):** Qwen4-35B-A3B loads with `kv: int8` (262K) and `kv: nvfp4` (524K), answers `2+2 → 4`, passes a grammar-constrained tool call and `vision: dynamic` (red image → `Red`, follow-up → `OK`), and writes **0 B** to its pack; Inkling 2 Mini (converted Unsloth UD-Q3_K_XL GGUF with mixed NVFP4 / `.scale`-sidecar layers) loads at 196K context, answers and calls tools with **0 B** written. CPU/parity suites pass across the built `0.10.0` models (Mistral 5 Nano, Gemma 4, Inkling 2, Qwen3.8/Qwen4 families, Hy4-flash, ERNIE-5.5-Flash, GLM-5.3-Flash, Muse Glimmer 1.5); `DeepSeek-V4.1-Flash` is left out below `sm_90`. On Qwen4 262K, the hard task suite passes 79/85 greedy, the 42-task suite passes 41/42 greedy with grammar, and the 6-domain 64K PPL mean is 3.07. The other models compile and their parity suites pass, but no live weights for them were loaded on this card; multi-GPU is untested. Linux x64 was verified on the earlier `0.8.0` line and is not re-verified for v4.1.
 
-**Reference Benchmark — single-machine results.** These measurements are from the published **v2.1** build (`0.8.0` line); v4.0 does not include a refreshed benchmark table, and optimal flags (`--spec`, `--kv`, memory budgets) vary with GPU, VRAM, CPU and system RAM. Only expect these numbers to replicate on the reference setup. Full hardware details, PPL/task results and context ceilings are in **[docs/ampere-sm86.md](docs/ampere-sm86.md)**.
+**Reference Benchmark — single-machine results.** These measurements are from the **v4.1** build (`0.10.0` line) at a full-power **1905 MHz GPU / 60 W CPU ceiling** on the reference laptop; optimal flags (`--spec`, `--kv`, memory budgets) vary with GPU, VRAM, CPU and system RAM. Only expect these numbers to replicate on the reference setup. Decode moves with draft-window state and prompt content; long-answer and reused-prefix values are paired medians. Full hardware details, PPL/task results and context ceilings are in **[docs/ampere-sm86.md](docs/ampere-sm86.md)**.
 
-Reference setup: Windows 11 x64 · RTX 3060 Laptop **6 GB** (`sm_86`) · i7-12700H · 24 GB DDR5 · NVMe · CUDA 13.4 · `Qwen4-35B-A3B IQ3_XXS`.
+Reference setup: Windows 11 x64 · RTX 3060 Laptop **6 GB** (`sm_86`) · i7-12700H · 24 GB DDR5 · NVMe · CUDA 13.4 · `Qwen4-35B-A3B IQ3_XXS` · 1905 MHz GPU / 60 W CPU ceiling.
 
-| Metric | Basaltere v2.1 (`0.8.0` line) | v1.0 (`0.5.7` build) |
+| Metric | Basaltere v4.1 (`0.10.0` line) | v2.1 (`0.8.0` line) |
 | --- | --- | --- |
-| Load | **19–21 s** | 28.2 s |
-| Prefill (36K / 64K prompt) | **2,803–2,834 / 2,842–2,980 tok/s** | 2,263 / 2,290 tok/s |
-| Decode (36K prefix reused / long answer) | **~96 / 92.3 tok/s** | 70.5 / 76.4 tok/s |
-| Context (single 6 GB card) | **524K ✓ (`nvfp4`), ~700K ✓ (`k8v4`)**; KV ceiling ~720K cells — 1M does not fit | — |
+| Load | **18.6–19.1 s** | 19–21 s |
+| Prefill (36K / 64K prompt) | **2,525 / 2,894 tok/s** | 2,803–2,834 / 2,842–2,980 tok/s |
+| Decode (36K prefix reused / long answer) | **~88 / ~86 tok/s** | ~96 / 92.3 tok/s |
+| Context (single 6 GB card) | **524K ✓ (`nvfp4`), ~700K ✓ (`k8v4`)**; KV ceiling ~720K cells — 1M does not fit | same |
 | Disk writes to model packs | **0 B** | 0 B |
 
 ---
@@ -160,7 +161,7 @@ Reference setup: Windows 11 x64 · RTX 3060 Laptop **6 GB** (`sm_86`) · i7-1270
 Basaltere is a fork and owes nearly all of its code to the projects below. [CREDITS.md](CREDITS.md) lists every one with its licence; the full texts are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 
 - **[Basalt](https://github.com/jesdga95/basalt)** by jesdga95 and contributors — the engine, its design and most of every file (MIT, [LICENSE](LICENSE)).
-- **[Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada)** by KurrynDev13 — the `0.10.0` line (`v0.10.0-ada.1` `417b5c4bd`) this fork builds directly on: Ada port, hybrid MoE, DFlash 2 CUDA graphs, QSA, elastic KV, `qsa_select`, Muse Glimmer 1.5 and the expert-tier adaptive-swap fencing.
+- **[Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada)** by KurrynDev13 — the `0.10.0` line (`v0.10.0-ada.2` `349ca9f79`) this fork builds directly on: Ada port, hybrid MoE, DFlash 2 CUDA graphs, QSA, elastic KV, `qsa_select`, Muse Glimmer 1.5, ZHA attention, router/MoE geometry fixes and the expert-tier adaptive-swap fencing.
 - **[Strata](https://github.com/Niko1221/Strata)**, **[Infernix](https://github.com/Wallawalla47/Infernix)**, **[ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)**, **[NInfer](https://github.com/Neroued/ninfer)** — quant formats, CPU dot products and MMQ.
 - **[PolyStrata](https://github.com/simplexai-labs/PolyStrata)** — WDDM free-VRAM fold and `--release-vram-commit`.
 - **[Basalt-Ampere](https://github.com/dunkman/basalt-ampere)** and **[Basalt-RTX40](https://github.com/FahadAlAlawi/Basalt-RTX40)** — prior art for running this engine below Blackwell.

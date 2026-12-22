@@ -1,4 +1,4 @@
-# Basaltere on Ampere (`sm_86`), from Basalt-Ada 0.10.0 (`v0.10.0-ada.1`, main `417b5c4bd`)
+# Basaltere on Ampere (`sm_86`), from Basalt-Ada 0.10.0 (`v0.10.0-ada.2`, main `349ca9f79`)
 
 > **Reference-setup disclaimer.** Every sweep, benchmark, context ceiling, PPL/task result and optimal setting in this
 > document (`--spec`, `--kv`, `kv-resident`, memory budgets, chunk sizes) was measured on **one reference laptop:
@@ -7,15 +7,17 @@
 > limits. Only expect these numbers and settings to replicate on that exact setup — re-tune on other Ampere GPUs or RAM
 > sizes.
 
-**v4.0 base:** this release is built on Basalt-Ada **`v0.10.0-ada.1` / `main` `417b5c4bd`**, which brings
+**v4.1 base:** this release is built on Basalt-Ada **`v0.10.0-ada.2` / `main` `349ca9f79`**, which brings
 Basalt `0.10.0` and the Ada line: Muse Glimmer 1.5 (text, images, video, DFlash 2) and its converter metadata path,
-Qwen4 DFlash 2 drafter CUDA graphs and image-loan slot refill, Inkling 2 pageable expert fallback and lower pin
-pressure, Mistral 5 shared prompt staging, Windows available-RAM commit-charge accounting and `VirtualLock` working-set
-headroom, plus the v3.0 `sm_86` delta preserved on the new base. The 10-model registry compiles for `sm_86` with
-`deepseek41` left out below `sm_90`; Muse Glimmer 1.5 compiles with the below-`sm_90` prompt/attention fallback and no
-`sm_90+` TMA/mbarrier PTX in the binary. No v4.0 throughput benchmark table is included; unless a section is explicitly
-labeled otherwise, the quantitative tables in this document are historical v2.1 reference measurements on the earlier
-`0.8.0` line.
+Mistral 5 Nano with mixed-expert and selective prompt-read fixes, opt-in ZHA attention for Inkling 2 and Muse Glimmer,
+Qwen4 DFlash 2 drafter CUDA graphs and image-loan slot refill, router/expert-plan geometry fixes, Inkling 2 pageable
+expert fallback and lower pin pressure, Windows available-RAM commit-charge accounting and `VirtualLock` working-set
+headroom, plus the v4.0 `sm_86` delta preserved on the new base. v4.1 adds elastic-KV prompt-chunk recovery: a prompt
+read reclaims spare elastic KV cells, regrows the expert-cache tail and restores the full prompt chunk after a
+temporary KV-growth cache trim, without trimming active request or reused-prefix cells. The 10-model registry compiles
+for `sm_86` with `deepseek41` left out below `sm_90`; Muse Glimmer 1.5 compiles with the below-`sm_90`
+prompt/attention fallback and no `sm_90+` TMA/mbarrier PTX in the binary. The v4.1 full-power benchmark section below is
+fresh for this release; all earlier quantitative tables are explicitly historical.
 
 **v3.0 base update:** v3.0 was built on Basalt-Ada **`v0.9.0-ada.1` / `main` `d3fd97d13`**, which brings
 Basalt `0.9.0` (Mistral 5 Nano, Gemma 4, GLM-5.3-Flash, ERNIE-5.5-Flash, Qwen3.8/Qwen4 updates, Qwen4 batched MTP drafts
@@ -57,6 +59,54 @@ and adds three things this pass:
 
 This document says what changed and why. It is the long form of the README's "What Basaltere Adds Over Basalt-Ada",
 with the full benchmark tables, task results, PPL measurements and hardware notes.
+
+## v4.1 full-power reference benchmarks (1905 MHz GPU / 60 W CPU ceiling)
+
+Measured on the reference setup at a full-power **1905 MHz GPU / 60 W CPU ceiling** with the display on the
+integrated GPU: Windows 11 x64, RTX 3060 Laptop 6 GB (`sm_86`), i7-12700H, 24 GB DDR5, NVMe, CUDA 13.4, Qwen4-35B-A3B
+`IQ3_XXS`. One server at a time on port 8080; each run pre-checked at least 12 GiB free system RAM and 0 MiB used VRAM;
+all model packs read-only with 0 B written.
+
+### Quick version bisect (fresh server per version, same pack/config)
+
+| Version | Load s | 64K prompt pp | 36K prompt pp | 36K reused-prefix short decode tok/s | Long-answer reused-prefix decode tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v2.1 (`0.8.0` line) | 21.2 | 2,905.3 | 2,536.1 | 97.5 | 89.4 |
+| v3.0 (`0.9.0` line) | 19.1 | 2,904.4 | 2,527.7 | 91.3 | 88.9 |
+| v4.0 (`0.10.0` line) | 19.1 | 2,858.1 | 2,506.8 | 97.5 | 82.7 |
+| **v4.1 (`0.10.0` line, Ada.2)** | **19.1** | **2,899.0** | **2,520.3** | **88.0** | **87.8** |
+
+- **Paired v2.1 ↔ v4.1 medians (5 alternating runs):** 64K prefill 2,879.2 → **2,894.0 tok/s (+0.23%)**; 36K prefill
+  2,526.0 → **2,525.2 tok/s (−0.34%)**; reused-prefix short decode 95.5 → **87.7 tok/s** (draft acceptance 85.2% →
+  75.0%, window-state bimodal); long-answer decode 87.6 → **86.1 tok/s** (−1.71%). In a separate 5-pair v4.0 ↔ v4.1 run,
+  v4.1's reused-prefix short decode was 94.5 vs 86.1 tok/s and 36K prefill +0.55%, while long-answer decode was 81.7 vs
+  85.2 tok/s; the short-decode modes flip with draft-window/timing state in every version, not with one binary.
+- **Per-window internals:** v4.1's long-answer shared verify is faster (43.9 vs 48.2 ms/window; 38.3 vs 41.7 ms verify;
+  fewer swaps), but it keeps fewer tokens/window and can take a different greedy near-tie wording, so end-to-end
+  long-answer throughput is tied/slightly lower in that paired pass. Two additional reused-prefix prose/code prompts
+  gave identical acceptance/draft counts between v2.1 and v4.1 with throughput within ±3.6%.
+- **Memory/startup:** all four versions load **9.06 GiB resident experts / 6.00 GiB pinned / remainder pageable**,
+  1606 expert-cache slots, 1648 file-backed experts, startup prompt chunk **4096** and read cap 4096 on this pack/config;
+  the v4.1 reclaim path was not needed in these short schedules and is covered by the 3× back-to-back 64K soak below.
+- **Elastic-KV reclaim soak (v4.1):** three back-to-back 64K-prompt + 4K-decode runs on one server restore the
+  prompt chunk after each KV-growth trim (`chunk 4096` on all three reads; expert cache recovers to 1508 slots), with
+  median **2,287.8 pp / 122.5 tg** on the earlier 64K real-document prompt and 0.000 GiB load writes.
+
+### v4.1 quality and sanity gates
+
+| Gate | Result |
+| --- | --- |
+| Qwen4 262K hard task suite (85 tasks, greedy, grammar) | **79/85** |
+| Qwen4 262K task suite (42 tasks, greedy, grammar) | **41/42** |
+| 6-domain 64K PPL (IQ3, int8 KV; C++ / Python / SASS / prose / math / long) | **mean 3.0714** (3.4026 / 2.5184 / 1.4910 / 6.7346 / 1.0990 / 3.1829) |
+| CPU CTest (`-L cpu`) | **197 tests: 196 passed + 1 skipped** |
+| Qwen4 262K vision dynamic / grammar tool / 2-turn prefix reuse | `Red` → `OK`; `get_weather {Paris, c}`; `cache_n=7500` |
+| Zero-write check (engine ready-write) | Qwen4 262K 22,345 B ×2; Qwen4 524K 22,347 B; Inkling 2 196K 13,587 B → **0.000 GiB** |
+| Quick smokes | Qwen4 524K (`nvfp4`, ctx 524288) and Inkling 2 196K (`nvfp4`, ctx 196608) load, chat, tools, graceful stop |
+| Context ceilings on 6 GB | Qwen4 524K ✓ (`nvfp4`), Inkling 2 196K ✓ (`nvfp4`); 1M does not fit on one 6 GB card |
+
+The v4.1 binary is `basalt.exe` 191,124,480 B, 178/178 `sm_86` cubins (vision 2/2, device 1/1, bench host-only), static
+CUDA + MSVC CRT, zero builder/local path strings.
 
 ## v3.0 notes: Windows memory planning and Inkling 2 on 6 GB WDDM
 
