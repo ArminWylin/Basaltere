@@ -8,6 +8,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 #include "kernels/cuda/expert_tile.cuh"
+#include "kernels/cuda/nvint4_rot.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -177,9 +178,13 @@ void rows_xh(const NativeExpertLayout& L, const float* x, int rows, uint16_t* xh
     if (L.gu_type == xt::kMxfp8)
         rows_xh_copy_kernel<true><<<rblocks + cblocks, 256, 0, s>>>(x, words, rblocks, (const uint32_t*) src, (uint32_t*) dst,
                                                                     n_words, reinterpret_cast<uint32_t*>(xh));
-    else
+    else if (dec_use_nvint4_rot() && L.n_embd == kHidden) {
+        fwht_rows_2048_kernel<<<(unsigned) rows, 512, 0, s>>>(x, rows, reinterpret_cast<uint32_t*>(xh));
+        if (n_words > 0) cudaMemcpyAsync(dst, src, (size_t) n_words * 4, cudaMemcpyDeviceToDevice, s);
+    } else {
         rows_xh_copy_kernel<false><<<rblocks + cblocks, 256, 0, s>>>(x, words, rblocks, (const uint32_t*) src, (uint32_t*) dst,
                                                                      n_words, reinterpret_cast<uint32_t*>(xh));
+    }
     check("moe rows_xh");
 }
 
@@ -205,6 +210,10 @@ void down_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, c
         if (ink) layout_down_by_pairs<xt::kMxfp8, kInkWidth, kInkFf>(L, n_expert, p, h, y, s);
         else layout_down_by_pairs<xt::kMxfp8, kHidden, kFf>(L, n_expert, p, h, y, s);
     } else {
+        if (!ink && dec_use_nvint4_rot()) {
+            fwht_h_inplace_512_kernel<<<(unsigned) p.pairs, 128, 0, s>>>(
+                reinterpret_cast<uint32_t*>(const_cast<uint16_t*>(h)), p.pairs);
+        }
         if (ink) layout_down_by_pairs<xt::kNvfp4, kInkWidth, kInkFf>(L, n_expert, p, h, y, s);
         else layout_down_by_pairs<xt::kNvfp4, kHidden, kFf>(L, n_expert, p, h, y, s);
     }
