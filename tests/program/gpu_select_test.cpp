@@ -373,9 +373,11 @@ int main() {
         if (v.size() == 2) {
             CHECK_STR(v[0].token, "1");
             CHECK_STR(v[1].token, "0");
-            apply_gpus(v, pick("1", v).cards);
+            // pick the list's index 0 (the unknown-arch card when the host card is not this build's arch) so the
+            // narrowed list's token is checked independently of the host GPU's own compute capability
+            apply_gpus(v, pick("0", v).cards);
             const char* now = std::getenv("CUDA_VISIBLE_DEVICES");
-            CHECK_STR(now ? now : "", "0");
+            CHECK_STR(now ? now : "", "1");
             const char* order = std::getenv("CUDA_DEVICE_ORDER");
             CHECK_STR(order ? order : "", "PCI_BUS_ID");
         }

@@ -33,6 +33,14 @@ class BenchFlags(unittest.TestCase):
             (d / f"{n}.ids").write_text("1,2,3\n")
         (d / "prefill.ids").write_text("1,2\n3,4,5\n6\n")
         self.fixtures = d
+        # basalt-bench refuses a host GPU that is not the build's compute capability (a cross-arch build host); the
+        # flag checks below still run where the bench accepts the card, and skip here for that environmental reason
+        probe = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--model", "m.basalt", "--fixtures",
+                                str(self.fixtures), "--print-command", "--", "test"], capture_output=True, text=True)
+        if probe.returncode != 0 and "the main card must be sm_" in (probe.stderr or ""):
+            self.tmp.cleanup()
+            self.skipTest("basalt-bench is built for another compute capability than this host GPU: " +
+                          probe.stderr.strip().splitlines()[-1])
 
     def tearDown(self):
         self.tmp.cleanup()
