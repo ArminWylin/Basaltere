@@ -2,7 +2,8 @@
 
 > **Reference-setup disclaimer.** Every sweep, benchmark, context ceiling, PPL/task result and optimal setting in this
 > document (`--spec`, `--kv`, `kv-resident`, memory budgets, chunk sizes) was measured on **one reference laptop:
-> RTX 3060 Laptop 6 GB (`sm_86`) / Intel i7-12700H / 24 GB RAM / Windows 11** (Linux x64 verified on the same hardware).
+> RTX 3060 Laptop 6 GB (`sm_86`) / Intel i7-12700H / 24 GB RAM / Windows 11** (Linux x64 verified on the same hardware
+> on the earlier `0.8.0` line; the `0.10.0` line is ready for Linux verification).
 > Throughput and optimal flags depend on GPU model and SM count, VRAM, CPU, system RAM, NVMe speed, driver and power
 > limits. Only expect these numbers and settings to replicate on that exact setup — re-tune on other Ampere GPUs or RAM
 > sizes.
@@ -107,6 +108,39 @@ all model packs read-only with 0 B written.
 
 The v4.1 binary is `basalt.exe` 191,124,480 B, 178/178 `sm_86` cubins (vision 2/2, device 1/1, bench host-only), static
 CUDA + MSVC CRT, zero builder/local path strings.
+
+## v4.2-dev notes (unreleased, local branch)
+
+These changes sit on `v4.2-dev` (not yet published; no release archive or tag):
+
+- **Ampere/Ada peer tile kernels (`-DPEER_AMPERE=ON` / `-DPEER_ADA=ON`, default off):** exact branchless non-FTZ
+  `E2M1 -> f16x2`, `UE4M3 -> f16x2` and FP8 (`E4M3 -> f16x2` via `__nv_cvt_fp8x2_to_halfraw2`) conversions replace the
+  sm_86 table fallbacks; the peer tier's `cp.async + mma.sync.aligned.m16n8k16` tile launches move to
+  `moe_tile_peer.cu` and compile for the enabled peer architectures; a tile-capable peer pairs with CUDA0's 16-bit
+  tiles (`tile_type()`), skips `CpuWarm` when the peer window uses f16 rows, and keeps NVFP4 `stream_all` at its
+  default threshold beside `< sm_100` peers. The compact `DmTileShared` doubles persistent peer occupancy on `sm_86`
+  (2 blocks/SM), the peer decode window grows from 32 to 64 rows (`kDmCap` 256 -> 512, `kDmGlueCap` 256 for non-tile
+  glue), and single-peer tile mode accumulates exact FP32 `sum(w * y)` on the peer before its tagged row write (~2.8x
+  less PCIe write traffic). Default `-DPEER_*=OFF` builds are unchanged.
+  - **Verification:** compile/parity-verified on one `sm_86` card (`peer_tile_parity` and `dec_moe_peer_tile_parity`
+    bitwise/parity against the main-card and grouped paths, `dec_moe_parity_a3b`, `dec_moe_parity_nvfp4`,
+    `native_expert_parity_nvfp4`, `native_expert_parity_gateless`, compute-sanitizer memcheck 0 errors; peer build
+    contains 179 `sm_86` + 52 peer-arch `sm_80` cubins by design). **Dual-GPU speedup is untested locally** (no second
+    card).
+- **NVFP4 prefill on `sm_86`/`sm_89`:** the FP16-activation fallback (`moe_fp4_ada.cuh`, `fp4_dense_ada.cuh`) uses the
+  exact branchless `mul.rn.f16x2` UE4M3 scale conversion instead of the integer table. Bit-identical results
+  (`prefill_fp4_test` FNV hashes unchanged, `fp4_dense_tma_test` bitwise checks pass).
+- **`prefill_fp4_test` on `sm_86`/`sm_89`:** the test now recognises the FP16-activation fallback
+  (`prefill_fp4_fallback_ref.hpp`) and checks its contract (token rows/scales bitwise, fp16 gate/up/H/output
+  references, row-position independence, `run_group` split caps bitwise, zero token, edge finiteness,
+  `quantize_tokens_f16` equality); the sm_100+ A4 checks are unchanged. Passes on `sm_86` (CTest ~20 s), memcheck
+  0 errors.
+- **`tools/qwen4_optimize.py`:** hardware-aware Qwen4 config helper — validates a Qwen4 pack, refuses infeasible
+  contexts with the largest feasible context and KV suggestion, audits the pack read-only (drafter, vision,
+  `hc8` vs legacy `hc_fp8`, expert layout), and runs a bounded one-axis sweep against one server at a time, writing
+  the winning `basalt_config.json`; `--plan-only` / `--dry-run` / `--json` supported.
+- **Linux x64:** build-from-source steps and `ntfs3` (never FUSE `ntfs-3g`) `O_DIRECT` note are in the README; the
+  `0.10.0` line is ready for Linux verification and is not yet live-tested on Linux.
 
 ## v3.0 notes: Windows memory planning and Inkling 2 on 6 GB WDDM
 
@@ -425,6 +459,13 @@ cmake --build build-sm86 -j
   `ntfs3` `O_DIRECT` note and the Linux `vram-reserve-mib: 128` setting.
 
 ## Linux x64 verification
+
+> **Status on the `0.10.0` line:** not yet live-tested on Linux — ready for verification. Build from source with the
+> exact command in the [README](../README.md#build-from-source-linux-x64) (`cmake -S . -B build-sm86 -G Ninja
+> -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DBUILD_TESTING=ON`, then `cmake --build build-sm86 -j`);
+> read NTFS packs through the kernel **`ntfs3`** driver (never FUSE `ntfs-3g`). The measurements below are the
+> earlier **`0.8.0`-line** Linux live verification on the same hardware, kept as the reference to repeat on `0.10.0`
+> and later.
 
 The same hardware and packs on **CachyOS Linux** (kernel 7.3.3, GCC 16.2.1, CUDA 13.4.92, driver 595.44.15, CMake
 4.4.5, Ninja 1.13.2), with the packs on a Windows NTFS volume mounted through the kernel **`ntfs3`** driver:

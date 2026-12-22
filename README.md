@@ -59,9 +59,9 @@ bin\basalt.exe serve --config basalt_config.json
 
 The web UI and request monitor are at `http://127.0.0.1:8080`, the API under `/v1`. `uv` works too (`uv venv` and `uv pip install -r requirements.txt`).
 
-### Build from source
+### Build from source (Windows x64)
 
-Windows x64, from an **x64 Native Tools Command Prompt** (or after `vcvars64.bat`):
+Windows 11 x64 uses the prebuilt release ZIP above, or builds from source from an **x64 Native Tools Command Prompt** (or after `vcvars64.bat`):
 
 ```powershell
 git clone https://github.com/ArminWylin/Basaltere && cd Basaltere
@@ -77,9 +77,24 @@ uv sync
 .\bin\basalt.exe serve --config basalt_config.json
 ```
 
+### Build from source (Linux x64)
+
+Linux x64 has no prebuilt archive; build the same tree with GCC 13+, CMake 3.24+, Ninja and CUDA 13.x:
+
+```bash
+git clone https://github.com/ArminWylin/Basaltere && cd Basaltere
+cmake -S . -B build-sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DBUILD_TESTING=ON
+cmake --build build-sm86 -j
+uv sync
+./bin/basalt doctor --config basalt_config.json
+./bin/basalt serve --config basalt_config.json
+```
+
+- Packs on an NTFS volume must be read through the kernel **`ntfs3`** driver — never FUSE `ntfs-3g`: `ntfs3` supports aligned `O_DIRECT` reads so `ple-io: direct` runs unbuffered and no file is written beside the pack. The engine log goes to `~/.cache/basalt/<id>/`.
+- Linux x64 is ready for verification on the `0.10.0` line (build, CPU tests and the `qwen4_optimize.py --plan-only` matrix are portable); it is not yet live-tested on this line. The last live Linux pass was on the `0.8.0` line — see [Linux x64 verification](docs/ampere-sm86.md#linux-x64-verification) for the setup (`-DIQ_FIXTURE_PYTHON`), the `vram-reserve-mib: 128` note and the test matrix to repeat.
+
 - `-DCMAKE_CUDA_ARCHITECTURES=86` selects `sm_86` (the configure accepts `86`, `89`, `120`, `121`).
 - Leave out `-DBASALT_MODELS` (or pass `all`) to build the `0.10.0` model set; `DeepSeek-V4.1-Flash` (`deepseek41`) is left out of a below-`sm_90` build automatically because its attention index needs thread-block clusters, and the other ten models build. `-DBASALT_MODELS=qwen4exp` builds only Qwen4; semicolon lists select any subset.
-- Linux x64 uses the same commands (`-G Ninja`, GCC 13+); see [Linux x64 verification](docs/ampere-sm86.md#linux-x64-verification) for the test setup (`-DIQ_FIXTURE_PYTHON`) and `ntfs3` `O_DIRECT` notes.
 - With the Visual Studio generator, MSBuild does not track `.cuh` dependencies for `.cu` sources: after a header edit touch the affected `.cu` files or build with `--clean-first` (Ninja tracks them).
 
 Executables land in `bin/`: `basalt.exe` (engine: `serve`, one-shot generation, `doctor`, `--list-flags`), `basalt-vision.exe` (image-encoder sidecar), `basalt-bench.exe` (benchmark driver) and `basalt-device.exe` (host-to-device timer). Internal names (`basalt::`, `include/basalt/`, `BASALT_*`) are kept so the tree stays mergeable with upstream.
@@ -111,6 +126,7 @@ Optional tuning fields (engine defaults are used when omitted):
 - **Memory & low-VRAM cards:** `kv` picks the KV cache format (`int8` halves VRAM vs `fp16`; `nvfp4` is about half of `int8`'s memory and shares windows resident or streamed); `kv-resident` keeps N KV cells per streaming layer in VRAM while the rest streams from pinned RAM; `vram-reserve-mib` leaves VRAM headroom above the model; `resident-budget-gib` caps RAM-resident experts (unset = auto-sized to what the machine can spare); `ram-reserve-mib` sets RAM kept free for the OS (the engine's expert-tier floor grows with it); `prefill` caps the prompt chunk size. For large contexts on constrained-RAM systems, `kv: nvfp4` halves the host KV memory and avoids SSD expert spill, while `kv: k8v4` with a smaller `prefill` reaches the highest context ceiling. `max-context` caps the context window; prompts over the VRAM elastic-KV ceiling are refused rather than truncated.
 - **Speculative decode & serving:** `spec` sets the verify window ceiling (DFlash 2 / MTP windows up to N rows; suffix lookup adds up to two more) and `--suffix-draft 3` is the default suffix-lookup match length. `grammar: true` holds tool calls and JSON answers to their schema; `eos-ids` overrides a pack's end-of-turn token ids; `checkpoint-pool-mib` and `adapt-swaps` tune checkpoint and expert-tier behaviour. See [configuration](docs/configuration/index.md) and [docs/ampere-sm86.md](docs/ampere-sm86.md) for details.
 - **Bigger cards (12–24 GB VRAM):** leave `resident-budget-gib` unset (or raise it) so more experts stay in VRAM, and raise `max-context` / `kv-resident` as VRAM allows.
+- **Machine-specific sizing helper:** `python tools/qwen4_optimize.py --pack MODEL.basalt --context N --plan-only` checks whether a Qwen4 context fits this machine's VRAM and RAM from the pack geometry (refusing infeasible contexts with the largest context that fits and a KV suggestion), audits the pack read-only for drafter/vision/`hc8`, and prints the config; drop `--plan-only` and add `--sweep` to probe a bounded config grid one server at a time and write `basalt_config.json`.
 
 ### Test it
 
@@ -130,7 +146,7 @@ Invoke-RestMethod http://127.0.0.1:8080/v1/chat/completions -Method Post -Conten
 
 ## Support Matrix & Reference Benchmark
 
-**Functionality verified on v4.1 (Windows 11 x64, RTX 3060 Laptop 6 GB):** Qwen4-35B-A3B loads with `kv: int8` (262K) and `kv: nvfp4` (524K), answers `2+2 → 4`, passes a grammar-constrained tool call and `vision: dynamic` (red image → `Red`, follow-up → `OK`), and writes **0 B** to its pack; Inkling 2 Mini (converted Unsloth UD-Q3_K_XL GGUF with mixed NVFP4 / `.scale`-sidecar layers) loads at 196K context, answers and calls tools with **0 B** written. CPU/parity suites pass across the built `0.10.0` models (Mistral 5 Nano, Gemma 4, Inkling 2, Qwen3.8/Qwen4 families, Hy4-flash, ERNIE-5.5-Flash, GLM-5.3-Flash, Muse Glimmer 1.5); `DeepSeek-V4.1-Flash` is left out below `sm_90`. On Qwen4 262K, the hard task suite passes 79/85 greedy, the 42-task suite passes 41/42 greedy with grammar, and the 6-domain 64K PPL mean is 3.07. The other models compile and their parity suites pass, but no live weights for them were loaded on this card; multi-GPU is untested. Linux x64 was verified on the earlier `0.8.0` line and is not re-verified for v4.1.
+**Functionality verified on v4.1 (Windows 11 x64, RTX 3060 Laptop 6 GB):** Qwen4-35B-A3B loads with `kv: int8` (262K) and `kv: nvfp4` (524K), answers `2+2 → 4`, passes a grammar-constrained tool call and `vision: dynamic` (red image → `Red`, follow-up → `OK`), and writes **0 B** to its pack; Inkling 2 Mini (converted Unsloth UD-Q3_K_XL GGUF with mixed NVFP4 / `.scale`-sidecar layers) loads at 196K context, answers and calls tools with **0 B** written. CPU/parity suites pass across the built `0.10.0` models (Mistral 5 Nano, Gemma 4, Inkling 2, Qwen3.8/Qwen4 families, Hy4-flash, ERNIE-5.5-Flash, GLM-5.3-Flash, Muse Glimmer 1.5); `DeepSeek-V4.1-Flash` is left out below `sm_90`. On Qwen4 262K, the hard task suite passes 79/85 greedy, the 42-task suite passes 41/42 greedy with grammar, and the 6-domain 64K PPL mean is 3.07. The other models compile and their parity suites pass, but no live weights for them were loaded on this card; multi-GPU is untested. Linux x64 was last verified live on the `0.8.0` line; the `0.10.0` line is ready for Linux verification (`cmake`/`ninja` steps and `ntfs3` note in [Build from source](#build-from-source-linux-x64)).
 
 **Reference Benchmark — single-machine results.** These measurements are from the **v4.1** build (`0.10.0` line) at a full-power **1905 MHz GPU / 60 W CPU ceiling** on the reference laptop; optimal flags (`--spec`, `--kv`, memory budgets) vary with GPU, VRAM, CPU and system RAM. Only expect these numbers to replicate on the reference setup. Decode moves with draft-window state and prompt content; long-answer and reused-prefix values are paired medians. Full hardware details, PPL/task results and context ceilings are in **[docs/ampere-sm86.md](docs/ampere-sm86.md)**.
 

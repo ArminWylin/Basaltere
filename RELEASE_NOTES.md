@@ -4,6 +4,30 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.10.0` through
 [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.10.0-ada.2`, main `349ca9f79`), ported to
 **NVIDIA Ampere (`sm_86`)** and optimized for low-VRAM and constrained-RAM setups.
 
+## v4.2 (unreleased — `v4.2-dev` draft)
+
+Not yet published: these notes describe the local `v4.2-dev` branch; no archive or tag exists for v4.2.
+
+- **Peer tile kernels for Ampere/Ada builds (`-DPEER_AMPERE=ON` / `-DPEER_ADA=ON`, default off)** — exact branchless
+  non-FTZ `E2M1`, `UE4M3` and FP8 to FP16 conversions, peer tile launches split into `moe_tile_peer.cu` and built for
+  the enabled peer architectures, tile-capable peers paired with CUDA0's 16-bit tiles, `CpuWarm` skipped when the peer
+  window uses f16 rows, and NVFP4 `stream_all` kept at its default threshold beside `< sm_100` peers. The compact
+  `DmTileShared` doubles persistent peer occupancy on `sm_86` (2 blocks/SM), the peer decode window grows from 32 to
+  64 rows (`kDmCap` 512, non-tile glue `kDmGlueCap` 256), and single-peer tile mode accumulates exact FP32 `sum(w*y)` on
+  the peer before its tagged row write (~2.8x less PCIe write traffic). Default (`-DPEER_*=OFF`) builds are unchanged.
+  Compile and parity verified on one `sm_86` card; dual-GPU speedup is untested.
+- **NVFP4 prefill on `sm_86`/`sm_89`** — the FP16-activation fallback uses the exact branchless `mul.rn.f16x2` UE4M3
+  scale conversion instead of the integer table; bit-identical outputs (parity hashes unchanged).
+- **`prefill_fp4_test` below `sm_100`** — checks the FP16-activation fallback's own contract (token rows/scales
+  bitwise, fp16 references, row-position independence, group-split bitwise equality, zero and edge tokens, f16 token
+  quantization); passes on `sm_86`.
+- **`tools/qwen4_optimize.py`** — validates a Qwen4 pack and context feasibility from the pack's geometry on the local
+  GPU/RAM (refusing infeasible contexts with the largest feasible context and a KV suggestion), audits the pack
+  read-only, and optionally runs a bounded config sweep against one server at a time, writing the winning
+  `basalt_config.json`. Probe results and optimal flags are hardware-specific.
+- **Linux x64** — build-from-source instructions and the `ntfs3` (never FUSE `ntfs-3g`) read note are documented; the
+  `0.10.0` line is ready for Linux verification and is not yet live-tested on Linux.
+
 ## v4.1
 
 - **Built on Basalt-Ada `v0.10.0-ada.2` (`349ca9f79`)** — inherits the 0.10.0 line and the Ada.2 fixes: Mistral 5
