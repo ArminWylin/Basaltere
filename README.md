@@ -10,6 +10,17 @@
   Runs 35B-class mixture-of-experts and dense models on <strong>NVIDIA Ampere (<code>sm_86</code>: RTX 3060 / 3070 / 3080 / 3090 and A-series)</strong> with three-tier VRAM &rarr; RAM &rarr; NVMe execution, an elastic KV cache, speculative drafting and dynamic GPU vision &mdash; served through the OpenAI-compatible (<code>/v1/chat/completions</code>, <code>/v1/responses</code>) and Anthropic (<code>/v1/messages</code>) APIs and a built-in web UI. Built to scale cleanly from high-VRAM desktop workstations down to low-VRAM, constrained-RAM machines.
 </p>
 
+
+> **EXPERIMENTAL `sm_89` / Ada branch (`v4.2-ada-exp`) — compile-verified only, NOT yet run on physical Ada hardware.**
+> This branch is for community testing on NVIDIA Ada (`sm_89`: RTX 40xx / L40 / RTX 6000 Ada) cards. It adds the
+> Adabess Ada-only kernels on top of `v4.2-dev`: env-gated NVINT4-rotated tile decode and W4A8 `mma.sync` MoE prefill
+> (`moe_fp4_ada.cuh`, `expert_tile.cuh`), native `imma.16864.s4.u4` g=64 MoE prefill/decode and rotated LM_31 W4A8
+> kernels (`iq_kernels.cu`), upgraded `i8` / `fp8_a8` prefill GEMMs, BF16 `dm16`/HcCombine flat MoE prefill, native
+> auto-detection of GGML types 48 (LM_31 rot) and 49 (IMMA_U4_G64), and the `tools/adabess/` pack splicers. It builds
+> with `-DCMAKE_CUDA_ARCHITECTURES=89 -DBUILD_TESTING=ON` (0 errors, 100% `sm_89` cubins, 0 leak strings, CPU tests
+> pass on the build host) but has **not** been executed on an Ada GPU; correctness and speed on real Ada hardware are
+> unverified. The `sm_86` default branch (`v4.2-dev` / published `basaltere`) does not include these kernels.
+
 ---
 
 ## Overview
