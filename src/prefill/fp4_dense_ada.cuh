@@ -22,22 +22,16 @@ __device__ __forceinline__ uint32_t ada_ue4m3_f16x2(uint32_t sb) {
         " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(sb));
     return d;
 #else
-    // sm_86 has no cvt.rn.f16x2.e4m3x2: convert the scale byte with integer arithmetic (fp4_cvt.cuh's table), clear the
-    // sign and read E4M3's NaN magnitude as 0, which is what the and/max above do.
-    const uint32_t b = sb & 0xffu;
-    const uint32_t e = (b >> 3) & 0xfu, m = b & 0x7u;
-    uint32_t h;
-    if (e == 0xfu && m == 0x7u) {
-        h = 0u;
-    } else if (e > 0u) {
-        h = ((e + 8u) << 10) | (m << 7);
-    } else if (m == 0u) {
-        h = 0u;
-    } else {
-        const uint32_t shift = (m >= 4u) ? 1u : (m >= 2u) ? 2u : 3u;
-        h = ((9u - shift) << 10) | (((m << shift) & 0x7u) << 7);
-    }
-    return h | (h << 16);
+    // Bit-exact branchless UE4M3 (7-bit unsigned, 0x7F -> 0) -> replicated FP16 pair for Ampere sm_80/sm_86:
+    // (b << 7) represents UE4M3(b) * 2^-8 in IEEE-754 half (subnormal for b = 1..7, normal for b = 8..126);
+    // explicit non-FTZ mul.rn.f16x2 by 256.0h (0x5C00) yields the bit-exact replicated FP16 scale pair.
+    const uint32_t b = sb & 0x7Fu;
+    const uint32_t h = (b == 0x7Fu) ? 0u : (b << 7);
+    const uint32_t h2 = h | (h << 16);
+    constexpr uint32_t k256_bits = 0x5C005C00u;
+    uint32_t d;
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(h2), "r"(k256_bits));
+    return d;
 #endif
 }
 __device__ __forceinline__ void ada_decode_16_f16(uint2 codes, uint8_t sb, uint4& out0, uint4& out1) {
