@@ -109,9 +109,9 @@ all model packs read-only with 0 B written.
 The v4.1 binary is `basalt.exe` 191,124,480 B, 178/178 `sm_86` cubins (vision 2/2, device 1/1, bench host-only), static
 CUDA + MSVC CRT, zero builder/local path strings.
 
-## v4.2-dev notes (unreleased, local branch)
+## v4.2 notes
 
-These changes sit on `v4.2-dev` (not yet published; no release archive or tag):
+These are the v4.2 changes; see RELEASE_NOTES.md for the product-mode summary:
 
 - **Ampere/Ada peer tile kernels (`-DPEER_AMPERE=ON` / `-DPEER_ADA=ON`, default off):** exact branchless non-FTZ
   `E2M1 -> f16x2`, `UE4M3 -> f16x2` and FP8 (`E4M3 -> f16x2` via `__nv_cvt_fp8x2_to_halfraw2`) conversions replace the
@@ -141,6 +141,33 @@ These changes sit on `v4.2-dev` (not yet published; no release archive or tag):
   the winning `basalt_config.json`; `--plan-only` / `--dry-run` / `--json` supported.
 - **Linux x64:** build-from-source steps and `ntfs3` (never FUSE `ntfs-3g`) `O_DIRECT` note are in the README; the
   `0.10.0` line is ready for Linux verification and is not yet live-tested on Linux.
+- **Experimental `sm_86` expert-kernel ports (Adabess audit, `v4.2-ada-exp` `a633cf38d`):** all 17 Adabess commits on
+  `349ca9f79` were evaluated on GA106 (sm_86, 3 MB L2) and the sm_86-safe subset was ported behind opt-in gates — no
+  default hot path changes and no default-build behavior change:
+  - `BASALT_ADA_NVINT4_ROT` — rotated NVINT4 tile decode + FWHT helpers (`nvint4_rot.cuh`, `static __global__` kernels
+    shared by `moe_tile.cu` and `moe_tile_peer.cu`); pure sm_86 FP16/FWHT.
+  - `BASALT_ADA_W4A8` — W4A8 k=64 `IMMA.16832.S8.S8` prefill and the rotated LM31 W4A8 B=16 path (default off; the
+    upstream default-on `ada_use_w4a8()` would otherwise flip W4A8 on for every `cols==2048` FP4 prefill on sm_86,
+    which is untested there).
+  - `BASALT_ADA_IMMA_U4_G64` / `BASALT_ADA_IMMA_TWO_GU` — native `IMMA.16864.S4.U4` g=64 MoE prefill (2-term down)
+    and decode with fused H2048/H512 FWHT.
+  - GGML types **48** (LM31_ROT) / **49** (IMMA_U4_G64) auto-detect — only affects packs produced by the new
+    `tools/adabess/` splicers (Hessian-CD BF16→type-48/49, retag helper, LM31 model card); no effect on IQ3/NVFP4
+    packs. `tools/adabess/` is optional and has no runtime effect.
+  - The Ada `fp8_a8` prefill GEMM body is gated to `sm_89+` (compiles to an empty stub on sm_86; Ampere has no FP8
+    tensor cores), matching the named-refusal behavior of the rest of the FP8 paths.
+  - The sub-`sm_90` INT8 prefill GEMM fallback (`i8_gemm_ada.cuh`) is upgraded to a 128x128x64 3-stage
+    bank-conflict-free `IMMA.16832.S8.S8` kernel with 2D L2-friendly rasterization (`BASALT_I8_RASTER`) and a 64-row
+    small-token-tile variant. Bitwise parity (`qwen4exp_dense_i8_test`, `i8_gemm_epilogue_test`, `i8p_head_parity`)
+    and `compute-sanitizer` memcheck pass. It serves INT8 (`dense_i8`) packs only — the Qwen4 NVFP4/IQ3 path is
+    untouched — so it was ported as a tested drop-in rather than held for an ABAB that cannot reach Qwen4. These
+    experimental paths are throughput-untested on sm_86.
+- **v4.2 verification (reference laptop):** v3 hard-task suite **80/85** greedy, 42-task suite **42/42** greedy with
+  grammar, 6-domain 64K PPL mean **3.0765** (IQ3, int8 KV), CPU CTest **197 tests: 196 passed + 1 skipped**, both
+  262K/524K smokes load/chat/tool/graceful-stop with **0.000 GiB** ready-write, and the 9-check `v4_quality` suite
+  (math, code, capital, `tool_weather`, literal `</parameter`, empty optional param, `parallel_tool_calls:false`)
+  passes 9/9. The NVFP4 v4.1-vs-v4.2 alternating ABAB (3 pairs) shows the IQ3/NVFP4 throughput paths unchanged
+  (T1 prefill +1.1%, decode −1.5%, draft acceptance equal — within run variance).
 
 ## v3.0 notes: Windows memory planning and Inkling 2 on 6 GB WDDM
 

@@ -4,9 +4,7 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.10.0` through
 [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.10.0-ada.2`, main `349ca9f79`), ported to
 **NVIDIA Ampere (`sm_86`)** and optimized for low-VRAM and constrained-RAM setups.
 
-## v4.2 (unreleased — `v4.2-dev` draft)
-
-Not yet published: these notes describe the local `v4.2-dev` branch; no archive or tag exists for v4.2.
+## v4.2
 
 - **Peer tile kernels for Ampere/Ada builds (`-DPEER_AMPERE=ON` / `-DPEER_ADA=ON`, default off)** — exact branchless
   non-FTZ `E2M1`, `UE4M3` and FP8 to FP16 conversions, peer tile launches split into `moe_tile_peer.cu` and built for
@@ -21,12 +19,40 @@ Not yet published: these notes describe the local `v4.2-dev` branch; no archive 
 - **`prefill_fp4_test` below `sm_100`** — checks the FP16-activation fallback's own contract (token rows/scales
   bitwise, fp16 references, row-position independence, group-split bitwise equality, zero and edge tokens, f16 token
   quantization); passes on `sm_86`.
+- **Experimental `sm_86` expert-kernel ports (opt-in; default builds unchanged)** — ported and parity-verified the
+  Adabess INT8/INT4 MoE kernels behind opt-in environment gates (each default off): rotated NVINT4 tile decode with
+  FWHT helpers, W4A8 and IMMA-U4-G64 expert prefill+decode and the LM31 W4A8 path, plus GGML pack types 48/49 that
+  only affect packs converted with the new optional `tools/adabess/` splicers. The sub-`sm_90` INT8 prefill GEMM
+  fallback is upgraded to a 128x128x64 three-stage bank-conflict-free IMMA kernel (bitwise parity and `memcheck`
+  verified) that serves INT8 packs and leaves the Qwen4 NVFP4/IQ3 path unchanged; the Ada FP8-A8 prefill GEMM stays
+  gated to `sm_89+`. These experimental paths are throughput-untested on `sm_86` and change no default hot path.
 - **`tools/qwen4_optimize.py`** — validates a Qwen4 pack and context feasibility from the pack's geometry on the local
   GPU/RAM (refusing infeasible contexts with the largest feasible context and a KV suggestion), audits the pack
   read-only, and optionally runs a bounded config sweep against one server at a time, writing the winning
   `basalt_config.json`. Probe results and optimal flags are hardware-specific.
 - **Linux x64** — build-from-source instructions and the `ntfs3` (never FUSE `ntfs-3g`) read note are documented; the
   `0.10.0` line is ready for Linux verification and is not yet live-tested on Linux.
+- **Reference benchmark** — v4.2 does not change the benchmarked Qwen4 NVFP4/IQ3 throughput paths (the NVFP4 prefill
+  conversion is bit-identical and the new expert kernels are opt-in), so the single-machine v4.1 reference table in the
+  README and **[docs/ampere-sm86.md](docs/ampere-sm86.md)** remains current; optimal flags and throughput depend on
+  GPU, VRAM, CPU, system RAM and workload. Binary hashes are listed below; the archive SHA-256 is published beside the
+  release archive.
+
+## Verified binaries (v4.2)
+
+- `cuobjdump --list-elf`: `basalt.exe` **179/179 `sm_86`** (0 other), `basalt-vision.exe` 2/2 `sm_86`,
+  `basalt-device.exe` 1/1 `sm_86`; `basalt-bench.exe` host-only.
+- `strings -a` across all four executables: 0 builder/local path strings; no data written to model packs.
+- Static CUDA runtime and static MSVC CRT (PE imports only `ADVAPI32.dll`, `KERNEL32.dll`, `dxgi.dll` for the engine).
+- SHA-256:
+  - `basalt.exe` `9fcc6bc60d222fdf2dafa4769888f0eda8902d95a1b09fdaa8d31e0663662074`
+  - `basalt-vision.exe` `68e608433542f9133586bfb336ba3b71bc3bf7a2c34849ff1a9506c5e6986caf`
+  - `basalt-bench.exe` `38e708d82504172d31838cd7e3879ac638e249e8bb00f03f04dad758c80268d0`
+  - `basalt-device.exe` `daf5e0ad1f3f6e18d3b8e0cc40b6242086e983e19db3f0f11da280ed1007efa5`
+
+## Archive SHA-256 (v4.2)
+
+- `basaltere-v4.2-win64-sm86.zip`: `ec908df4b1a17432d69f967f4233a12fa3fb5fc1ffe001e864a6f08db13bb300`
 
 ## v4.1
 
@@ -199,16 +225,17 @@ Reference benchmarks, PPL/task results and context ceilings for the v2.1 baselin
 
 ## Runtime requirements (exact PE imports)
 
-- `basalt.exe` links the CUDA runtime **statically** and imports only `KERNEL32.dll`, `ADVAPI32.dll`, `dxgi.dll`, the
-  MSVC runtime (`MSVCP140.dll`, `MSVCP140_ATOMIC_WAIT.dll`, `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`) and the Universal
-  CRT (`api-ms-win-crt-*.dll`). `basalt-vision.exe`, `basalt-device.exe` and `basalt-bench.exe` import the same set
-  without `dxgi.dll`.
+- `basalt.exe` links the CUDA runtime and the MSVC C++ runtime **statically** — the import table holds no
+  `cudart`/`cublas`/`MSVCP140`/`VCRUNTIME140`/`api-ms-win-crt-*` DLLs — and imports only `KERNEL32.dll`,
+  `ADVAPI32.dll` and `dxgi.dll`. `basalt-vision.exe` and `basalt-device.exe` import only `KERNEL32.dll`;
+  `basalt-bench.exe` imports `KERNEL32.dll` and `ADVAPI32.dll` (no `dxgi.dll`).
 - At run time the engine loads `nvcuda.dll` (**NVIDIA driver**, R580+ / CUDA 13) and cuBLAS (`cublas64_13.dll`,
   `cublasLt64_13.dll` from the **CUDA 13 runtime**, beside the executable or on `PATH`); `basalt doctor` names what is
   missing.
-- Needs: Windows 10 1903+ / Windows 11 x64, a CUDA 13 driver, the CUDA 13 cuBLAS DLLs on `PATH`, the **Visual C++
-  2015–2022 x64 Redistributable**, and a Python 3.12+ environment from `requirements.txt` (`python -m venv .venv`, then
-  `.venv\Scripts\pip install -r requirements.txt`). Video input optionally uses FFmpeg's `avformat-*.dll` (not shipped).
+- Needs: Windows 10 1903+ / Windows 11 x64, a CUDA 13 driver, the CUDA 13 cuBLAS DLLs on `PATH`, and a Python 3.12+
+  environment from `requirements.txt` (`python -m venv .venv`, then `.venv\Scripts\pip install -r requirements.txt`).
+  No Visual C++ redistributable is required — the MSVC CRT is linked statically. Video input optionally uses FFmpeg's
+  `avformat-*.dll` (not shipped).
 
 Run: `bin\basalt.exe serve --config basalt_config.json` — web UI `http://127.0.0.1:8080`, API under `/v1`.
 
