@@ -79,6 +79,7 @@ int main(int argc, char** argv) {
         fmt[0] = {12, 13}; fmt[1] = {23, 13}; fmt[2] = {12, 14}; fmt[3] = {13, 14}; fmt[4] = {14, 14}; fmt[5] = {8, 8};
         fmt[6] = {23, 12}; fmt[7] = {12, 12}; fmt[8] = {14, 12}; fmt[9] = {13, 12}; fmt[10] = {13, 13};
         fmt[11] = {20, 12}; fmt[12] = {20, 13}; fmt[13] = {21, 12}; fmt[14] = {21, 13}; fmt[15] = {22, 12}; fmt[16] = {22, 13};
+        fmt[17] = {18, 23};   // IQ3_XXS gate/up with IQ4_XS down (Bartowski's IQ3_XXS+IQ4_XS packs)
         for (int i = 0; i < (int) fmt.size() && fmt[i].first >= 0; ++i) {
             auto_layers.push_back(i);
             const auto [gt, dt] = fmt[i];
