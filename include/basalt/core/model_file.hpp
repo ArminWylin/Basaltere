@@ -169,6 +169,8 @@ struct Hc8Copy {
 void hc8_set_table(std::map<std::string, Hc8Copy> table);
 /// The loaded copy of `name` when its shape is rows x cols, else nullptr.
 const Hc8Copy* hc8_find(const std::string& name, int rows, int cols);
+/// Every loaded copy, by name.
+const std::map<std::string, Hc8Copy>& hc8_all();
 
 /// Reads a table from a range (the `hc8` section of a .basalt).
 bool hc8_read(const FileRange& r, std::map<std::string, Hc8Copy>& out, std::string& err);
@@ -189,5 +191,14 @@ const HcFp8Copy* hc_fp8_find(const std::string& name, int rows, int cols);
 bool hc_fp8_loaded();
 /// Every copy, by name.
 const std::map<std::string, HcFp8Copy>& hc_fp8_all();
+
+/// One more copy in the table (a matrix decoded from another form).
+void hc8_add(const Hc8Copy& copy);
+/// A build with no FP8 tensor core (sm_86): `mf`'s hc_fp8 rows decoded into the hc8 table this arch reads.  Called by
+/// hc_fp8_read, which then leaves its own table empty so every caller takes the int8 route.  True and untouched on a
+/// build with FP8, and on a pack without the section.
+bool hc_fp8_to_hc8_table(const ModelFile& mf, std::string& err);
+/// Whether that ran: the table holds copies this build decoded, so nothing else may place them.
+bool hc8_synthesized();
 
 }  // namespace basalt::core

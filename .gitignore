@@ -1,5 +1,7 @@
 build*/
 /bin/
+/dist/
+/profiles/
 pack/
 logs/
 *.log
@@ -12,6 +14,13 @@ __pycache__/
 /models/
 /packs/
 /mtp/
+*.bak
+*.exe
+*.dll
+*.basalt
+*.gguf
+*.bat
+/basalt_config*.json
 /.ccache/
 /data/profiles/qwen4exp-dq6k.prof
 .DS_Store

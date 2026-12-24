@@ -59,6 +59,9 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
     src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_t_m0.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_t_m1.cu
+    src/kernels/cuda/moe_tile_peer.cu
     src/models/qwen4exp/kernels/dec_moe_vram.cu
     src/models/qwen4exp/kernels/pk_moe.cu
     src/prefill/moe_mmq.cu
@@ -136,8 +139,9 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
                         src/kernels/cuda/tp_head.cu
                         src/ngram/ple_reader.cpp)
-# Tensor-core tiles and GQA's packed E2M1 KV conversion require architecture-specific instructions.
-add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu
+# Tensor-core tiles and GQA's packed E2M1 KV conversion require architecture-specific instructions;
+# moe_tile_peer.cu is the peer-tier expert tile (a second Ampere card).
+add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/moe_tile_peer.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu
   src/kernels/cuda/gqa_attn.cu)
 set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -205,6 +209,7 @@ if(BASALT_PEER_ARCH_FLAGS)
   set_property(SOURCE
       src/models/qwen4exp/kernels/q5k_head.cu
       src/models/qwen4exp/kernels/q80_vhead.cu
+      src/models/qwen4exp/kernels/q80_proxy.cu
       src/models/qwen4exp/kernels/cvec.cu
       src/kernels/cuda/native_mmvq.cu
       src/kernels/cuda/native_mmvq_mx.cu

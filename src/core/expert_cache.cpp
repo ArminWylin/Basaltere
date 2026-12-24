@@ -346,7 +346,7 @@ int64_t ExpertCache::elastic_bytes() const {
 }
 
 bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes,
-                       std::string& err, void* zero_stream) {
+                       std::string& err, void* zero_stream, bool card_free) {
     close();
     if (n_slots <= 0) {
         err = "ExpertCache: n_slots must be positive";
@@ -366,7 +366,9 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     // `device_slot()` walks off the end. So the free-VRAM figure is read and compared BEFORE the allocation,
     // and the two numbers are named in the refusal.
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
+    const cudaError_t ge = card_free ? basalt::core::gpu_mem_info_after_reserve_card(0, &free_b, &total_b)
+                                     : basalt::core::gpu_mem_info(&free_b, &total_b);
+    if (ge == cudaSuccess) {
         if ((uint64_t) free_b < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
@@ -421,7 +423,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 }
 
 bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert,
-                             std::string& err, void* zero_stream) {
+                             std::string& err, void* zero_stream, bool card_free) {
     if (slot_bytes.empty()) { err = "ExpertCache: no slots"; return false; }
     int64_t mx = 0;
     std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
@@ -433,7 +435,7 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     // one allocation of the summed size and kReadPast more, through the uniform path's checks: n "slots" of 1 byte. open()
     // zeroes all of it: a kernel's last loads read past a blob into the next slot (or past the last one) and multiply what
     // they find by zero activations, so an empty slot must hold finite values
-    if (!open((int64_t) (off.back() + kReadPast), n_layers, n_expert, 1, err, zero_stream)) return false;
+    if (!open((int64_t) (off.back() + kReadPast), n_layers, n_expert, 1, err, zero_stream, card_free)) return false;
     slots_ = (int64_t) slot_bytes.size();
     live_slots_ = slots_;
     blob_ = mx;

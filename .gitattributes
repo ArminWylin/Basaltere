@@ -8,3 +8,7 @@ data/flags.toml text eol=lf
 # shell scripts are read by bash and the allowlists are read line by line, so they stay LF on every checkout
 *.sh text eol=lf
 tools/*.allow text eol=lf
+# the console page tests run the web JS in node with a line regex that expects LF
+serve/web/*.js text eol=lf
+serve/web/*.css text eol=lf
+serve/web/*.html text eol=lf
