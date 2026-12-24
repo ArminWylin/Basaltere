@@ -5,18 +5,15 @@
 //   - FP4: the same A4 roundings (token scale amax / (6 * 448), UE4M3 per 16, E2M1 codes) in double: gate/up RMS 1e-5,
 //     down RMS 1e-4; and an output that does not depend on the token's tile or neighbours (bitwise).  The unrounded
 //     activations in double: layer output RMS 0.2 (the W4A4 rounding error itself).  The MMQ output: RMS 0.2.
-//   - MMQ: `same`, double-precision math on MMQ's own int8 roundings (gate/up RMS 1e-5, worst row 1e-4; after the down
-//     product RMS 2e-4, worst row 1e-2); `double` on the unrounded activations (RMS 2.5e-2); the FP16 fallback it
-//     replaced (RMS 2e-2).  The per-expert gather and the grouped gather give bitwise equal outputs; a zero token stays 0.
+//   - MMQ: the same roundings in double (gate/up RMS 1e-5, worst row 1e-4; after the down product RMS 2e-4, worst row
+//     1e-2).  The per-expert and grouped gathers are bitwise equal; a zero token stays 0.
 // The production gate/up reads each row's token from token planes (fp4::quantize_tokens) and leaves the tail-scaled
 // SwiGLU from its epilogue: the planes must hold the bytes quantize() puts in the tiles, H the bits of the plain
 // product followed by mmq::swiglu (and the A4 reference in double to RMS 1e-5).  The group path (`fp4::run_group`, what
 // expert_fp4.cpp runs) with H holding only a run's rows must equal the absolute-row sequence of the plain kernels bitwise,
-// and so must every split of a group into runs (a row cap from one expert to none), on two routings with hot experts,
-// with nothing written past the run's rows.  Edge activations: zero sub-blocks
-// next to non-zero ones, tokens scaled by 1e-30 and 1e30, one huge sub-block in a tiny token: finite, zero stays zero,
-// and the gate/up product follows the A4 reference.  Then a microbench line (--no-bench skips it).  Exit 77 without a
-// CUDA device.
+// and so must every split of a group into runs (a row cap from one expert to none), with nothing past the run's rows.  Edge activations: zero sub-blocks
+// next to non-zero ones, tokens scaled by 1e-30 and 1e30: finite, zero stays zero, gate/up follows the A4 reference.
+// Then a microbench line (--no-bench skips it).  Exit 77 without a CUDA device.
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
@@ -24,6 +21,9 @@
 #include "basalt/kernels/bf16_bits.hpp"
 
 #include <cuda_runtime.h>
+#if BASALT_CUDA_CC < 100
+#include "prefill_fp4_fallback_ref.hpp"   // sm_86/sm_89: the FP16-activation fallback's own parity checks
+#endif
 
 #include <algorithm>
 #include <array>
@@ -914,6 +914,9 @@ int parity(cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if BASALT_CUDA_CC < 100
+    return fp4_fallback::run(argc, argv);
+#else
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
     bool do_bench = true;
@@ -936,4 +939,5 @@ int main(int argc, char** argv) {
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "prefill_mmq_nvfp4_test: %s\n", ex.what()); return 1;
     }
+#endif
 }

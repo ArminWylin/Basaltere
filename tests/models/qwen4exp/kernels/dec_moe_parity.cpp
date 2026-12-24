@@ -73,8 +73,8 @@ int main(int argc, char** argv) {
     if (a3b_mx8) { fmt[0] = {46, 46}; auto_layers.push_back(0); layers.clear(); }
     if (a3b_gsq) {   // representative GSQ-RCO i-quant down pairs at Qwen4-35B-A3B geometry
         fmt[0] = {18, 18}; fmt[1] = {16, 17}; fmt[2] = {21, 21}; fmt[3] = {22, 22}; fmt[4] = {19, 16};
-        fmt[5] = {29, 21};
-        auto_layers = {0, 1, 2, 3, 4, 5}; stress_n = 0;
+        fmt[5] = {29, 21}; fmt[6] = {21, 23};   // the IQ3 pack's (IQ3_S gu, IQ4_XS down) tail pair
+        auto_layers = {0, 1, 2, 3, 4, 5, 6}; stress_n = 0;
     } else if (a3b_kq) {   // K-quant and mixed IQ pairs at Qwen4-35B-A3B geometry
         fmt[0] = {12, 13}; fmt[1] = {23, 13}; fmt[2] = {12, 14}; fmt[3] = {13, 14}; fmt[4] = {14, 14}; fmt[5] = {8, 8};
         fmt[6] = {23, 12}; fmt[7] = {12, 12}; fmt[8] = {14, 12}; fmt[9] = {13, 12}; fmt[10] = {13, 13};
