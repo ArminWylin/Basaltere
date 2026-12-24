@@ -121,7 +121,12 @@ struct PrefillFusedRefusalTest {
                 const Path paths[] = {
                     {"fused int8", [](Prefill::Run::Chunk::Experts& x) { return x.fused(); }},
                     {"flat NVFP4", [](Prefill::Run::Chunk::Experts& x) { return x.fp4_fused(); }},
+#if BASALT_CUDA_CC >= 89
+                    // MXFP8's prefill kernels need sm_89 block-scaled MMA (sm_120 for the prompt product): below that
+                    // the path refuses before any blob table (moe_mxfp8's < 89 stubs exit), so it has no stale-slot
+                    // branch to reach here
                     {"MXFP8", [](Prefill::Run::Chunk::Experts& x) { return x.mx8_flat(); }},
+#endif
                 };
                 for (const Path& path : paths) {
                     err.clear();
