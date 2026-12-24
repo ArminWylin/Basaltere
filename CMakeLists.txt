@@ -101,6 +101,13 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>)
   # nvcc takes host-compiler options through -Xcompiler, and this reaches every CUDA target.
   string(APPEND CMAKE_CUDA_FLAGS " -Xcompiler=/Zc:__cplusplus")
+  # The host pass records a translation unit's absolute path wherever __FILE__ is expanded (CUDA_CHECK in
+  # src/prefill/mmq), so a released binary would carry the builder's directory tree in .rdata. /d1trimfile strips that
+  # prefix, leaving only the path below the source root. It is the one option here that exists for privacy, not for
+  # correctness.
+  file(TO_NATIVE_PATH "${CMAKE_CURRENT_SOURCE_DIR}" _basalt_trim_root)
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/d1trimfile:${_basalt_trim_root}>")
+  string(APPEND CMAKE_CUDA_FLAGS " -Xcompiler=/d1trimfile:${_basalt_trim_root}")
 endif()
 # CCCL in CUDA 13.2 and later rejects cl.exe's traditional preprocessor (C1189); nvcc's default Windows host is cl.exe.
 if(WIN32)

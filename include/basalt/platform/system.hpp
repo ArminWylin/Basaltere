@@ -90,6 +90,12 @@ void set_stdio_binary();
 /// pipe or a file.
 bool stderr_is_terminal();
 
+/// Turns on ANSI escape processing for this console's standard output and standard error where the platform leaves it
+/// off (a Windows `cmd.exe` console prints the ESC byte as `←` until ENABLE_VIRTUAL_TERMINAL_PROCESSING is set).  A
+/// no-op off a console and on platforms whose terminals already speak ANSI; best effort, nothing fails when the console
+/// refuses.  `basalt serve` calls it before replacing itself with the Python server, which inherits the same console.
+void enable_console_vt();
+
 /// Where the OS keeps its memory accounting as text files, for the readers that parse them: the system's
 /// `meminfo`, this process's cgroup membership and the cgroup mount. Empty where there is no such file, and the OS
 /// call (`available_memory`) is the reading.

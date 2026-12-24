@@ -21,6 +21,12 @@ if(BASALT_MODELS STREQUAL "all")
 endif()
 
 list(REMOVE_DUPLICATES BASALT_MODELS)
+# deepseek41's attention index uses thread-block clusters (sm_90+): a build for an older card leaves it out with a
+# note instead of failing on its sources (a plain `cmake -DCMAKE_CUDA_ARCHITECTURES=86` build still succeeds).
+if(BASALT_CUDA_CC AND BASALT_CUDA_CC LESS 90 AND "deepseek41" IN_LIST BASALT_MODELS)
+  list(REMOVE_ITEM BASALT_MODELS deepseek41)
+  message(STATUS "basalt: deepseek41 needs sm_90+, left out of this sm_${BASALT_CUDA_CC} build")
+endif()
 foreach(_m IN LISTS BASALT_MODELS)
   if(NOT _m IN_LIST BASALT_BUILTIN_MODELS)
     message(FATAL_ERROR "BASALT_MODELS names '${_m}', which is not a Basalt model. Valid: all, ${_basalt_valid}")

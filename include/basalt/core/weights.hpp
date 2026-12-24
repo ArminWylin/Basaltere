@@ -157,6 +157,10 @@ public:
     /// scales [ne1] at `scales` (WeightRef::fp8_scales), both on the table's device; both null: a row this device does
     /// not hold (resident false).  False when the row exists.
     bool add_fp8(const std::string& name, int64_t ne0, int64_t ne1, const void* codes, const void* scales);
+    /// A matrix the pack holds only as E4M3 rows, on a build with no FP8 tensor core: `data` is the 8-bit copy's key
+    /// (the device codes pointer hc8_lookup answers for).  The row reads as a resident BF16 matrix whose bytes are the
+    /// copy: Gemm::bf16_w widens it (hc8_view).  False when the row is already in the table.
+    bool add_hc8(const std::string& name, int64_t ne0, int64_t ne1, const void* key);
     /// Attach a row's int8 form (WeightRef::i8).  False when there is no such row.
     bool set_i8(const std::string& name, const void* codes, const void* scales);
     /// Serve a row from a native matrix (WeightRef::native_data) of another form. False when there is no such row or it
