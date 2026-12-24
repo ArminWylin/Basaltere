@@ -25,7 +25,7 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
         tg = false;
         switch (L.gu_type * 100 + L.up_type) {
 #define MIX_OK(TG, TU) case TG * 100 + TU: tg = true; break;
-            GU_MIX(MIX_OK)
+            GU2_MIX(MIX_OK)
 #undef MIX_OK
             default: break;
         }
@@ -67,7 +67,7 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     if (L.up_type != L.gu_type) {
         switch (L.gu_type * 100 + L.up_type) {
 #define GLUE_MIX(TG, TU) case TG * 100 + TU: go(dm_glue_gu_kernel<TG, TU>, dm_glue_blocks<TG, TU>()); break;
-            GU_MIX(GLUE_MIX)
+            GU2_MIX(GLUE_MIX)
 #undef GLUE_MIX
             default: basalt::log::error("basalt", "dec_moe_glue: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
         }
@@ -254,7 +254,8 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 #undef DM_MIX_OK
             default: break;
         }
-        return mix && n_ff == 640 && n_embd == 2560 && !iq_old_kernels() && !native_grouped_v1();
+        return mix && ((n_ff == 640 && n_embd == 2560) || (n_ff == 512 && n_embd == 2048)) &&
+               !iq_old_kernels() && !native_grouped_v1();
     }
     bool gu = false, d = false;
     switch (gu_type) {

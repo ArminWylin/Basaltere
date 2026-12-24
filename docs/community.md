@@ -1,18 +1,33 @@
 # Community runs
 
-[basaltllm.com/community](https://basaltllm.com/community/) lists benchmark runs submitted by users, all taken with the same preset so the rows compare. Each run is one file, `docs/community/runs/<model>/<id>.json`, and the preset all of them share is `docs/community/preset.json`. When a run lands on `main`, an action copies the files into the table the page reads, so a merged run shows up within minutes.
+[Basalt-Ada's community runs](community/runs/) use the [same preset](community/preset.json).
+Each run is one file under `docs/community/runs/<model>/<id>.json`.
+The [upstream table](https://basaltllm.com/community/) is maintained separately.
 
 ## Add your run
 
-1. Stop any running Basalt server to free the GPUs, then run `basalt-bench --community --model PACK --submitter NAME`. The bench starts the engine once per measurement, shows load progress on stderr, writes its row under `docs/community/runs/` and prints it. GPU 0 runs alone by default. For more cards, list the main card first and give a mode, for example `--gpu 0,1 --gpu-mode peer` or `--gpu 0,1 --gpu-mode split --gpu-share 3,1`. The row records power and sampled clocks for each card the engine identifies, including peers. See [GPUs](configuration/gpus.md) for the modes and shares each model supports.
-2. `--submitter NAME` is required: the name you want shown (one name with no spaces, up to 40 characters; it is not verified). `notes` (up to 200 characters) is optional and added by hand.
-3. Review the new file under `docs/community/runs/`, commit it and open a pull request. The file name is the run's id (see below): if you already have a run of the same setup, the bench overwrites that file, keeps its `notes` and says so; check the notes still apply. `--community-dir DIR` writes under another community folder (the one holding `runs/`). If the bench could not write the file, it prints the row and says where to save it.
+1. Free the GPUs and stop any running Basalt server. Replace `PACK` with the path to your model
+   and `NAME` with your public handle (one word, up to 40 characters). From the repository root, run
+   `basalt-bench --community --model PACK --submitter NAME --community-dir docs/community`.
+   The bench starts its own engine, prints the row and saves it under `docs/community/runs/`.
+   Without `--community-dir`, it looks for the checkout used to build the binary. If that directory
+   is missing, as it often is with a release binary, the bench prints the row without saving it.
+2. Use an `sm_89` main GPU as described in the [requirements](../README.md#requirements).
+   To select a single card, append `--gpu 0` for card 0. For a supported peer setup, list the main
+   card first. For example, append `--gpu 1,0 --gpu-mode peer` for card 1 as the main GPU and
+   card 0 as its peer. Use the device indices visible to CUDA.
+   The optional `-DPEER_AMPERE=ON` build flag enables supported older cards as expert-tier peers only.
+3. Review the generated file. For example, [Mistral 5 Nano runs](community/runs/mistral-5-nano/)
+   use the model name `Mistral-5-Nano`. You may add a `notes` field (up to 200 characters).
+   If you repeat a setup, the bench updates the same file and preserves its notes.
+   To write elsewhere, replace `docs/community` with the directory containing `runs/`.
+4. Run `python3 tools/check_benchmarks.py docs/community` from the repository root.
+   Submit only the generated row in a [community benchmark pull request](../.github/PULL_REQUEST_TEMPLATE.md).
 
-### From a release archive
-
-Release archives omit `docs/community/` and `tools/check_benchmarks.py`. Clone the repository at your release tag and pass `--community-dir CLONE/docs/community` to `basalt-bench --community`. Run the checker and commit the row from that clone, then open a pull request from your fork. The archive alone cannot submit a run.
-
-The row records `engine_version` (the Basalt executable version, such as `0.7.0`, alongside the commit hash), `model` (`Qwen3.8-Flash-Next`, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, `Qwen4-35B-A3B`, `DeepSeek-V4.1-Flash`, `Hy4-flash`, `Inkling-2-Mini`, `ERNIE-5.5-Flash`, `Gemma-4-26B-A4B`, `Gemma-4-31B` or `Gemma-4-12B`, the name the model's adapter reports for the pack's architecture, not its file name), `quant`, the pack's weight format as the engine reads it - the UD packs, which mix their expert block types, are recorded under the UD tag in their name, e.g. `IQ2_XS` - and `kv`, the KV cache format the run used: the preset passes `--kv int8` to Flash-Next, the 27B, Qwen4-35B-A3B and Inkling 2 Mini and `--kv fp8` to DeepSeek and ERNIE-5.5-Flash, and a model that takes neither runs its own format (Hy4-flash and Gemma 4 run their default, `fp16`). Rows of different models are not comparable.
+The row records the executable version and commit, the model name reported by the engine,
+the weight format (`quant`) and the KV cache format (`kv`). The bench chooses `int8` when the
+model supports it, otherwise the model's community KV format if available, or its default.
+Compare rows for the same model.
 
 You need enough free RAM that no expert is read from the SSD; the bench checks this and refuses to print a row otherwise. The 27B has no experts: the bench instead refuses a row if any of its weights sit in host RAM; its token embedding, which the engine keeps in page-locked RAM by design, and the `--vision dynamic` encoder, which waits in RAM and loads per request, do not count.
 
@@ -31,16 +46,8 @@ Optional fields, recorded by `--community` from the same three decode requests (
 - `accept_conv_pct`, `accept_struct_pct`, `accept_prose_pct`: draft tokens the model accepted over draft tokens it offered, in percent, and `draft_len_conv`, `draft_len_struct`, `draft_len_prose`: the mean number of draft tokens offered per decode window. Both are left out for a fixture the model did not draft in.
 - `engine_args`: the arguments the preset passed the engine, without the model path (at most 300 characters).
 
-The bench writes the file in the house format. After a hand edit, run `python3 tools/check_benchmarks.py --fix docs/community`; it rewrites the files in the house format and validates the folder. CI runs the same checker without `--fix` and fails on any other format. A benchmark-only pull request skips the full build.
+After editing the notes, run `python3 tools/check_benchmarks.py --fix docs/community` to format and validate the rows. Check the diff before committing.
 
-## One file per setup
+One run per setup: the checker refuses two files whose rows have the same submitter (ASCII letters compared without case), model, quant, every GPU (name, VRAM, power limit, in that order), CPU, RAM size and system. A field one of the two rows lacks counts as matching, so rows from before a field existed still match. The KV format is not compared. To change a run, change its file (`--community` overwrites it itself); do not add another.
 
-The checker compares the submitter (ASCII case-insensitive), model, quant, CPU, RAM size, system, every GPU in order (name, VRAM and power limit), and the GPU mode and share ratio in `engine_args`. A missing hardware field matches either value. An omitted mode or share matches only another omission. GPU ordinals, context length and KV format do not affect the id.
-
-The same cards can have separate runs for different modes or proportions. The planner, bench and checker reduce `--gpu-share` to the smallest whole numbers in card order. For example, `3,1`, `6,2`, `0.75,0.25` and `+3e0,1e0` all use `3,1` for planning and in the id. Reversing the split to `1,3` gives a different file.
-
-The folder is the model's name in ASCII lower case. The id is the first 12 hex digits of the SHA-256 of the compact JSON array `[submitter, model, quant, cpu, ram_gib, os, [[gpu name, vram_gib, power_w], ...]]`, with the submitter in ASCII lower case, whole numbers and `""` for a missing CPU. If either GPU flag is present, append two strings to the outer array in order, mode then shares, using `""` for an omitted flag. See `row_id` in `tools/check_benchmarks.py`.
-
-Keep existing files at their original paths, including files whose id omits the GPU mode and shares. The bench updates a matching setup in place and keeps its notes. It records the latest arguments, except that a file named with unreduced weights keeps their original spelling in `--gpu-share` so its id still matches. A run with no recorded mode stays separate from a run with an explicit mode.
-
-If several filenames match the same setup, the bench reports the conflicting paths and leaves the files untouched. Keep one file for that setup before rerunning the bench.
+The file's place says which run it is. The folder is the model's name in ASCII lower case (`qwen3.8-flash-next`) and the file name is the run's id, the first 12 hex digits of the SHA-256 of the setup above taken as exact values: the submitter in lower case, model, quant, CPU, RAM size, system and every GPU's name, VRAM and power limit. The text hashed is the compact JSON array `[submitter, model, quant, cpu, ram_gib, os, [[gpu name, vram_gib, power_w], ...]]` with the numbers as whole numbers and a missing CPU as `""`; `row_id` in `tools/check_benchmarks.py` spells it out and `basalt-bench` computes the same id. The same submitter and setup always give the same file, so a new run overwrites your own, and no file name holds a user name. The checker refuses a file whose name or folder does not match its content.

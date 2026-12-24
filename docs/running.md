@@ -201,6 +201,9 @@ The engine's own figures, which the server asks for with `STATS` once the engine
 
 - `/metrics` `experts_map`: `total` experts, and for each sampled one `tier` (0 VRAM, 1 peer card, 2 RAM, 3 file),
   `routed` (decode lookups a second, 0 once nothing runs) and `recent` (its lookups, fading by 0.85 a second).
+- Busy `/slots` rows and `live.queue` entries in `/metrics` and `/api/state/stream` identify generation requests by
+  `request_id` (the response's `X-Request-Id`) and `request_state` (`queued`, `prompt`, `thinking` or `answering`).
+  `/status` shows the newest running request. Use its ID for [Answer Now](configuration/sampling.md#answer-now).
 - `/slots` per slot: `started` (epoch seconds), `path` (the endpoint) and `prompt_ms` (the read time) of the running request;
   for its current or last request `accept_pos` (drafts accepted over offered by draft position) and `accept_hist` (tokens per
   decode window, a sample a second over 60 s); for a model with routed experts `hit`: its windows' lookups split `vram`, `peer`
@@ -295,6 +298,11 @@ For example, `--idle-sleep 300 --idle-unload 600` tries to sleep at five minutes
 and unloads at ten minutes of uninterrupted inactivity, even if sleep succeeded.
 A RAM refusal leaves the unload timer running. After unload, the next request
 reloads the pack from storage. In-memory conversations can be lost.
+
+If the server warns that the model stays awake, add the reported GPU state size to the 8 GiB reserve
+to see how much free RAM sleep needs. On an SSD, a model such as Qwen4 running with `--ple-io ram`
+can free space for sleep by switching to `--ple-io direct` (the default). Reading the n-gram table
+from the SSD can slow decode.
 
 With several models, [`--model-cache-mib`](configuration/models.md#parking-models-in-ram) keeps a model the router switches away from asleep in RAM in the same way, so its next turn wakes it instead of loading it.
 
@@ -435,6 +443,10 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
 default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
+
+With Qwen4 and Flash-Next, `dynamic` warms up the encoder at startup, then releases its pinned host weights.
+The first image or video reloads those weights from the model file and keeps them in RAM for subsequent images.
+Keep the model file available and unchanged while the engine runs.
 
 `dynamic` borrows the cache's last slots per image and refills them afterwards, so the cache is identical after. On a
 layer split (`gpu-mode split`) it lends the main card's slots and the later cards keep their own caches; the picture's rows

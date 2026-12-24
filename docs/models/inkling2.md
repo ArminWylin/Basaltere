@@ -46,11 +46,10 @@ the text model.
 
 ## Memory
 
-All experts spilled from the main card need page-locked physical RAM at load.
-There is no file-backed fallback for that allocation. The GPU plan checks the
-spill against available RAM when known. CUDA may still refuse a smaller allocation
-because the driver limits pinned pages. Increasing a page file adds commit capacity
-but does not increase physical RAM. Freeing VRAM can reduce the spill.
+The main card's spilled experts need physical RAM at load. The GPU plan checks
+available RAM when known. On Ada the loader tries to pin the CPU expert arena
+and uses pageable RAM if pinning fails. There is no file-backed fallback.
+Freeing VRAM can reduce the spill.
 
 - **One card.** The main card holds the weights: 1.10 GiB dense, 14.71 GiB experts, the drafter 0.48 GiB. The token
   embedding (0.86 GiB) stays in page-locked RAM and the card gathers its rows. Two cards: [peer or split](#two-cards).
@@ -70,7 +69,7 @@ but does not increase physical RAM. Freeing VRAM can reduce the spill.
   moves more fixed experts to RAM, retaining the requested context and elastic copies. Exhausted retries, a CUDA
   error or a cleanup failure refuse startup. Explicit expert caps and multi-card placement do not retry.
 - **Experts in RAM when the context needs the room:** when the asked context does not fit beside every expert, the least
-  routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into page-locked RAM, just enough,
+  routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into host RAM, just enough,
   and decode computes them on the CPU. After routing, a visit with RAM experts publishes its choices and the input rows
   those experts need to mapped memory, then rings the CPU coordinator. The CPU pool (`--pool-workers`) runs those pairs
   while the card runs the rest. The card takes the CPU's rows only when the completion ticket matches the visit. Visits
@@ -136,6 +135,20 @@ but does not increase physical RAM. Freeing VRAM can reduce the spill.
   engine with every expert on the card gives nothing back before the driver moves it. No `--vram-elastic` (Flash-Next's
   segmented cache) is needed or accepted. At `--max-context 1048576 --kv fp8` on an RTX 5090 with images on the card holds
   28.4 GB awake and 20 MiB asleep; the wake takes about 2 s and every token after it equals the one before.
+
+## Experimental ZHA on Ada
+
+Use `--kv zha --max-running 1 --spec 0` on a single GPU. This mode is opt-in. It disables
+automatic drafting and rejects an explicit drafting window or multiple slots. Choose a context
+that fits host RAM. For example, start with
+`basalt serve PACK --kv zha --max-context 65536 --max-running 1 --spec 0`.
+
+Global attention keeps its INT8 keys and values in mapped, pinned host RAM. The GPU keeps the
+sliding windows, a recent ring, and summaries of older chunks. Host storage for eight global visits
+is 18 KiB per token (1,152 MiB at 64K, 4.5 GiB at 256K), allocated at startup for the full
+configured context. Budget separately for the experts in RAM.
+The tradeoff is PCIe traffic and [approximate attention](../precision/inkling2.md#experimental-zha).
+A VRAM saving does not guarantee faster generation.
 
 ## Two cards
 

@@ -144,6 +144,10 @@ private:
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l, int rows);
     size_t staging_bytes() const { return 2 * (size_t) stage_n_ * m_.stage_slot() + 4096; }
+    void iq_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    bool selective_ = false;   // native text layers, without peer homes
+    uint8_t* file_buf_ = nullptr;   // pinned [2][stage_n_] for the settled tier's SSD reader
+    int64_t used_ = 0, transfers_ = 0, file_count_ = 0;
     cudaError_t alloc_all();
     void free_all();
     uint64_t work_bytes(int R) const;

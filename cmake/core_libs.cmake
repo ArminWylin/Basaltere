@@ -102,6 +102,7 @@ endif()
 # kernels link `artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
 # reference is the whole point - a kernel checked against another copy of itself proves nothing.
 add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
+    src/kernels/cuda/zha.cu
                         src/kernels/cuda/expert_plan.cu
                         src/kernels/cuda/sampler.cu
                         src/kernels/cuda/logprobs.cu
@@ -230,6 +231,11 @@ if(BASALT_MODEL_QWEN4EXP)
 include(src/models/qwen4exp/qwen4exp.cmake)
 endif()
 if(BUILD_TESTING)
+  add_executable(zha_test tests/kernels/zha_test.cpp)
+  target_include_directories(zha_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(zha_test PRIVATE kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME zha_test COMMAND zha_test)
+  set_tests_properties(zha_test PROPERTIES SKIP_RETURN_CODE 77)
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(file_expert_source_test tests/core/file_expert_source_test.cpp)
   target_link_libraries(file_expert_source_test PRIVATE model_qwen4exp_engine)
@@ -279,6 +285,11 @@ if(BUILD_TESTING)
   add_executable(layout_check_test tests/core/layout_check_test.cpp)
   target_link_libraries(layout_check_test PRIVATE model_qwen4exp_engine core)
   basalt_cpu_test(NAME layout_check_test COMMAND layout_check_test)
+  # the WDDM eviction backing of a device allocation given back to the commit (a no-op off Windows)
+  add_executable(platform_vram_backing_test src/platform/vram_backing_test.cpp)
+  target_link_libraries(platform_vram_backing_test PRIVATE core ${_gpu_runtime_target})
+  basalt_embed_manifest(platform_vram_backing_test)
+  basalt_gpu_test(NAME platform_vram_backing_test COMMAND platform_vram_backing_test)
   # the expert layout text: real models' layouts and the refusals
   add_executable(expert_layout_test tests/core/expert_layout_test.cpp)
   target_link_libraries(expert_layout_test PRIVATE model_qwen4exp_engine)

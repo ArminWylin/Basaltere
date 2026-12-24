@@ -586,6 +586,10 @@ target_include_directories(ple_reader_test PRIVATE ${_gpu_include_directories})
 target_link_libraries(ple_reader_test PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
 basalt_embed_manifest(ple_reader_test)
 basalt_gpu_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
+add_executable(ple_q4_parity tests/kernels/ple_q4_parity.cpp)
+target_include_directories(ple_q4_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(ple_q4_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
+basalt_cpu_test(NAME ple_q4_parity COMMAND ple_q4_parity)
 endif()
 
 # The GPU test runs ON THE TARGET PC. `--selftest` allocates

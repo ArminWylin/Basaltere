@@ -350,6 +350,8 @@ def drain_on_convert_error(pool):
 
 def _job(args):
     kind = args[0]
+    if callable(kind):
+        return kind(*args[1:])
     if kind == "experts":
         out = []
         for label, spec in args[1]:
@@ -378,12 +380,13 @@ def _job(args):
 class Experts:
     """The `experts` section: per MoE layer (the MTP block's last) n_expert blobs of [w1 | w2] in ggml MXFP4."""
 
-    def __init__(self, ck: Checkpoint, g: Geometry):
+    def __init__(self, ck: Checkpoint, g: Geometry, *, mtp_only: bool = False):
         self.ck, self.g = ck, g
         self.up_row = g.latent // 32 * 17
         self.d_row = g.ff_exp // 32 * 17
         self.blob_bytes = g.ff_exp * self.up_row + g.latent * self.d_row
-        self.prefixes = [f"layers.{i}." for i in g.moe] + (["mtp_layers.0."] if g.mtp else [])
+        self.prefixes = (["mtp_layers.0."] if (mtp_only and g.mtp) else []) if mtp_only else (
+            [f"layers.{i}." for i in g.moe] + (["mtp_layers.0."] if g.mtp else []))
         self.layers = []
         off = 0
         for li, p in enumerate(self.prefixes):
@@ -398,7 +401,7 @@ class Experts:
     def layout_text(self) -> bytes:
         head = (f"# experts v6: layer gu_type d_type offset blob_bytes (n_expert {self.g.n_expert}, total {self.total}; "
                 f"blob [up | down], no gate)\n")
-        return (head + "".join(f"{l} {MXFP4} {MXFP4} {o} {b}\n" for l, o, b in self.layers)).encode()
+        return (head + "".join(f"{row[0]} {row[1]} {row[2]} {row[3]} {row[4]}\n" if len(row) == 5 else f"{row[0]} {MXFP4} {MXFP4} {row[1]} {row[2]}\n" for row in self.layers)).encode()
 
     def jobs(self):
         g = self.g

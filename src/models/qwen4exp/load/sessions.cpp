@@ -54,7 +54,7 @@ int64_t elastic_kv_floor(Context& context) {
     const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
     // (a dense model or TP=2 has no elastic KV tail: its K/V is backed whole)
     const bool tp_on = context.tp != nullptr && context.tp->active;
-    return o.serve && !split_same && !tp_on && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
+    return o.serve && !split_same && !tp_on && !g.dense() && !o.vram_elastic &&
            o.max_context > kv_base ? kv_base : 0;
 }
 
@@ -252,8 +252,8 @@ int sessions(Context& context) {
     uint64_t solo_kv_bytes = 0;   // the solo session's state on CUDA0, reported once it is known to be a session of its own
     // ---- THE ELASTIC KV.  A server on one GPU backs only the first core::kElasticKvBase cells of each session's K/V pools at
     // start; the rest of their VRAM goes to the expert cache as its tail, and a request that needs more cells takes
-    // them back from that tail (kv_fit below), so a short request decodes with the larger cache.  Not with KV
-    // streaming (its pools are a fixed set of VRAM pages) nor with --vram-elastic (that resizes the same tail).
+    // them back from that tail (kv_fit below), so a short request decodes with the larger cache.  Streamed KV keeps
+    // fixed pools and grows the index and RoPE tables. --vram-elastic resizes the same tail and disables this.
     // With slots a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
     const bool tp_on = context.tp != nullptr && context.tp->active;
@@ -272,9 +272,11 @@ int sessions(Context& context) {
         std::vector<int> devs;
         ~KvReservoirGuard() { for (const int d : devs) basalt::core::KvArena::set_card_reservoir(d, nullptr); }
     } kv_reservoir_guard;
-    if (o.kv_floor != 0 && (kv_floor <= 0 || !basalt::core::vmm::supported())) {
-        basalt::log::info("basalt kv", "qwen4exp: --kv-pool %s: every session's KV is allocated whole at start and held, so "
-                             "the floor is held already", basalt::core::kv_floor_text(o.kv_floor).c_str());
+    if (o.kv_floor != 0 && (kv_floor <= 0 || o.kv_resident > 0 || !basalt::core::vmm::supported())) {
+        basalt::log::info("basalt kv", "qwen4exp: --kv-pool %s: %s, so "
+                             "the floor is held already", basalt::core::kv_floor_text(o.kv_floor).c_str(),
+                             o.kv_resident > 0 ? "streamed KV uses fixed VRAM pools"
+                                               : "every session's KV is allocated whole at start and held");
     } else if (o.kv_floor != 0) {
         for (size_t k = 0; k <= stages.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;

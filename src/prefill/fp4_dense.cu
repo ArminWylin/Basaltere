@@ -1,4 +1,4 @@
-// src/prefill/fp4_dense.cu - see include/basalt/prefill/fp4_dense.hpp.
+﻿// src/prefill/fp4_dense.cu - see include/basalt/prefill/fp4_dense.hpp.
 // The tile structure follows Infernix's nvfp4_a4_tma_kernel (src/ops/linear/nvfp4/nvfp4_a4_tma.cuh, nvfp4_schedule.cuh,
 // src/ops/common/mbarrier.cuh, mma.cuh): TMA loads into a mbarrier full/empty pipeline, a producer warpgroup beside
 // eight consumer warps (setmaxnreg), the block-scaled m16n8k64 MMA, 128 weight rows x 256 tokens x K 128 per stage,
@@ -13,6 +13,7 @@
 // shared memory at the block's start for the same reason.  FP32 outputs go straight from the accumulators.
 #include "basalt/prefill/fp4_dense.hpp"
 
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/silu.cuh"
 
 #include <cuda.h>
@@ -35,6 +36,158 @@ namespace {
 
 constexpr int kBT = 256;                  // tokens per block
 constexpr int kBR = 128;                  // weight rows per block (SwiGLU: 64 gate rows and the same 64 up rows)
+constexpr int kScaleTileBytes = kBT * 16;        // 256 tokens x 16 groups
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+    basalt::log::error("basalt", "fp4 dense: %s: %s", what, cudaGetErrorString(e));
+    std::exit(1);
+}
+}
+
+int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
+
+// One warp per token row (and per padding row of the last scale tile).  Token scale g = amax / (6 * 448); per 16 values
+// a UE4M3 scale of block amax / (6 g); codes round to nearest even on x / (scale * g), value 2b in byte b's low nibble.
+// NORM: the row is RMSNorm'd first (x * rsqrt(mean(x^2) + eps) * nw), the normed row optionally written to xn (Xn: FP32,
+// or rounded to BF16).
+// AMAX: each row's largest |value| is given (rowmax), so the row is read once.  In: float or __nv_bfloat16 rows.
+// fixed_g: one calibrated scale for every token (a checkpoint's static input_scale) in place of amax / (6 * 448); a
+// value past 6 * 448 * g saturates.
+template <bool NORM, bool AMAX = false, class In = float, class Xn = float>
+__global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                float* __restrict__ gs, int cols, int64_t ld, int64_t rows, const float* __restrict__ nw = nullptr,
+                                float eps = 0.0f, Xn* __restrict__ xn = nullptr, const float* __restrict__ rowmax = nullptr,
+                                const float* __restrict__ fixed_g = nullptr) {
+    const int lane = threadIdx.x & 31;
+    const int64_t r = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int nb = cols / 16, ktiles = cols / 256;
+    const int64_t tile_base = (r / kBT) * ktiles;
+    uint8_t* srow = scales + (r % kBT) * 16;
+    if (r >= rows) {   // padding of the last token tile: its scales are defined (zero), no codes are read
+        for (int kt = lane; kt < ktiles; kt += 32) *reinterpret_cast<uint4*>(srow + (tile_base + kt) * kScaleTileBytes) = make_uint4(0, 0, 0, 0);
+        return;
+    }
+    const In* xr = x + r * ld;
+    float inv_rms = 1.0f;
+    if (NORM) {
+        float ss = 0.0f;
+        for (int b = lane; b < nb; b += 32) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float4 v;
+                if constexpr (std::is_same_v<In, float>) {
+                    v = *(const float4*) (xr + 16 * b + 4 * i);
+                } else {
+                    const uint2 u = *(const uint2*) (xr + 16 * b + 4 * i);
+                    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+                    const float2 c = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+                    v = make_float4(a.x, a.y, c.x, c.y);
+                }
+                ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        inv_rms = rsqrtf(ss / (float) cols + eps);
+    }
+    // value c of the row as the quantizer sees it
+    auto val4 = [&](int c) -> float4 {
+        float4 v;
+        if constexpr (std::is_same_v<In, float>) {
+            v = *(const float4*) (xr + c);
+        } else {
+            const uint2 u = *(const uint2*) (xr + c);
+            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+            v = make_float4(a.x, a.y, b.x, b.y);
+        }
+        if (NORM) {
+            const float4 w = *(const float4*) (nw + c);
+            v = make_float4(v.x * inv_rms * w.x, v.y * inv_rms * w.y, v.z * inv_rms * w.z, v.w * inv_rms * w.w);
+        }
+        return v;
+    };
+    float amax = 0.0f;
+    if (AMAX) {
+        amax = rowmax[r];
+    } else if (!fixed_g || (NORM && xn)) {
+        for (int b = lane; b < nb; b += 32) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 v = val4(16 * b + 4 * i);
+                if (NORM && xn) {
+                    if constexpr (std::is_same_v<Xn, float>) {
+                        *(float4*) (xn + r * cols + 16 * b + 4 * i) = v;
+                    } else {
+                        const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+                        const __nv_bfloat162 c = __floats2bfloat162_rn(v.z, v.w);
+                        *reinterpret_cast<uint2*>(xn + r * cols + 16 * b + 4 * i) =
+                            make_uint2(*reinterpret_cast<const unsigned*>(&a), *reinterpret_cast<const unsigned*>(&c));
+                    }
+                }
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    }
+    const float g = fixed_g ? *fixed_g : amax * (1.0f / (6.0f * 448.0f));
+    if (lane == 0) gs[r] = g;
+    const float raw_inv_g = g > 0.0f ? 1.0f / g : 0.0f;
+    const float inv_g = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
+    for (int b = lane; b < nb; b += 32) {
+        float v[16];
+        float m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float4 t = val4(16 * b + 4 * i);
+            v[4 * i] = t.x; v[4 * i + 1] = t.y; v[4 * i + 2] = t.z; v[4 * i + 3] = t.w;
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(t.x), fabsf(t.y)), fmaxf(fabsf(t.z), fabsf(t.w))));
+        }
+        const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
+        const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+        const float sd_g = sd * g;
+        const float raw_inv = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
+        const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
+        uint32_t w[2] = {0, 0};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+            unsigned short c;
+            asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
+                : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));   // the first source is the high nibble
+            w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
+#else
+            auto e2m1 = [](float val) -> uint32_t {
+                const float a = fabsf(val);
+                const uint32_t code = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3
+                                    : a <= 2.5f  ? 4 : a < 3.5f  ? 5 : a <= 5.0f  ? 6 : 7;
+                return code | (val < 0.0f && code ? 8u : 0u);
+            };
+            const uint32_t c = e2m1(v[2 * j] * inv) | (e2m1(v[2 * j + 1] * inv) << 4);
+            w[j >> 2] |= (c & 0xffu) << (8 * (j & 3));
+#endif
+        }
+        *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
+        srow[(tile_base + b / 16) * kScaleTileBytes + (b & 15)] = (uint8_t) sb;
+    }
+}
+
+void check(const void* a, const void* b, int64_t rows, int64_t K, int64_t tokens, const void* act, const void* dst, int64_t ld,
+           const char* what, bool bf16 = false, const float* gs = nullptr) {
+    const auto al = [](const void* v, size_t n) { return (reinterpret_cast<uintptr_t>(v) & (n - 1)) == 0; };
+    if (rows <= 0 || rows % 128 || K <= 0 || K % 256 || tokens <= 0 || ld < rows || (ld & (bf16 ? 7 : 1)) || !al(a, 16) || !al(b, 16) ||
+        !al(act, 16) || !al(dst, bf16 ? 16 : 8) || (bf16 && !al(gs, 16))) {
+        basalt::log::error("basalt", "fp4 dense: %s: rows %lld K %lld tokens %lld ld %lld", what, (long long) rows, (long long) K,
+                           (long long) tokens, (long long) ld);
+        std::exit(1);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------- device
+#if BASALT_CUDA_CC >= 100
+
 constexpr int kStages = 3;
 constexpr int kConsumerWarps = 8;         // 4 token quarters x 2 row halves
 constexpr int kProducerThreads = 128;     // one warpgroup, so setmaxnreg can move registers to the consumers
@@ -43,16 +196,6 @@ constexpr int kWarpTokens = kBT / 4, kWarpRows = kBR / 2;
 constexpr int kMmaTokens = kWarpTokens / 16, kMmaRows = kWarpRows / 8;
 constexpr int kK64 = 2;                   // 64-value MMA steps per stage (stage K = 128)
 constexpr int kScaleSlots = (kStages + 2) / 2;   // an activation scale tile (256 values) serves two stages
-constexpr int kScaleTileBytes = kBT * 16;        // 256 tokens x 16 groups
-
-void ck(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "fp4 dense: %s: %s", what, cudaGetErrorString(e));
-        std::exit(1);
-    }
-}
-
-// ------------------------------------------------------------------------------------------------- device
 
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
@@ -107,6 +250,10 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(addr));
 }
+__device__ __forceinline__ void ldmatrix_x2(unsigned& r0, unsigned& r1, unsigned addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(addr));
+}
+
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                         unsigned sfb) {
@@ -307,9 +454,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     const int a_matrix = lane >> 3;
     const int a_row_offset = (lane & 7) + ((a_matrix & 1) << 3);
     const int a_column_byte = (a_matrix >> 1) * 16;
-    // One x4 load supplies two adjacent eight-row weight fragments. The upper
-    // half of the warp addresses the second fragment in the same branch.
-    const int b_row_offset = (lane & 7) + (lane >> 4) * 8;
+    const int b_row_offset = lane & 7;
     const int b_column_byte = ((lane >> 3) & 1) * 16;
     const int sfa_row = ((lane & 1) << 3) | (lane >> 2);
     const int sfb_row = lane >> 2;
@@ -340,13 +485,10 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                     constexpr int per_branch = kMmaRows / branches;
                     const int branch = mn / per_branch, fragment = mn % per_branch;
                     const int pair_row = warp_n * (kWarpRows / branches) + fragment * 8;
-                    if ((mn & 1) == 0) {
-                        const int row = branch * loaded_rows + pair_row + b_row_offset;
-                        const int lb = k64 * 32 + b_column_byte;
-                        const int pb = ((lb >> 4) ^ ((row >> 1) & 3)) * 16 + (lb & 15);
-                        ldmatrix_x4(bf[mn][0], bf[mn][1], bf[mn + 1][0], bf[mn + 1][1],
-                                    smem_addr(sh.b_codes[stage] + row * 64 + pb));
-                    }
+                    const int row = branch * loaded_rows + pair_row + b_row_offset;
+                    const int lb = k64 * 32 + b_column_byte;
+                    const int pb = ((lb >> 4) ^ ((row >> 1) & 3)) * 16 + (lb & 15);
+                    ldmatrix_x2(bf[mn][0], bf[mn][1], smem_addr(sh.b_codes[stage] + row * 64 + pb));
                     const int srow = (row_begin & 127) + pair_row + sfb_row;
                     bsc[mn] = *reinterpret_cast<const unsigned*>(sh.b_scales[stage][branch] +
                                                                  (k64 * 32 + (srow & 31)) * 16 + (srow >> 5) * 4);
@@ -539,127 +681,6 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     }
 }
 
-// A supplied row maximum makes all 16-value groups independent. The other paths
-// compute row reductions in one warp.
-constexpr int kAmaxThreads = 128;
-
-// Token scale g = amax / (6 * 448); per 16 values
-// a UE4M3 scale of block amax / (6 g); codes round to nearest even on x / (scale * g), value 2b in byte b's low nibble.
-// NORM: the row is RMSNorm'd first (x * rsqrt(mean(x^2) + eps) * nw), the normed row optionally written to xn (Xn: FP32,
-// or rounded to BF16).
-// AMAX: each row's largest |value| is given (rowmax), so the row is read once.  In: float or __nv_bfloat16 rows.
-// fixed_g: one calibrated scale for every token (a checkpoint's static input_scale) in place of amax / (6 * 448); a
-// value past 6 * 448 * g saturates.
-template <bool NORM, bool AMAX = false, class In = float, class Xn = float>
-__global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
-                                float* __restrict__ gs, int cols, int64_t ld, int64_t rows, const float* __restrict__ nw = nullptr,
-                                float eps = 0.0f, Xn* __restrict__ xn = nullptr, const float* __restrict__ rowmax = nullptr,
-                                const float* __restrict__ fixed_g = nullptr) {
-    constexpr int threads = AMAX ? kAmaxThreads : 32;
-    const int lane = threadIdx.x % threads;
-    const int64_t r = (int64_t) blockIdx.x * (blockDim.x / threads) + threadIdx.x / threads;
-    const int nb = cols / 16, ktiles = cols / 256;
-    const int64_t tile_base = (r / kBT) * ktiles;
-    uint8_t* srow = scales + (r % kBT) * 16;
-    if (r >= rows) {   // padding of the last token tile: its scales are defined (zero), no codes are read
-        for (int kt = lane; kt < ktiles; kt += threads) *reinterpret_cast<uint4*>(srow + (tile_base + kt) * kScaleTileBytes) = make_uint4(0, 0, 0, 0);
-        return;
-    }
-    const In* xr = x + r * ld;
-    float inv_rms = 1.0f;
-    if (NORM) {
-        float ss = 0.0f;
-        for (int b = lane; b < nb; b += 32) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                float4 v;
-                if constexpr (std::is_same_v<In, float>) {
-                    v = *(const float4*) (xr + 16 * b + 4 * i);
-                } else {
-                    const uint2 u = *(const uint2*) (xr + 16 * b + 4 * i);
-                    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-                    const float2 c = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
-                    v = make_float4(a.x, a.y, c.x, c.y);
-                }
-                ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
-            }
-        }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
-        inv_rms = rsqrtf(ss / (float) cols + eps);
-    }
-    // value c of the row as the quantizer sees it
-    auto val4 = [&](int c) -> float4 {
-        float4 v;
-        if constexpr (std::is_same_v<In, float>) {
-            v = *(const float4*) (xr + c);
-        } else {
-            const uint2 u = *(const uint2*) (xr + c);
-            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
-            v = make_float4(a.x, a.y, b.x, b.y);
-        }
-        if (NORM) {
-            const float4 w = *(const float4*) (nw + c);
-            v = make_float4(v.x * inv_rms * w.x, v.y * inv_rms * w.y, v.z * inv_rms * w.z, v.w * inv_rms * w.w);
-        }
-        return v;
-    };
-    float amax = 0.0f;
-    if (AMAX) {
-        amax = rowmax[r];
-    } else if (!fixed_g || (NORM && xn)) {
-        for (int b = lane; b < nb; b += 32) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float4 v = val4(16 * b + 4 * i);
-                if (NORM && xn) {
-                    if constexpr (std::is_same_v<Xn, float>) {
-                        *(float4*) (xn + r * cols + 16 * b + 4 * i) = v;
-                    } else {
-                        const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
-                        const __nv_bfloat162 c = __floats2bfloat162_rn(v.z, v.w);
-                        *reinterpret_cast<uint2*>(xn + r * cols + 16 * b + 4 * i) =
-                            make_uint2(*reinterpret_cast<const unsigned*>(&a), *reinterpret_cast<const unsigned*>(&c));
-                    }
-                }
-                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
-            }
-        }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    }
-    const float g = fixed_g ? *fixed_g : amax * (1.0f / (6.0f * 448.0f));
-    if (lane == 0) gs[r] = g;
-    const float raw_inv_g = g > 0.0f ? 1.0f / g : 0.0f;
-    const float inv_g = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
-    for (int b = lane; b < nb; b += threads) {
-        float v[16];
-        float m = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float4 t = val4(16 * b + 4 * i);
-            v[4 * i] = t.x; v[4 * i + 1] = t.y; v[4 * i + 2] = t.z; v[4 * i + 3] = t.w;
-            m = fmaxf(m, fmaxf(fmaxf(fabsf(t.x), fabsf(t.y)), fmaxf(fabsf(t.z), fabsf(t.w))));
-        }
-        const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
-        const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
-        const float sd_g = sd * g;
-        const float raw_inv = sd_g > 0.0f ? 1.0f / sd_g : 0.0f;
-        const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
-        uint32_t w[2] = {0, 0};
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            unsigned short c;
-            asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-                : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));   // the first source is the high nibble
-            w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
-        }
-        *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
-        srow[(tile_base + b / 16) * kScaleTileBytes + (b & 15)] = (uint8_t) sb;
-    }
-}
-
 // ----------------------------------------------------------------------------------------------------- host
 
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
@@ -701,8 +722,6 @@ TmaDesc map_2d(const void* base, uint64_t cols, uint64_t rows, uint64_t stride, 
     return d;
 }
 
-int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
-
 template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false> void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K,
                                              const void* act, int64_t tokens, cudaStream_t s) {
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
@@ -739,17 +758,9 @@ template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false> void launch(
     ck(cudaGetLastError(), "product");
 }
 
-// `bf16`: the output rows are BF16, written by tensor stores (16-byte aligned, a multiple of 16 bytes apart).
-void check(const void* a, const void* b, int64_t rows, int64_t K, int64_t tokens, const void* act, const void* dst, int64_t ld,
-           const char* what, bool bf16 = false, const float* gs = nullptr) {
-    const auto al = [](const void* v, size_t n) { return (reinterpret_cast<uintptr_t>(v) & (n - 1)) == 0; };
-    if (rows <= 0 || rows % 128 || K <= 0 || K % 256 || tokens <= 0 || ld < rows || (ld & (bf16 ? 7 : 1)) || !al(a, 16) || !al(b, 16) ||
-        !al(act, 16) || !al(dst, bf16 ? 16 : 8) || (bf16 && !al(gs, 16))) {
-        basalt::log::error("basalt", "fp4 dense: %s: rows %lld K %lld tokens %lld ld %lld", what, (long long) rows, (long long) K,
-                           (long long) tokens, (long long) ld);
-        std::exit(1);
-    }
-}
+#elif BASALT_CUDA_CC >= 89
+#include "fp4_dense_ada.cuh"
+#endif  // BASALT_CUDA_CC >= 100
 
 }  // namespace
 
@@ -809,8 +820,7 @@ void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t
     }
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    constexpr int per_block = 256 / kAmaxThreads;
-    const unsigned grid = (unsigned) ((padded(rows) + per_block - 1) / per_block);
+    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
     quantize_kernel<false, true, __nv_bfloat16><<<grid, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), codes, scales, gs, (int) cols, ld, rows, nullptr, 0.0f,
                                                                           static_cast<float*>(nullptr), rowmax);
     ck(cudaGetLastError(), "quantize_amax");
@@ -833,6 +843,7 @@ void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, 
 void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs, int64_t tokens,
              float* dst, int64_t ld, bool add, void* stream) {
     check(w, w, rows, K, tokens, act, dst, ld, "product");
+#if BASALT_CUDA_CC >= 100
     Params p{};
     p.gs = gs;
     p.ws[0] = w_scale;
@@ -840,28 +851,49 @@ void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const
     p.ld = ld;
     if (add) launch<false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
     else launch<false, false>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
+#elif BASALT_CUDA_CC >= 89
+    if (add) launch_ada<false, true>(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, nullptr, (cudaStream_t) stream);
+    else launch_ada<false, false>(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, nullptr, (cudaStream_t) stream);
+#else
+    (void) w; (void) w_scale; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) add; (void) stream;
+    basalt::log::error("basalt", "fp4 dense requires sm_89+"); std::exit(1);
+#endif
 }
 
 void product_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
                   int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {
     check(w, w, rows, K, tokens, act, dst, ld, "product_bf16", true, gs);
+#if BASALT_CUDA_CC >= 100
     Params p{};
     p.gs = gs;
     p.ws[0] = w_scale;
     p.dst = reinterpret_cast<float*>(dst);
     p.ld = ld;
     launch<false, false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
+#elif BASALT_CUDA_CC >= 89
+    launch_ada<false, false, true>(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, nullptr, (cudaStream_t) stream);
+#else
+    (void) w; (void) w_scale; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) stream;
+    basalt::log::error("basalt", "fp4 dense requires sm_89+"); std::exit(1);
+#endif
 }
 
 void product_add_bf16(const void* w, const float* w_scale, int64_t rows, int64_t K, const void* act, const float* gs,
                       int64_t tokens, uint16_t* dst, int64_t ld, void* stream) {
     check(w, w, rows, K, tokens, act, dst, ld, "product_add_bf16", true, gs);
+#if BASALT_CUDA_CC >= 100
     Params p{};
     p.gs = gs;
     p.ws[0] = w_scale;
     p.dst = reinterpret_cast<float*>(dst);
     p.ld = ld;
     launch<false, true, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
+#elif BASALT_CUDA_CC >= 89
+    launch_ada<false, true, true>(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, nullptr, (cudaStream_t) stream);
+#else
+    (void) w; (void) w_scale; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) stream;
+    basalt::log::error("basalt", "fp4 dense requires sm_89+"); std::exit(1);
+#endif
 }
 
 void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t rows, int64_t cols, void* act, float* gs,
@@ -884,21 +916,29 @@ void rms_norm_quantize(const uint16_t* x, const float* w, float eps, int64_t row
 void swiglu(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
             const void* act, const float* gs, int64_t tokens, uint16_t* dst, int64_t ld, void* stream, float* amax) {
     check(w_gate, w_up, rows, K, tokens, act, dst, ld, "swiglu", true, gs);
-    Params p{};
-    p.amax = amax;
     if (amax && cudaMemsetAsync(amax, 0, (size_t) tokens * sizeof(float), (cudaStream_t) stream) != cudaSuccess)
         ck(cudaGetLastError(), "swiglu amax");
+#if BASALT_CUDA_CC >= 100
+    Params p{};
+    p.amax = amax;
     p.gs = gs;
     p.ws[0] = s_gate;
     p.ws[1] = s_up;
     p.hdst = reinterpret_cast<__nv_bfloat16*>(dst);
     p.ld = ld;
     launch<true, false>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
+#elif BASALT_CUDA_CC >= 89
+    launch_ada<true, false>(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, dst, ld, amax, (cudaStream_t) stream);
+#else
+    (void) w_gate; (void) w_up; (void) s_gate; (void) s_up; (void) rows; (void) K; (void) act; (void) gs; (void) tokens; (void) dst; (void) ld; (void) stream; (void) amax;
+    basalt::log::error("basalt", "fp4 dense requires sm_89+"); std::exit(1);
+#endif
 }
 
 void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows, int64_t K,
                 const void* act, const float* gs, int64_t tokens, float* dst, int64_t ld, void* stream) {
     check(w_gate, w_up, rows, K, tokens, act, dst, ld, "swiglu_f32");
+#if BASALT_CUDA_CC >= 100
     Params p{};
     p.gs = gs;
     p.ws[0] = s_gate;
@@ -906,6 +946,10 @@ void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const
     p.dst = dst;
     p.ld = ld;
     launch<true, false, false, true>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
+#else
+    launch_ada<true, false, false, true>(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, dst, ld, nullptr,
+                                         (cudaStream_t) stream);
+#endif
 }
 
 void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s_gate, const float* s_up, int64_t rows,
@@ -916,6 +960,15 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
         basalt::log::error("basalt", "fp4 dense: swiglu_quantize_static: %lld rows, or its output over its input", (long long) rows);
         std::exit(1);
     }
+#if BASALT_CUDA_CC < 100
+    // below sm_100: SwiGLU in fp32 to scratch, then quantize_static rounds it
+    float* f32 = nullptr;
+    ck(cudaMallocAsync((void**) &f32, (size_t) tokens * (size_t) rows * sizeof(float), (cudaStream_t) stream),
+       "swiglu scratch");
+    swiglu_f32(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, f32, rows, stream);
+    quantize_static(f32, tokens, rows, rows, input_scale, out, out_gs, stream);
+    ck(cudaFreeAsync(f32, (cudaStream_t) stream), "swiglu scratch");
+#else
     Params p{};
     p.gs = gs;
     p.ws[0] = s_gate;
@@ -926,6 +979,7 @@ void swiglu_quantize_static(const void* w_gate, const void* w_up, const float* s
     p.q_g = input_scale;
     p.q_cols = (int) rows;
     launch<true, false, false, true>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
+#endif
 }
 
 }  // namespace basalt::prefill::fp4_dense

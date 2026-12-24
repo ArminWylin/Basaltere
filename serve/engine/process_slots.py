@@ -136,6 +136,13 @@ class EngineSlots:
             counts.update(hits=int(f[8]), lookups=int(f[9]), offloaded=int(f[10]))
             if len(f) >= 12 and f[11].isdigit():                  # the lookups whose expert came off the SSD
                 counts.update(file_reads=int(f[11]))
+        if len(f) >= 13:
+            try:
+                pend_ms = float(f[12])
+            except ValueError:
+                pend_ms = 0.0
+            if pend_ms > 0:
+                self.read_ms = getattr(self, "read_ms", 0.0) + pend_ms
         self.last = {**prev, **counts, "finish": f[3], "decode_ms": float(f[4]),
                      "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
 

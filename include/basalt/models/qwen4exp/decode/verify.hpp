@@ -426,10 +426,11 @@ public:
     /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
     /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
     /// The last layer of `layers` (the model's last) reads the final norm's mix instead (the head's read).
-    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
+    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers, bool tap_hc_mean = false) {
         df_taps_ = taps;
         df_ld_ = ld;
         df_layers_ = std::move(layers);
+        df_tap_hc_mean_ = tap_hc_mean;
         if (lb_ == 0 && next_ == nullptr && df_taps_ev_ == nullptr)
             (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
     }
@@ -531,6 +532,7 @@ private:
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
+    bool df_tap_hc_mean_ = false;
     cudaEvent_t wait_ev_ = nullptr;
     cudaEvent_t ev_opt_ = nullptr;         ///< recorded behind an optimistic commit
     bool pdl_rec_ = false;   // record_window may use programmatic dependent launch
@@ -759,6 +761,7 @@ private:
     void stage_commit(int n_keep);
     bool commit_in_window() const;   // the last window wrote its own commit (a one-row window, every GDN layer in place)
     int fin_blocks_ = 0;
+    int commit_seg_blocks_ = 128;
     int mid_max_t_ = 4;
     bool gdn_in_place_ = true;   // a one-row window's mid chain writes the GDN state in place (--exp gdn_in_place=0: the commit replays it)
     bool mid_rec_flags_ = false;   // --exp mid_rec_flags=1: the mid chain's rec heads wait on per-tile flags
@@ -800,6 +803,9 @@ private:
     uint64_t arena_held_ = 0;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    float *loop_anchor_ = nullptr, *loop_m0_ = nullptr, *loop_mprev_ = nullptr;
+    float *loop_cat_ = nullptr, *loop_mid_ = nullptr, *loop_delta_ = nullptr, *loop_rms_ = nullptr;
+    int64_t n_steps_ = 0, n_gdn_virt_ = 0, n_qsa_virt_ = 0;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch

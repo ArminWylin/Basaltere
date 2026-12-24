@@ -862,8 +862,47 @@ int parity(cudaStream_t s) {
     const Err batch_err = compare(batch_down, batch_ref, (size_t) rows);
     std::printf("  flat batch H vs rounded group: %s, down vs double rms %.3e worst row %.3e, hash %016llx\n",
                 hidden_ok ? "bitwise" : "FAIL", batch_err.rms, batch_err.worst, (unsigned long long) fnv(batch_down));
-    const bool ok = hidden_ok && batch_err.rms <= 1e-4 &&
-                    split_ok && edge_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
+    bool f16_tok_ok = true;
+    {
+        std::vector<uint16_t> x16_h(x.size());
+        for (size_t i = 0; i < x.size(); ++i) x16_h[i] = ggml_fp32_to_fp16(x[i]);
+        Dev x16(x16_h.size() * 2), a4_f16(fp4::token_bytes(T, N)), gs_f16((size_t) T * 4), h_f16((size_t) rows * FF * 4);
+        ck(cudaMemcpyAsync(x16.p, x16_h.data(), x16.bytes, cudaMemcpyHostToDevice, s), "x16");
+        ck(cudaMemsetAsync(gs_f16.p, 0, gs_f16.bytes, s), "clr gs_f16");
+        ck(cudaMemsetAsync(h_f16.p, 0, h_f16.bytes, s), "clr h_f16");
+        fp4::quantize_tokens_f16(x16.as<uint16_t>(), T, N, N, a4_f16.p, gs_f16.as<float>(), s);
+        ck(cudaMemcpyAsync(b.bounds.p, L.bh.data(), L.bh.size() * 4, cudaMemcpyHostToDevice, s), "bounds f16");
+        for (size_t j0 = 0; j0 < L.order.size(); j0 += GROUP) {
+            const size_t j1 = std::min(L.order.size(), j0 + GROUP);
+            int64_t maxr = 0;
+            for (size_t i = j0; i < j1; ++i) maxr = std::max<int64_t>(maxr, L.cnt[(size_t) L.order[i]]);
+            fp4::Product gu;
+            for (size_t q = j0; q < j1; ++q) gu.blob[q - j0] = blob[(size_t) L.order[q]];
+            gu.w_off = 0; gu.w_rows = 1280; gu.w_cols = N; gu.n = (int) (j1 - j0);
+            gu.a4 = a4_f16.p; gu.gs = gs_f16.as<float>(); gu.ids = src_dev.as<int32_t>(); gu.tokens = T;
+            gu.bounds = b.bounds.as<int32_t>() + j0; gu.swiglu = true; gu.tail_off = TAIL_OFF;
+            gu.dst = h_f16.as<float>(); gu.ld_dst = FF; gu.max_rows = maxr;
+            fp4::run(gu, s);
+        }
+        ck(cudaStreamSynchronize(s), "sync f16_tok");
+        const std::vector<float> gs_h = download(gs_f16, (size_t) T);
+        const std::vector<float> hf16 = download(h_f16, (size_t) rows * FF);
+        bool scales_ok = true, finite_ok = true;
+        for (int t = 0; t < T; ++t)
+            if (t != ZERO) scales_ok &= std::isfinite(gs_h[(size_t) t]) && gs_h[(size_t) t] > 0.0f;
+        double e2 = 0, r2 = 0;
+        for (size_t i = 0; i < hf16.size(); ++i) {
+            finite_ok &= std::isfinite(hf16[i]);
+            const double d = (double) hf16[i] - (double) hf[i];
+            e2 += d * d;
+            r2 += (double) hf[i] * (double) hf[i];
+        }
+        const bool norm_ok = r2 > 0;
+        const double f16_rms = norm_ok ? std::sqrt(e2 / r2) : 1.0;
+        f16_tok_ok = scales_ok && finite_ok && norm_ok && f16_rms <= 1e-3;
+        std::printf("  quantize_tokens_f16 vs quantize_tokens H: rms %.3e, scales positive: %s\n", f16_rms, scales_ok ? "yes" : "NO");
+    }
+    const bool ok = hidden_ok && batch_err.rms <= 1e-4 && split_ok && edge_ok && f16_tok_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
                     ef.rms <= 2e-2 && same_gather && zero_ok &&
                     f4gu <= 1e-5 && f4dn.rms <= 1e-4 && indep && planes_ok && fused_same && hrms <= 1e-5;
     std::printf("parity: %s\n", ok ? "PASS" : "FAIL");
@@ -876,17 +915,11 @@ int parity(cudaStream_t s) {
 
 int main(int argc, char** argv) {
     int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
-        std::printf("no CUDA device: skipped\n");
-        return 77;
-    }
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
     bool do_bench = true;
     for (int i = 1; i < argc; ++i) if (std::strcmp(argv[i], "--no-bench") == 0) do_bench = false;
     try {
-        if (!mmq::fits(GGML_TYPE_NVFP4, 1280) || !mmq::fits(GGML_TYPE_NVFP4, N)) {
-            std::printf("MMQ has no NVFP4 tile on this device\n");
-            return 1;
-        }
+        if (!mmq::fits(GGML_TYPE_NVFP4, 1280) || !mmq::fits(GGML_TYPE_NVFP4, N)) { std::printf("MMQ has no NVFP4 tile on this device\n"); return 1; }
         cudaStream_t s;
         ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
         int rc = parity(s);
@@ -894,17 +927,13 @@ int main(int argc, char** argv) {
         cudaStreamDestroy(s);
         // the GEMM launch's shared-memory opt-in is per device: every other device must run it too
         for (int d = 1; d < ndev && rc == 0; ++d) {
-            ck(cudaSetDevice(d), "set device");
-            std::printf("device %d\n", d);
-            cudaStream_t s2;
-            ck(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking), "stream");
-            rc = parity(s2);
-            cudaStreamDestroy(s2);
+            ck(cudaSetDevice(d), "set device"); std::printf("device %d\n", d);
+            cudaStream_t s2; ck(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking), "stream");
+            rc = parity(s2); cudaStreamDestroy(s2);
         }
         ck(cudaSetDevice(0), "set device");
         return rc;
     } catch (const std::exception& ex) {
-        std::fprintf(stderr, "prefill_mmq_nvfp4_test: %s\n", ex.what());
-        return 1;
+        std::fprintf(stderr, "prefill_mmq_nvfp4_test: %s\n", ex.what()); return 1;
     }
 }

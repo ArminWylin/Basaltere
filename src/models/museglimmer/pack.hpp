@@ -22,11 +22,13 @@ struct DraftGeometry {
 };
 
 struct Geometry {
+    bool native = false;   // native GGUF blocks with folded norms and separate attention projections
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
     int n_head = 0, n_kv = 0, hd = 0, window = 0;
     float rms_eps = 1e-5f, post_eps = 1e-8f, q_scale = 1.f, rope_base = 5e5f, out_mult = 1.f, softcap = 0.f;
     int image_token = -1;
     int64_t context_length = 0;
+    bool hierarchical = false;   // opt-in --kv zha on global layers
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
 
@@ -42,7 +44,7 @@ struct Geometry {
         return s;
     }
     /// The vocabulary's rows as the embedding and head hold them (whole 128-row tiles: an 8-bit pack pads alike).
-    int64_t vocab_rows() const { return ((int64_t) n_vocab + 127) / 128 * 128; }
+    int64_t vocab_rows() const { return native ? n_vocab : ((int64_t) n_vocab + 127) / 128 * 128; }
 };
 
 struct TensorRef {
@@ -82,6 +84,7 @@ struct Pack {
 
 /// Whether `type_id` is an STQ-PAIR1 dense type (192..212), and its rate n (0 otherwise).
 inline bool stq_pair_type(int type_id, int& n) {
+    n = 0;
     if (type_id < 192 || type_id > 212) return false;
     n = 24 + 2 * (type_id - 192);
     return true;
@@ -100,7 +103,6 @@ inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (u
 /// stacked as ffn_gate_up) and none of an NVFP4 pack's tensor scales, input scales, separate gate or up, or STQ
 /// tensors: false with the first offender in `err`. Any other pack is left to the loader.
 bool text_table(Pack& p, std::string& err);
-
 /// Opens the pack and fills `p`. False with `err` when it is not a Muse Glimmer pack, is malformed or has a layout this
 /// engine does not run.
 bool open_pack(const std::string& path, Pack& p, std::string& err);

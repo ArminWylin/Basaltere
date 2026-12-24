@@ -3,6 +3,7 @@
 // its bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "../../../kernels/cuda/mx_mma.cuh"
 #include "sdsa_attend.cuh"
 #include "sdsa_attend_tc.cuh"
 #include "sdsa_sampled.cuh"
@@ -155,6 +156,7 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
     idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, idx, cs, qf, qw);
 }
 
+#if BASALT_CUDA_CC >= 100
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     constexpr unsigned short z = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -163,6 +165,13 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0x7Fu), "h"(z), "h"(z), "r"(0x7Fu), "h"(z),
                    "h"(z));
 }
+#else
+__device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    bk::mxmma::mma_e4m3_f32(c, a, b0, b1);
+#endif
+}
+#endif
 
 // ---- indexer scores ---------------------------------------------------------------------------------------------------
 constexpr int kIdxHeads = 4;
@@ -634,7 +643,7 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_small_kernel(
     const int32_t n = pos[r] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     constexpr bool kCanTc = (F == KvFmt::Int8)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                             || (F == KvFmt::Fp8)
 #endif
         ;

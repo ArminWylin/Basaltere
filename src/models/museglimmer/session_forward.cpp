@@ -114,6 +114,7 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
         bk::native_mxfp8_mmvq(m.w, x.mx_q, y, (int) m.K, (int) m.rows, rows, st);
         return;
     }
+    if (m.native()) return native_product(m, act, y, rows, x.ws, st);
     wg::Call c;
     c.fmt = wg::Format::Nvfp4;
     c.K = m.K;
@@ -163,10 +164,23 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
-        else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         Prep p;
-        p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
+        p.q = x.qg;
+        float* gate = x.qg + qd;
+        if (g_.native) {
+            gate = x.qg + qd * rows;
+            float* k = gate + qd * rows;
+            float* v = k + kd * rows;
+            native_product(w.q, x.act, x.qg, rows, x.ws, st);
+            native_product(w.attn_gate, x.act, gate, rows, x.ws, st);
+            native_product(w.k, x.act, k, rows, x.ws, st);
+            native_product(w.v, x.act, v, rows, x.ws, st);
+            p.k = k, p.v = v, p.ldq = qd, p.ldk = p.ldv = kd;
+        } else {
+            if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+            else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+            p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
+        }
         p.pos = pos;
         p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
         p.sh = s;
@@ -177,21 +191,29 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.warm_keys = kWarmKeys;
         attn_prep(p, rows, st);
         Attn a;
-        a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
+        a.q = x.qp, a.pos = pos, a.gate = gate, a.ld_gate = p.ldq, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
         a.max_keys = s.window > 0 ? s.window : full_keys;
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
-        if (w.stq_o.blob) {
+        const bool hierarchical = g_.hierarchical && !s.window;
+        if (w.stq_o.blob && !hierarchical) {
             a.stq_suh = w.stq_o.suh();
             a.stq_hi = x.stq.act_hi;
             a.stq_inv = x.stq.act_inv;
             a.stq_r0 = 0;
             a.stq_T = rows;
         }
-        attn_rows(a, qd, rows, st);
-        if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        if (hierarchical) {
+            zha::attend(m_.hierarchy()[l], {a.pos, a.q, s.n_head, 1.f, w.stq_o.blob ? x.attn_scr : nullptr,
+                                           nullptr, nullptr, nullptr, a.gate, a.ld_gate,
+                                           w.stq_o.blob ? nullptr : a.act}, rows, st);
+        } else {
+            attn_rows(a, qd, rows, st);
+        }
+        if (a.stq_suh) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.attn_scr, false, x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
@@ -204,6 +226,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         } else if (w.stq_gate.blob && w.stq_up.blob) {
             stq_dense_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), x.act, true, static_cast<uint16_t*>(x.act_h),
                              nullptr, rows, x.stq, st);
+            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+        } else if (g_.native) {
+            native_swiglu(w.gate, w.up, x.act, x.act_h, nullptr, rows, x.ws, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
         } else {
             wg::Call c;

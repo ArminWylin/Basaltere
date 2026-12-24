@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
@@ -67,6 +68,10 @@ void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::Q
     if (q0.kv_k8v5) {
         st.k_q80 = o.take<uint8_t>(rows * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim), ok);
         st.v_q51 = o.take<uint8_t>(rows * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim), ok);
+    } else if (q0.kv_hybrid) {
+        st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
+        st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
+        st.v_q4 = o.take<uint8_t>(rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
     } else if (q0.kv_q4) {
         st.k_q4 = o.take<uint8_t>(rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
         st.v_q4 = o.take<uint8_t>(rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
@@ -262,7 +267,7 @@ bool fp4_every_layer() {
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).
 bool fp4_fused_layout(size_t T, bool src) {
-    return src && fused::built() && !fused_ring() && fp4_every_layer() && ring_slots(T) > STAGE &&
+    return src && fused::built() && fp4::batch_supported() && !fused_ring() && fp4_every_layer() && ring_slots(T) > STAGE &&
            (int64_t) T >= std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
 }
 // Rows of GU and H a group's products hold at once.  The FP4 path indexes them by the group's own rows and splits a
@@ -430,7 +435,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     // the int8 image of a product's activations (prefill/i8_gemm.hpp), as wide as the widest product input
     m.act_i8 = o.take<uint8_t>(act_plane_bytes(T, m.g->native_dense), ok);
     m.gemm.bind_i8(m.act_i8, act_plane_bytes(T, m.g->native_dense));
-    if (m.g->native_dense) {   // native GGUF blocks' FP32 products, rounded to BF16 rows
+    if (m.g->native_dense || m.g->bf16_dense) {   // native GGUF blocks' and BF16 matrices' FP32 products
         m.nat = o.take<float>(native_floats(), ok);
         m.gemm.bind_native(m.nat, (int64_t) native_floats());
     }
@@ -549,6 +554,19 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) basalt::kernels::ple_hc_dim(), ok);
+    if (const auto& la = basalt::kernels::loop_adapter(); la.loaded()) {
+        m.loop_anchor = o.take<float>(T * D, ok);
+        m.loop_mprev = o.take<float>(T * D, ok);
+        m.loop_m0 = la.loopcd_omega() != 0.0f ? o.take<float>(T * D, ok) : nullptr;
+        m.loop_cat16 = o.take<uint16_t>(T * 2 * D, ok);
+        m.loop_mid = o.take<float>(T * (size_t) la.rank(), ok);
+        m.loop_mid16 = o.take<uint16_t>(T * (size_t) la.rank(), ok);
+        m.loop_delta = o.take<float>(T * D, ok);
+        m.loop_rms = o.take<float>(T * 2 * HC, ok);
+    } else {
+        m.loop_anchor = m.loop_m0 = m.loop_mprev = m.loop_mid = m.loop_delta = m.loop_rms = nullptr;
+        m.loop_cat16 = m.loop_mid16 = nullptr;
+    }
     take_stage(o, ss, s, m.stage, ok);
     m.T = (int64_t) T;
     return ok;
@@ -622,7 +640,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     if (tp) { f(T * N); f(3 * T * K + 4); }
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(act_plane_bytes(T, g.native_dense), ok);
-    if (g.native_dense) f(native_floats());
+    if (g.native_dense || g.bf16_dense) f(native_floats());
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
@@ -647,6 +665,16 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
         for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     f(T * N);
     f((size_t) basalt::kernels::ple_hc_dim());
+    if (const auto& la = basalt::kernels::loop_adapter(); la.loaded()) {
+        f(T * D);
+        f(T * D);
+        if (la.loopcd_omega() != 0.0f) f(T * D);
+        o.take<uint16_t>(T * 2 * D, ok);
+        f(T * (size_t) la.rank());
+        o.take<uint16_t>(T * (size_t) la.rank(), ok);
+        f(T * D);
+        f(T * 2 * HC);
+    }
     basalt::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
     return o.used + kSizingSlack;

@@ -56,6 +56,8 @@ inline constexpr float NG_RMS_EPS = 1e-6f;
 // 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
 inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90: an IQ4_NL row
+inline constexpr int PLE_ROW_BYTES_Q4_0 = (PLE_HEAD_DIM / 32) * 18;       // 90: a Q4_0 row
+inline constexpr int PLE_ROW_BYTES_Q4_1 = (PLE_HEAD_DIM / 32) * 20;       // 100: a Q4_1 row
 inline constexpr int PLE_ROW_BYTES_Q5_0 = (PLE_HEAD_DIM / 32) * 22;       // 110: a Q5_0 row
 inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;       // 120: a Q5_1 row
 inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;       // 170: a Q8_0 row
@@ -176,7 +178,7 @@ struct PleHostView {
     uint64_t n_rows = 0;
     uint32_t row_bytes = 0;
     int hd = 0;
-    int fmt = -1;                    ///< 0 IQ4_NL, 1 EXL3, 2 Q8_0 (other formats have no device decode)
+    int fmt = -1;                    ///< 0 IQ4_NL, 1 EXL3, 2 Q8_0, 3 Q4_1, 4 Q4_0 (other formats have no device decode)
     int exl3_k = 0;
     const float* head_bias = nullptr;   ///< EXL3: 16 x hd
     const float* mul1_by_sum = nullptr; ///< EXL3: 1021 values
@@ -247,7 +249,7 @@ public:
     uint64_t rows() const;
     /// Values per row (the table's ne0: n_embd / 16, 160 for Flash-Next); a gathered token is 16 rows of it.
     int head_dim() const;
-    /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0", "BF16" or "EXL3R_<K>".
+    /// "IQ4_NL", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "BF16" or "EXL3R_<K>".
     const char* format() const;
 
     /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values

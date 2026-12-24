@@ -63,8 +63,10 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/verify.cpp
   src/models/qwen4exp/measure/gpu_modes.cpp
   src/models/qwen4exp/measure/dump_set.cpp
+  src/models/qwen4exp/cli/loop_adapter.cpp
   src/models/qwen4exp/cli/options.cpp
   src/models/qwen4exp/cli/control_vectors.cpp
+  src/models/qwen4exp/cli/refusal.cpp
   src/models/qwen4exp/cli/report.cpp
   src/models/qwen4exp/load/engine_run.cpp)
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
@@ -112,6 +114,10 @@ if(BUILD_TESTING)
   target_link_libraries(qwen4exp_record_event_test PRIVATE warnings ${_gpu_runtime_target})
   basalt_gpu_test(NAME qwen4exp_record_event_test COMMAND qwen4exp_record_event_test)
   set_tests_properties(qwen4exp_record_event_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(adaptive_swap_test tests/models/qwen4exp/serve/adaptive_swap_test.cpp)
+  target_include_directories(adaptive_swap_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(adaptive_swap_test PRIVATE warnings)
+  basalt_cpu_test(NAME adaptive_swap_test COMMAND adaptive_swap_test)
   add_executable(qwen4exp_verify_table_puts_test tests/models/qwen4exp/verify_table_puts_test.cpp)
   target_include_directories(qwen4exp_verify_table_puts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_verify_table_puts_test PRIVATE warnings)
@@ -442,6 +448,12 @@ if(BUILD_TESTING)
   target_link_libraries(inkling2_checkpoint_round_trip PRIVATE model_inkling2 ${_gpu_runtime_target})
   basalt_gpu_test(NAME inkling2_checkpoint_round_trip COMMAND inkling2_checkpoint_round_trip)
   set_tests_properties(inkling2_checkpoint_round_trip PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  # the prompt path's chunk carve at the model's geometry: the FP4 planes fit xq and xq stays clear of the normed rows
+  # at both chunk sizes; host-side arithmetic, no GPU needed
+  add_executable(inkling2_prompt_layout_test tests/models/inkling2/prompt_layout_test.cpp)
+  target_include_directories(inkling2_prompt_layout_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(inkling2_prompt_layout_test PRIVATE model_inkling2 ${_gpu_runtime_target})
+  basalt_cpu_test(NAME inkling2_prompt_layout_test COMMAND inkling2_prompt_layout_test)
 endif()
 endif()
 

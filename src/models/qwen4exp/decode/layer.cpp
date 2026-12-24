@@ -89,6 +89,14 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     }
     return p;
 }
+// The pinned copy and the live state must use the same format. The drafter switches
+// K8V4 and K8V5 to plain INT8 before laying out its own state.
+int state_kv_format(int64_t ring_cells) {
+    if (g_kv_hybrid && ring_cells <= 0) return basalt::kernels::kKvHybrid;
+    if (g_kv_k8v5) return basalt::kernels::kKvK8V5;
+    if (g_kv_q4) return basalt::kernels::kKvQ4;
+    return g_kv_int8 ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16;
+}
 // A state is elastic when the process asks for it and its K/V is whole in VRAM: the K/V pools, the indexer's pooled
 // keys and the rope tables then live in the state's arena, backed by prefix.  The pooled keys are one row per
 // idx_block cells, so they page with the K/V only when a page holds a whole number of rows.
@@ -199,11 +207,7 @@ uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     if (p.mode == 0) return 0;
-    // the state's format as qsa_state_init sets it (a hybrid K8V4 state never streams)
-    const int fmt = g_kv_k8v5 ? basalt::kernels::kKvK8V5
-                  : g_kv_q4   ? basalt::kernels::kKvQ4
-                  : g_kv_int8 ? basalt::kernels::kKvInt8
-                              : basalt::kernels::kKvF16;
+    const int fmt = state_kv_format(ring_cells);
     if (!g_kv_disk_dir.empty() && p.mode == 1 && ring_cells == 0) {
         // Per-layer page-locked circular host ring allocated by qsa_state_init. The shared KvDiskBacking buffers
         // (pinned staging, pageable scale tables and I/O buffers, VRAM index scratch) are added once in memory_plan.
@@ -245,29 +249,15 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
     Cursor c{(uint8_t*) base};
-    st.kv_int8 = g_kv_int8 && !g_kv_q4;
-    st.kv_q4 = g_kv_q4;
-    st.kv_fp4 = g_kv_q4 && g_kv_fp4;
-    // Hybrid K8V4, main layers only (the drafter's state is created with the globals toggled to INT8 -
-    // core/mtp/load.cpp). Streamed mode is refused outright; program/cli/options.cpp validates it too, this is the backstop.
-    if (g_kv_hybrid && ring_cells <= 0) {
-        if (p.mode == 1) {
-            basalt::log::error("basalt", "hybrid K8V4 KV does not support --kv-resident streaming");
-            return 0;
-        }
-        st.kv_hybrid = true;
-        st.kv_int8 = false;
-        st.kv_q4 = false;
-    }
-    // K8V5, main layers only (the drafter's state is created with the global off and INT8 on - mtp/load.cpp).
-    if (g_kv_k8v5) {
-        if (ring_cells > 0) {
-            basalt::log::error("basalt", "K8V5 KV does not support a KV ring");
-            return 0;
-        }
-        st.kv_k8v5 = true;
-        st.kv_int8 = false;
-        st.kv_q4 = false;
+    const int fmt = state_kv_format(ring_cells);
+    st.kv_int8 = fmt == basalt::kernels::kKvInt8;
+    st.kv_q4 = fmt == basalt::kernels::kKvQ4;
+    st.kv_fp4 = st.kv_q4 && g_kv_fp4;
+    st.kv_hybrid = fmt == basalt::kernels::kKvHybrid;
+    st.kv_k8v5 = fmt == basalt::kernels::kKvK8V5;
+    if (st.kv_k8v5 && ring_cells > 0) {
+        basalt::log::error("basalt", "K8V5 KV does not support a KV ring");
+        return 0;
     }
     st.kv_rot = st.kv_q4 || st.kv_k8v5;   // K8V4 rotates only V (below); K8V5 rotates K, V and Q
     st.kv_mode = p.mode;
@@ -525,7 +515,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.host_pinned = h;
         g_kv_host_bytes += bytes;
         Cursor hc{d};
-        if (st.kv_k8v5) {
+        if (st.kv_hybrid) {
+            st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
+            st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
+            st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
+        } else if (st.kv_k8v5) {
             st.host.k_q80 = hc.take<uint8_t>(hrows * k80_row);
             st.host.v_q51 = hc.take<uint8_t>(hrows * q51_row);
         } else if (st.kv_q4) {

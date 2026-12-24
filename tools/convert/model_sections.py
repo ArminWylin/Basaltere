@@ -15,6 +15,7 @@ import pathlib
 import re
 import struct
 import sys
+import time
 import warnings
 from collections import deque
 from uuid import uuid4
@@ -30,7 +31,7 @@ from arch import REGISTRY, for_architecture  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelWriter  # noqa: E402
 from quant_codecs import (IQ4_NL_TABLE, Q6K_BLOCK, Q6K_BYTES, _FP8_E4M3_TABLE, _IQ4_NL_LANES,  # noqa: F401
-                         _IQ4_NL_MID, _bf16_to_f32, fp8_e4m3_table, iq4_nl, q2_0, q6_k, q8_0)
+                         _IQ4_NL_MID, _bf16_to_f32, fp8_e4m3_table, iq4_nl, q2_0, q6_k, q8_0, round_bf16_f64)
 
 
 class ConvertError(Exception):
@@ -52,10 +53,19 @@ def stage_pack(out: pathlib.Path) -> tuple[pathlib.Path, ModelWriter]:
 def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
     """Publish a complete pack atomically and respect --force even when another writer finished first."""
     try:
-        if force:
+        if os.name == "nt":
+            # Windows scanners can keep a completed multi-GiB pack open without FILE_SHARE_DELETE.
+            move = os.replace if force else os.rename
+            for attempt in range(121):
+                try:
+                    move(partial, out)
+                    break
+                except OSError as e:
+                    if getattr(e, "winerror", None) != 32 or attempt == 120:
+                        raise
+                    time.sleep(0.5)
+        elif force:
             os.replace(partial, out)
-        elif os.name == "nt":
-            os.rename(partial, out)             # Windows refuses to replace an existing destination
         else:
             os.link(partial, out)               # create the destination name only if it is still absent
     except FileExistsError:
@@ -120,15 +130,22 @@ def check_split(files) -> None:
 class SourceModel:
     """All shards of one model: name -> (GGUFFile, TensorInfo, shard path), in file order."""
 
-    def __init__(self, paths, described=frozenset(), size_of=None):
+    def __init__(self, paths, described=frozenset(), size_of=None, ignore_meta=()):
         """`described`: tensors whose shard may stop after its header; their names land in `short`.
             `size_of(name, tensor)`: the bytes the tensor occupies (default: the GGUF block geometry), which for an
-            Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says."""
+            Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says.
+            `ignore_meta`: metadata key prefixes (e.g. 'wisp') to skip with a warning instead of refusing."""
         self.paths = [pathlib.Path(p) for p in paths]
         self.files = [GGUFFile(p) for p in self.paths]
         self.sizes = [p.stat().st_size for p in self.paths]
         check_split(self.files)
         arch_name = self.files[0].metadata.get("general.architecture")
+        ignored_prefixes = {
+            part.strip().rstrip(".")
+            for raw in (ignore_meta or ())
+            for part in str(raw).split(",")
+            if part.strip().rstrip(".")
+        }
         arch = for_architecture(arch_name)
         allowed_prefixes = STANDARD_META_PREFIXES | {arch.name} | \
             ({name for name, registered in REGISTRY.items() if registered is arch}) | \
@@ -140,7 +157,7 @@ class SourceModel:
             unknown_prefixes = set()
             for key in g.metadata:
                 prefix = key.split(".", 1)[0]
-                if prefix in allowed_prefixes:
+                if prefix in allowed_prefixes or prefix in ignored_prefixes:
                     continue
                 if prefix in foreign_arch_prefixes or prefix in UNSUPPORTED_META_PREFIXES:
                     unknown_keys.append(key)
@@ -154,6 +171,10 @@ class SourceModel:
                 warnings.warn(f"{p.name}: unrecognized GGUF metadata prefix {prefix!r} is preserved in gguf_kv "
                               "but is not interpreted by the converter", UserWarning, stacklevel=2)
                 warned_meta_prefixes.add(prefix)
+            ignored_keys = sorted(k for k in g.metadata if k.split(".", 1)[0] in ignored_prefixes and k.split(".", 1)[0] not in allowed_prefixes)
+            if ignored_keys:
+                shown = ", ".join(ignored_keys[:4]) + (f", and {len(ignored_keys) - 4} more" if len(ignored_keys) > 4 else "")
+                print(f"warning: {p.name}: ignoring GGUF metadata ({shown})", flush=True)
         self.size_of = size_of or (lambda name, t: t.expected_bytes())
         self._handles: dict[pathlib.Path, object] = {}   # one raw read handle per shard, opened on first read
         self.where: dict[str, tuple] = {}
@@ -301,6 +322,22 @@ def _sha256_array(arr: np.ndarray) -> str:
     return h.hexdigest()
 
 
+def q8_0_tensor(raw: np.ndarray, type_name: str) -> tuple[bytes, dict]:
+    """Round a float dense projection tensor to GGUF Q8_0 blocks (blocks of 32, fp16 d = amax / 127)."""
+    values = _dequantize(raw, type_name)
+    if not np.isfinite(values).all():
+        raise ValueError("cannot convert non-finite weights to Q8_0")
+    data = q8_0(values)
+    rec = {
+        "src_type": type_name,
+        "dst_type": "Q8_0",
+        "method": f"{type_name.lower()}->q8_0 (--compat-bf16)",
+        "exact": False,
+        "source_sha256": _sha256_array(raw),
+    }
+    return data, rec
+
+
 class Dense:
     """The `dense` section: `plan` validates every tensor first, `chunks` streams the pool and fills `rows` and `records`,
         `index_text` is the `dense.index`."""
@@ -319,8 +356,11 @@ class Dense:
             if is_expert(name) or name in arch.not_in_dense or (only is not None and not only(name)):
                 continue
             form = arch.form_of(name)
-            # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
-            native = t.type_name not in FLOAT and arch.native(name, t.type_name)
+            # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16);
+            # float dense projections on architectures that only read quantized projections are rounded to Q8_0 under --compat-bf16
+            native = (t.type_name not in FLOAT and arch.native(name, t.type_name)) or (
+                compat_bf16 and arch.needs_q8_proj(name, t.type_name, t.shape)
+            )
             # a row gives the first dimension and the rest flattened; meta.tensors has a served tensor's own shape
             if t.type_name not in FLOAT and not native and not compat_bf16:
                 problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
@@ -594,10 +634,16 @@ PLE_DIM = 160
 
 
 PLE_ROW_BLOCK_BYTES = {"iq4_nl": 18, "q8_0": 34}    # a row of `dim` values is dim / 32 of these (90 and 170 at 160)
-PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8)}
+PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8), "bf16": ("BF16", 30)}
+PLE_QUANTS = ("iq4_nl", "q8_0", "bf16")             # the --ple-q choices: the two block quants, and BF16 (two bytes a value)
 # how each PLE row format is reached from a checkpoint's FP8 codes, as the pack's conversion record states it
 PLE_FP8_METHOD = {"q8_0": "blocks of 32 (ggml reference rounding)",
                   "iq4_nl": "blocks of 32 (signed scale, best of 16 by weighted least squares, ggml quantize_iq4_nl)"}
+
+
+def ple_row_bytes(quant: str, dim: int) -> int:
+    """One row of `dim` values as `quant`: two bytes a value for BF16, dim / 32 blocks of 18 or 34 bytes otherwise."""
+    return dim * 2 if quant == "bf16" else dim // 32 * PLE_ROW_BLOCK_BYTES[quant]
 
 
 def fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float) -> bytes:
@@ -620,10 +666,27 @@ def fp8_rows_to_q8_0(raw: np.ndarray, scale: float) -> bytes:
     return q8_0(lut[flat])
 
 
+def fp8_rows_to_bf16(raw: np.ndarray, scale: float) -> bytes:
+    """Rows of PLE_DIM FP8 codes times the tensor's scale -> BF16 rows (two bytes a value, rounded once)."""
+    with np.errstate(invalid="ignore", over="ignore"):
+        lut = _FP8_E4M3_TABLE.astype(np.float64) * np.float64(scale)
+        flat = raw.reshape(-1)
+        if (~np.isfinite(lut))[flat].any():
+            raise ConvertError("the FP8 table holds a non-finite value")
+        bits = round_bf16_f64(lut)[flat]   # over is ignored: a product past the BF16 max is caught below
+    if ((bits & 0x7FFF) == 0x7F80).any():   # a finite product can still round past the BF16 max to Inf
+        raise ConvertError("the FP8 table overflows BF16")
+    return bits.tobytes()
+
+
 def _ple_job(args):
     path, off, rows, scale, quant, dim = args
     raw = np.fromfile(path, dtype=np.uint8, count=rows * dim, offset=off)
-    return fp8_rows_to_iq4_nl(raw, scale) if quant == "iq4_nl" else fp8_rows_to_q8_0(raw, scale)
+    if quant == "iq4_nl":
+        return fp8_rows_to_iq4_nl(raw, scale)
+    if quant == "q8_0":
+        return fp8_rows_to_q8_0(raw, scale)
+    return fp8_rows_to_bf16(raw, scale)
 
 
 def read_safetensors_header(path):
@@ -664,12 +727,13 @@ def bounded_imap(pool, fn, jobs, depth: int):
 class PleFp8:
     """The PLE n-gram table of a checkpoint that stores it as FP8 shards (`...ngram_embedding.shard_K.weight`) with one
     BF16 or F32 `...ngram_embedding.weight_scale`, as rows of `quant` (Q8_0 by default, IQ4_NL as the engine's own PLE rows
-    are): values are code x scale, re-blocked per 32 values.  A release that consolidates its weight files spreads the
-    shards over several of them; they are gathered by their index."""
+    are, BF16 rounded once from the values): code x scale, re-blocked per 32 values, or two bytes a value for BF16.
+    A release that consolidates its weight files spreads the shards over several of them; they are gathered by their
+    index."""
 
     def __init__(self, paths, chunk_rows: int = 65536, quant: str = "q8_0", *, dim: int):
-        if quant not in PLE_ROW_BLOCK_BYTES:
-            raise ConvertError(f"{quant}: the PLE is iq4_nl or q8_0")
+        if quant not in PLE_QUANTS:
+            raise ConvertError(f"{quant}: the PLE is iq4_nl, q8_0 or bf16")
         if dim % 32:
             raise ConvertError(f"PLE rows of {dim} values are not whole blocks of 32")
         self.dim = dim
@@ -718,12 +782,14 @@ class PleFp8:
         self.scale_dtype = scale_dtype
         self.shards = [found[i] for i in range(max(found) + 1)]
         self.rows = sum(r for _, _, r in self.shards)
-        self.row_bytes = dim // 32 * PLE_ROW_BLOCK_BYTES[quant]
+        self.row_bytes = ple_row_bytes(quant, dim)
         self.type_name, self.type_id = PLE_TYPES[quant]
         self.nbytes = self.rows * self.row_bytes
         self.conversion = {"src_type": "F8_E4M3", "dst_type": self.type_name, "scale_dtype": self.scale_dtype,
-                           "method": f"fp8 code x per-tensor {self.scale_dtype} scale, {self.type_name} "
-                                     f"{PLE_FP8_METHOD[quant]}",
+                           "method": (f"fp8 code x per-tensor {self.scale_dtype} scale, rounded once to BF16 "
+                                      "(nearest even)" if quant == "bf16" else
+                                      f"fp8 code x per-tensor {self.scale_dtype} scale, {self.type_name} "
+                                      f"{PLE_FP8_METHOD[quant]}"),
                            "scale": self.scale}
 
     def jobs(self):

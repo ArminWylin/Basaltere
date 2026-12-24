@@ -7,6 +7,8 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
@@ -64,6 +66,25 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
+    const auto& la = basalt::kernels::loop_adapter();
+    const bool looped = la.loaded();
+    const basalt::kernels::LoopStep* lstep = looped ? &la.step(cur_step) : nullptr;
+    if (looped && lstep->has_mixer) {
+        const int mi = la.mixer_index(l);
+        if (mi < 0) { err = "prefill: invalid loop mixer index"; return false; }
+        const int64_t rk = la.rank();
+        basalt::kernels::loop_mixer_prep_bf16(m.loop_mprev, la.d_mix_norm[(size_t) mi], m.loop_cat16, HC, N, T, EPS, m.cs);
+        m.gemm.bf16(m.loop_cat16, la.d_mix_a[(size_t) mi], m.loop_mid, T, rk, D);
+        basalt::kernels::loop_f32_to_bf16(m.loop_mid, m.loop_mid16, T * rk, m.cs);
+        m.gemm.bf16(m.loop_mid16, la.d_mix_b[(size_t) mi], m.loop_delta, T, D, rk);
+        r_widen(m.Rb, T * D, m.cs);
+        basalt::kernels::loop_mixer_finish(m.R, m.loop_delta,
+                                           la.d_mix_one_plus_dkappa_eff[(size_t) lstep->pass][(size_t) mi],
+                                           la.d_mix_gamma_eff[(size_t) lstep->pass][(size_t) mi],
+                                           m.R, HC, N, T, la.delta_rms_match(), EPS, m.cs);
+        r_narrow(m.Rb, T * D, m.cs);
+        normed = false;
+    }
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -126,7 +147,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
         // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
-        float* mixed32 = tap < 0 ? nullptr : m.mixed;
+        float* mixed32 = (tap < 0 || owner.df_tap_hc_mean_) ? nullptr : m.mixed;
         m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
         if (ready) {
@@ -141,10 +162,15 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
                         (const int8_t*) wu->i8, (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data,
                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
-        if (tap >= 0) {   // the chunk's last rows
+        if (tap >= 0 && (!looped || lstep->is_final_pass)) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
-            basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) tap * N, owner.df_ld_,
-                                               m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
+            if (owner.df_tap_hc_mean_)
+                basalt::kernels::hc_mean_bf16_to_f32_strided(m.Rb + (size_t) (T - nt) * D,
+                                                             owner.df_taps_ + (size_t) tap * N,
+                                                             owner.df_ld_, N, (int) HC, (int) nt, m.cs);
+            else
+                basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) tap * N, owner.df_ld_,
+                                                   m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
         }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
@@ -157,8 +183,12 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
         // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector)
         const int64_t nl = half == 0 ? l : l + 1;
-        const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
+        bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
                           !(half == 1 && basalt::kernels::cvec().covers(l));
+        if (looped && half == 1) {
+            const bool next_mixer = (cur_step + 1 < la.n_steps()) && la.step(cur_step + 1).has_mixer;
+            if (lstep->is_prelude_end || lstep->is_core_end || next_mixer) fuse = false;
+        }
         // TP=2: each card holds its half of this half's output, an FP32 partial (tp_bo32, or the MoE half's combine
         // still to run, tp_comb); the sum of the two is rounded to BF16 once, the one card's rounding of the product
         const Impl::TpComb tcb = m.tp_comb;
@@ -299,10 +329,16 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the
     // final norm), what the drafter's context rows hold at their positions
     // (the model's last layer, not this stage's: a prompt split's first stage ends at LE < n_layers, #2082)
-    if (owner.df_taps_ != nullptr)
+    if (owner.df_taps_ != nullptr && (!looped || lstep->is_final_pass))
         for (size_t k = 0; k < owner.df_layers_.size(); ++k)
             if ((int) k == last_layer_tap_slot(l, g.n_layers, owner.df_layers_)) {
                 const int64_t nt = owner.dflash2_tap_rows(T);
+                if (nt > 0 && owner.df_tap_hc_mean_) {
+                    basalt::kernels::hc_mean_bf16_to_f32_strided(m.Rb + (size_t) (T - nt) * D,
+                                                                 owner.df_taps_ + (size_t) k * N,
+                                                                 owner.df_ld_, N, (int) HC, (int) nt, m.cs);
+                    break;
+                }
                 const core::WeightRef *hn = m.wt->find("output_hc_norm.weight"), *hd = m.wt->find("output_hc_down.weight"),
                                       *hu = m.wt->find("output_hc_up.weight");
                 if (nt > 0 && hn && hd && hu) {

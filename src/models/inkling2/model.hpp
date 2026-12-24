@@ -3,6 +3,7 @@
 // the head rounded to Q8_0 as it loads), the token embedding in mapped host memory. With the layer split the second card
 // holds the later layers' weights, experts and caches instead (cards(), card_of()).
 #pragma once
+#include "basalt/kernels/zha.hpp"
 
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/progress.hpp"
@@ -78,6 +79,7 @@ public:
     model::PeerHooks* peer() const override { return peer_ ? const_cast<InklingModel*>(this) : nullptr; }
 
     const Pack& pack() const { return pack_; }
+    zha::Cache& hierarchy() const { return hierarchy_; }
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const uint8_t* head() const { return head_; }              ///< Q8_0 [n_vocab][n_embd]
@@ -298,6 +300,7 @@ private:
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override;
 
+    mutable zha::Cache hierarchy_;
     Pack pack_;
     model::ModelDesc desc_;
     std::vector<LayerWeights> layers_;
@@ -335,6 +338,8 @@ private:
     std::vector<Range> ranges_;
     std::vector<unsigned long long> staging_;   ///< granule-sized pieces (the driver maps whole allocations only)
     uint8_t* spill_host_ = nullptr;
+    void* spill_map_base_ = nullptr;
+    uint64_t spill_map_bytes_ = 0;
     std::vector<uint8_t*> spill_arena_;   ///< [layer] the layer's pinned arena (spill_host_ + its offset, null without a spill)
     // the elastic spill: the RAM experts the most routed first, each one's card copy (null: none)
     bool has_spill_ = false;

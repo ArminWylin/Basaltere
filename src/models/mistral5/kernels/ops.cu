@@ -420,12 +420,13 @@ constexpr int kScanWarps = 8;
 template <int N, int Warps = kScanWarps>
 __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
                                           const float* state, float* state_out, int rows, int heads,
-                                          float* __restrict__ out) {
+                                          float* __restrict__ out, int64_t ld_conv = 0) {
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * Warps + (threadIdx.x >> 5);   // head * kGdpV + v
     if (gw >= heads * kGdpV) return;
     const int h = gw / kGdpV, v = gw % kGdpV;
     const int cols = heads * kGdpK + heads * N * kGdpK + heads * N * kGdpV;
+    const int64_t cstride = ld_conv ? ld_conv : cols;
     const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
     float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
     float s[4];
@@ -435,7 +436,7 @@ __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const 
     ScanRow<N> cur, nxt;
     scan_load<N>(cur, conv, ab, heads, h, v, lane);
     for (int r = 0; r < rows; ++r) {
-        if (r + 1 < rows) scan_load<N>(nxt, conv + (size_t) (r + 1) * cols, ab + (size_t) (r + 1) * ld_ab, heads, h, v, lane);
+        if (r + 1 < rows) scan_load<N>(nxt, conv + (size_t) (r + 1) * cstride, ab + (size_t) (r + 1) * ld_ab, heads, h, v, lane);
 #pragma unroll
         for (int i = 0; i < 4; ++i) s[i] *= cur.decay;
 #pragma unroll
@@ -462,9 +463,9 @@ __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const 
 template <int N, int Warps = kScanWarps>
 __global__ void __launch_bounds__(Warps * 32)
 gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab, const float* state,
-                float* state_out, int rows, int heads, float* __restrict__ out) {
+                float* state_out, int rows, int heads, float* __restrict__ out, int64_t ld_conv = 0) {
     bk::pdl_wait();
-    scan_rows<N, Warps>(conv, ab, ld_ab, state, state_out, rows, heads, out);
+    scan_rows<N, Warps>(conv, ab, ld_ab, state, state_out, rows, heads, out, ld_conv);
 }
 
 // The kept prefix is the same for every layer. Replay the layers together without writing the window's outputs.
@@ -566,6 +567,7 @@ __global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__
     }
 }
 
+#if BASALT_CUDA_CC >= 90
 // gdp_scan_kernel's recurrence for a prompt slice: a row's dots of the state with k_0..k_{n-1} and q are taken together
 // before the row's steps (the state before the steps, decayed after the sum), the steps' coupling is the inner products
 // of gdp_gram: step j sees k_j . s + sum_{i<j} d_i (k_i . k_j), and the output is q . s + sum_j d_j (k_j . q).
@@ -719,6 +721,8 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
     for (int c = 0; c < 4; ++c)
         *reinterpret_cast<float4*>(orow + (c * 8 + part) * 4) = make_float4(s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]);
 }
+
+#endif
 
 // A warp per (row, head): kGdpV values, 2 a lane.
 template <bool MX>
@@ -902,11 +906,11 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
     switch (s.n) {
     case 1:
         bk::launch_pdl(gdp_scan_kernel<1>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                       s.heads, out);
+                       s.heads, out, (int64_t) 0);
         break;
     case 2:
         bk::launch_pdl(gdp_scan_kernel<2>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                       s.heads, out);
+                       s.heads, out, (int64_t) 0);
         break;
     case 3: {
         // A multi-row scan keeps two sets of inputs live. Four warps per
@@ -914,15 +918,15 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
         constexpr int W = 4;
         if (rows > 1)
             bk::launch_pdl(gdp_scan_kernel<3, W>, dim3((warps + W - 1) / W), dim3(W * 32), 0, st, conv, ab, ld_ab,
-                           state, state_out, rows, s.heads, out);
+                           state, state_out, rows, s.heads, out, (int64_t) 0);
         else
             bk::launch_pdl(gdp_scan_kernel<3>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                           s.heads, out);
+                           s.heads, out, (int64_t) 0);
         break;
     }
     case 4:
         bk::launch_pdl(gdp_scan_kernel<4>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                       s.heads, out);
+                       s.heads, out, (int64_t) 0);
         break;
     default: throw std::runtime_error("mistral5 gdp_scan: 1 to 4 Householder steps");
     }
@@ -961,6 +965,38 @@ void gdp_gram(const float* conv, int64_t ld, float* ab, int64_t ld_ab, int rows,
 
 void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                      const GdpShape& s, float* out, void* stream) {
+#if BASALT_CUDA_CC < 90
+    if (rows <= 0) return;
+    const int warps = s.heads * kGdpV;
+    const dim3 grid((unsigned) ((warps + kScanWarps - 1) / kScanWarps));
+    const cudaStream_t st = (cudaStream_t) stream;
+    switch (s.n) {
+    case 1:
+        bk::launch_pdl(gdp_scan_kernel<1>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
+                       s.heads, out, ld);
+        break;
+    case 2:
+        bk::launch_pdl(gdp_scan_kernel<2>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
+                       s.heads, out, ld);
+        break;
+    case 3: {
+        constexpr int W = 4;
+        if (rows > 1)
+            bk::launch_pdl(gdp_scan_kernel<3, W>, dim3((warps + W - 1) / W), dim3(W * 32), 0, st, conv, ab, ld_ab,
+                           state, state_out, rows, s.heads, out, ld);
+        else
+            bk::launch_pdl(gdp_scan_kernel<3>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
+                           s.heads, out, ld);
+        break;
+    }
+    case 4:
+        bk::launch_pdl(gdp_scan_kernel<4>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
+                       s.heads, out, ld);
+        break;
+    default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
+    }
+    check("gdp_scan_prompt");
+#else
     if (rows <= 0) return;
     const cudaStream_t st = (cudaStream_t) stream;
     // Share each staged query, key and record across twice as many values when two blocks per head fill the device.
@@ -985,6 +1021,7 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
     if (wide) go.template operator()<8>();
     else go.template operator()<4>();
     check("gdp_scan_prompt");
+#endif
 }
 
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,

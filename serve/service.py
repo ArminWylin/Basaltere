@@ -152,10 +152,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         kv_refused = None                               # "admit" or "grow": the KV pool had no room for it
         with self.status_lock:
             self.status["queued"] += 1
-            if not par:
-                self.waiting[id(wait_key)] = {"api": "anthropic" if path == "/v1/messages" else "openai",
-                                              "model": getattr(self.request_ctx, "model", None) or self.model,
-                                              "prompt_tokens": len(ids), "started": time.time()}
+            self.waiting[id(wait_key)] = {"api": "anthropic" if path == "/v1/messages" else "openai",
+                                          "model": getattr(self.request_ctx, "model", None) or self.model,
+                                          "prompt_tokens": len(ids), "started": time.time(), "live": live}
         try:
             turn = contextlib.ExitStack()
             if not (yield from self._wait_turn(cancel, wait_key, turn)):    # cancelled while queued
@@ -164,7 +163,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 return
             with turn:
                 try:
-                    self._start_request(st, rate, par, wait_key, path, ids, max_new)
+                    self._start_request(st, rate, par, wait_key, path, ids, max_new, live)
                     # restart a dead or unloaded engine; parallel requests serialize this start on the fifo
                     try:
                         with (self.fifo if par else contextlib.nullcontext()):

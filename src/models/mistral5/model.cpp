@@ -495,7 +495,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
     for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
+        if (el.gu_type == 39 && el.d_type == 39 &&
+            el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots

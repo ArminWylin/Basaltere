@@ -243,9 +243,9 @@ def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
 
 def splice_ple(a) -> None:
     """--splice BASE --ple-q Q --checkpoint DIR --out PACK: BASE (a qwen4exp pack built from DIR) with its n-gram table
-    rounded again from DIR's stored values as Q rows. The other tensors of gguf keep their bytes (and, when the table keeps
-    its size, their offsets); meta.tensors and the conversion record follow the new table; every other section is copied
-    byte for byte."""
+    taken from DIR's stored values again: Q rows rounded once, or BF16 rows kept as stored with --ple-q bf16. The other
+    tensors of gguf keep their bytes (and, when the table keeps its size, their offsets); meta.tensors and the conversion
+    record follow the new table; every other section is copied byte for byte."""
     import multiprocessing
     import checkpoint as C
     src, out = Path(a.splice), Path(a.out)
@@ -267,8 +267,9 @@ def splice_ple(a) -> None:
         ple = C.ple_table(ck, Q4.Spec.from_text_config(ck.text).ple_head_dim, quant=a.ple_q)
     except (S.ConvertError, Q4.SpecError) as e:
         die(str(e))
-    rec = [c for c in (meta.get("conversions") or {}).get("tensors") or [] if c.get("name") == name]
-    if len(rec) != 1:
+    convs = meta.setdefault("conversions", {}).setdefault("tensors", [])
+    rec = [c for c in convs if c.get("name") == name]
+    if len(rec) > 1:
         die(f"{src}: meta.conversions has {len(rec)} records of {name}")
     g_off, g_size = base.section("gguf")
     order = sorted(tens, key=lambda n: tens[n]["offset"])
@@ -298,7 +299,10 @@ def splice_ple(a) -> None:
         for n, o in zip(order, offs):
             tens[n]["offset"] = o
         t.update(type=ple.type_name, type_id=ple.type_id, bytes=ple.nbytes)
-        rec[0].update(ple.conversion)
+        if rec:
+            rec[0].update(ple.conversion)
+        else:
+            convs.append({"name": name, **ple.conversion})
         job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True

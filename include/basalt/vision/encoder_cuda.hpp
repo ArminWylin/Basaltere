@@ -31,6 +31,9 @@ public:
     /// When `pinned` is requested and the driver refuses page-locked memory, `stage` logs a warning and falls back to
     /// pageable host memory.
     bool stage(const Mmproj& mp, bool pinned, std::string& err);
+    /// Drop the detached encoder's host copy after warm-up. The next attach needs stage again.
+    void release_staging();
+    bool staged() const;
     bool create(std::string& err);
     size_t weights_bytes() const;
     /// Whether the staged weight image is page-locked (false when the driver refused pinning and the image is pageable).

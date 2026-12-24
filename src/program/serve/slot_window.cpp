@@ -381,6 +381,11 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             if (!sl.pend.empty()) ckd_finish();
             if (first && !first->emitted) first->mark(FirstTokenTiming::Checkpoint, Clock::now());
         }
+        if (sl.pend.empty()) {
+            const Clock::time_point now = Clock::now();
+            sl.pend_read_ms = std::chrono::duration<double, std::milli>(now - sl.t0).count();
+            sl.t0 = now;
+        }
         sl.gap_armed = false;   // the first window after a read is not judged
         return true;
     }
@@ -498,10 +503,15 @@ void Runtime::end_slot(int b, const char* fin) {
     // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot
     const SlotTally* tl = stats.slot(b);
     const LookupCounts lc = tl != nullptr ? tl->look : LookupCounts{};
-    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
+    const Clock::time_point now = Clock::now();
+    if (!sl.pend.empty()) {
+        sl.pend_read_ms += std::chrono::duration<double, std::milli>(now - sl.t0).count();
+        sl.t0 = now;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(now - sl.t0).count();
+    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld %.1f\n", b, (long long) sl.produced, fin, ms,
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
-                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files);
+                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files, sl.pend_read_ms);
     if (sl.decode_timing && sl.windows > 0) {
         const auto& timing = *sl.decode_timing;
         const auto adapt = slot_session(b).decode_adapt_stats();

@@ -205,6 +205,13 @@ public:
     /// the cache) is not touched, and a conversation dropped here is read again by the turn that would have resumed it.
     /// Answers one `CACHE conversations=N ram_mib=M disk_conversations=K disk_mib=L` line and the `CONV` figures.
     void clear_conversation_cache();
+    /// The memory trim (the `TRIM` command, POST /v1/trim; also run by the guard before it would stop a request):
+    /// parked conversations go to the disk tier, `deep` (between requests only) also writes the live conversation
+    /// there, then `trim_ram` gives memory back. Engine thread only. Returns the MiB free before and after.
+    std::pair<long long, long long> trim(bool deep, const char* why);
+    /// The give-backs that are safe from any thread: the mapped experts view, the pooled checkpoint blocks, the free
+    /// heap and the working set's unlocked pages. Returns the MiB it freed (by the OS reading).
+    long long trim_ram();
     /// capture_admit for a step of the disk tier that takes no whole image (a write from a session, a read with the
     /// K/V left in its files).  When RAM refuses it while the RAM tier holds conversations, those leave for the disk
     /// tier until RAM admits it or none is left to go (conversation_cache_to_store), and the caller waits for the
@@ -234,6 +241,7 @@ public:
     /// Idle conversations without a turn for --conversation-idle-seconds leave VRAM. True when one left.
     virtual bool expire_idle_conversations() { return false; }
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
+    virtual void vram_commit_sweep() {}   // a model on Windows gives back the commit its GPU allocations are charged
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};
     /// The model's expert counts so far (none for a dense model).
@@ -496,6 +504,7 @@ public:
     bool in_eof{};
     std::mutex ram_stop_mu{};
     std::string ram_stop_reason{};
+    std::atomic<int64_t> ram_trim_ms{-1};   // when the guard last trimmed at RamLevel::Critical (steady ms; -1: not)
     uint64_t guard_floor{};
     uint64_t ready_avail{};
     uint64_t ready_cgroup_avail{};
@@ -574,6 +583,7 @@ public:
         std::vector<int32_t> pend;
         int64_t pend_check = -1;
         bool pend_anchor = false;   ///< that turn checkpoint becomes the chain's anchor (ConversationCheckpoint::anchor)
+        double pend_read_ms = 0.0;   ///< ms spent reading deferred prompt tokens (w.reading), reported on BDONE
         // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
         // `sl = BSlot{}`, which resets these: the first window after admission is never judged
         bool gap_armed = false;

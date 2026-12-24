@@ -75,7 +75,7 @@ def gib(mib: int) -> str:
 
 class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
-    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "forced", "session", "prefix")
+    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "forced", "session", "prefix", "request_id")
 
     def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None, prefix: str = "",
                  forced: bool = False, at: float | None = None):
@@ -84,6 +84,7 @@ class Turn:
         self.replica, self.generation, self.session = svc, generation, session
         self.forced = forced
         self.prefix = prefix[:POOL_PREFIX_CHARS]
+        self.request_id = None
 
 
 def load_failure(name: str, e: Exception) -> Exception:
@@ -329,11 +330,12 @@ class Router(RouterStatus):
         return out
 
     def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "",
-             forced: bool = False) -> Turn:
+             forced: bool = False, request_id: str | None = None) -> Turn:
         """Take a turn for a model. Select the generation replica when the turn is granted."""
         key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
             session and svc in self.pools) else None
         turn = Turn(svc, generation=generation, session=key, prefix=prefix, forced=forced, at=self.clock())
+        turn.request_id = request_id
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
@@ -638,6 +640,17 @@ class Router(RouterStatus):
             return {**result, "replicas": [{"gpu": r.gpu_index, **(result if r is svc else r.vram(reserve_mib))}
                                           for r in self.pools[svc]]}
         return result
+
+    def trim(self):
+        """POST /v1/trim: every loaded model's engine trims; the reply is the shown model's."""
+        active = self.shown()
+        for svc in self.engines:
+            if svc is not active and svc.loaded():
+                try:
+                    svc.trim()
+                except (ValueError, EngineDied):
+                    pass
+        return active.trim()
 
     def trace(self):
         """POST /v1/trace: the shown model's flight recorder dump."""

@@ -178,7 +178,9 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         }
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+#if BASALT_CUDA_CC >= 90
         gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
+#endif
         gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
     }
     const bool chunk = w.prompt_rows(rows);
@@ -361,6 +363,15 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     return ids;
 }
 
+void grouped_experts(Work& w, const Geometry& g, const ExpertLayer& layer, const unsigned long long* table,
+                     const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+    const int pairs = rows * g.n_used;
+    bk::native_quantize_q8_1(lat, w.exq, g.n_latent, rows, st);
+    bk::moe_plan(ids, rows, g.n_used, g.n_expert, table, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, st);
+    bk::native_expert_grouped(layer.layout, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g.n_expert),
+                              pairs, w.exq, w.ex_scr, out, st);
+}
+
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids) {
     const int LT = g_.n_latent, k = g_.n_used;
     TierExperts& ex = *m_.experts();
@@ -370,8 +381,7 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
         bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
         bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     }
-    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
-    bk::native_expert_gateless(L, g_.clamp);
+    bk::NativeExpertLayout L = m_.pack().experts[(size_t) mw.layer].layout;
     L.colmajor_down = m_.tier() && m_.tier()->sparse_down();
     L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
     const int pairs = rows * k;

@@ -236,6 +236,7 @@ int device_sms() {
     return 128;
 }
 
+#if BASALT_CUDA_CC >= 100
 template <int kTok>
 void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
                          const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
@@ -257,6 +258,7 @@ void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const
         scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, a.block_size, a.cand_ids, a.cand_n);
     check_launch("idx_topk_l2");
 }
+#endif  // BASALT_CUDA_CC >= 100
 
 
 }  // namespace

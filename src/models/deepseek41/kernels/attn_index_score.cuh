@@ -62,8 +62,9 @@ __device__ __forceinline__ int eff_rows(const int32_t* pos, int n_tokens, int ra
     return min(cap, (pos[n_tokens - 1] + 1) / ratio);
 }
 
-// score[t][j] over j < n_comp for CacheFormat::Fp16 (only rows visible to a token of the call are written);
+// score[t][j] over j < n_comp (only rows visible to a token of the call are written);
 // -inf where the row is not visible to the token or its block is not a candidate.
+template <CacheFormat Format, int Stride = idx_row_bytes(Format)>
 __global__ void idx_score_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
                                  const int32_t* __restrict__ pos, const uint8_t* __restrict__ ik, int n_comp,
                                  int ratio, int block_size, const uint8_t* __restrict__ blk_ok, int blk_ld,
@@ -89,16 +90,21 @@ __global__ void idx_score_kernel(const float* __restrict__ iq, const float* __re
         float acc[kIdxHeads];
     #pragma unroll
         for (int h = 0; h < kIdxHeads; ++h) acc[h] = 0.f;
-        const uint8_t* row = ik + (size_t) j * (kIdxDim * 2);
+        const uint8_t* row = ik + (size_t) j * Stride;
         for (int c = 0; c < kIdxDim / 8; ++c) {
             float k[8];
-            const uint4 u = reinterpret_cast<const uint4*>(row)[c];
-            const __half2* hp = reinterpret_cast<const __half2*>(&u);
+            if constexpr (Format == CacheFormat::Fp8) {
+                // Four groups of eight E2M1 values share one exponent byte.
+                rows::fp4p_values<8>(reinterpret_cast<const uint32_t*>(row)[c], row[kIdxDim / 2 + c / 4], k);
+            } else {
+                const uint4 u = reinterpret_cast<const uint4*>(row)[c];
+                const __half2* hp = reinterpret_cast<const __half2*>(&u);
     #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 f = __half22float2(hp[i]);
-                k[2 * i] = f.x;
-                k[2 * i + 1] = f.y;
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = __half22float2(hp[i]);
+                    k[2 * i] = f.x;
+                    k[2 * i + 1] = f.y;
+                }
             }
     #pragma unroll
             for (int h = 0; h < kIdxHeads; ++h) {
@@ -147,6 +153,7 @@ __device__ __forceinline__ void cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 }
 
+#if BASALT_CUDA_CC >= 100
 // c += A (16 heads x 64 dims, E2M1 + UE8M0 scale per 32) * B (64 dims x 8 keys, same format).
 // sfa / sfb carry the step's two UE8M0 scale bytes in bits [15:0].
 __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1,
@@ -476,6 +483,7 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
     }
     cp_wait<0>();
 }
+#endif  // BASALT_CUDA_CC >= 100
 
 // Best score per block, plus 1e30 on the block holding the newest visible row.
 __global__ void block_max_kernel(const float* __restrict__ scores, const int32_t* __restrict__ pos, int n_comp,

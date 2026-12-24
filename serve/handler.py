@@ -20,7 +20,7 @@ from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStar
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
 from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, may_edit, origin_allowed, page_origin,
                             peer_of, remote_reason, url_host)
-from serve.live import AnswerNowRefused
+from serve.live import AnswerNowRefused, request_fields
 from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow
 from serve.router import POOL_PREFIX_CHARS, Router
@@ -77,6 +77,7 @@ OWN_PAGE_ROUTES = {
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
+    "/v1/trim": "the engine's memory can be trimmed",
     "/v1/trace": "a trace dump can be written",
     "/v1/cache/clear": "the conversation cache can be emptied",
     "/api/salty/propose": "a config change can be proposed",
@@ -112,7 +113,7 @@ WEB_PATHS = frozenset({
     "/api/salty/propose", "/api/salty/save", "/api/config/read", "/api/config/check",
     "/api/config/merge", "/api/config/save",
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
-    "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
+    "/v1/load", "/v1/unload", "/v1/vram", "/v1/trim", "/v1/trace", "/v1/cache/clear",
 })
 WEB_PREFIXES = ("/web/", "/fonts/")
 BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/redoc"})
@@ -265,7 +266,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             break
                     prefix = "".join(chunks)
             self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
-                                    prefix=prefix, forced=forced)
+                                    prefix=prefix, forced=forced, request_id=live.id if live else None)
             if not router.wait(self.turn, 0):
                 cancel, beat = self._client_cancel(), time.monotonic()
                 while not router.wait(self.turn, router.poll_s(self.turn, TURN_POLL_S)):
@@ -530,6 +531,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 with shown.status_lock:
                     s = dict(shown.status)
                     live = list(shown.live_reqs.values())
+                    if live or s.get("busy"):
+                        current = live[-1][0] if live else shown.status
+                        s.update(request_fields(shown.slot_requests.get(id(current))))
                     if live:                          # batch mode: self.status is a start-time copy;
                         st = dict(live[-1][0])        # serve the newest request
                         st.setdefault("started", shown.status.get("started"))
@@ -748,6 +752,13 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._json(200, router.live.answer_now(rid, None if rid else self._session_id(req)))
                     except AnswerNowRefused as e:
                         self._json(e.status, e.body())
+                    return
+                if path == "/v1/trim":                       # move conversations to disk, give RAM back
+                    try:
+                        out = router.trim()
+                        self._json(409 if out.get("status") == "busy" else 200, out)
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
                 if path == "/v1/vram":                       # resize the VRAM reserve
                     r = req.get("reserve_mib")

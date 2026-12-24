@@ -9,6 +9,8 @@
 #include "../../../program/tokenizer/unicode_flags.hpp"
 #include "../../../program/cli/tokens.hpp"
 
+#include <algorithm>
+
 namespace basalt::models::qwen4exp::serve {
 
 int64_t Engine::gpu_slots() const {
@@ -190,6 +192,7 @@ Engine::~Engine() {
         (void) cudaDeviceSynchronize();
         for (cudaEvent_t event : loan_return_.events) cudaEventDestroy(event);
         if (loan_return_.stream != nullptr) cudaStreamDestroy(loan_return_.stream);
+        release_adapt_stage();
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
@@ -262,7 +265,7 @@ std::string Engine::info_words() {
     std::snprintf(line, sizeof line,
                   "kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                   "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
-                  "vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
+                  "vram_free_mib=%lld cvec=%s ablate=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                   "conversation_cache_mib=%lld conversation_cache_slots=%d "
                   "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d "
                   "ram_experts_mib=%lld ",
@@ -272,7 +275,7 @@ std::string Engine::info_words() {
                   (long long) slots_all, (long long) mib_all,
                   (long long) slots_primary, (long long) mib_primary,
                   o.spec,
-                  (long long) (free_b >> 20), cvec_summary.c_str(),
+                  (long long) (free_b >> 20), cvec_summary.c_str(), ablate_summary.c_str(),
                   (long long) ((o.mmap_experts ? src.resident_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20),
                   pool.workers(), o.pcie_frac,
                   (long long) o.conversation_cache_mib, o.conversation_cache_slots,
@@ -293,6 +296,8 @@ int Engine::init() {
     if (const int code = init_tiers()) return code;
     if (const int code = init_memory()) return code;
     if (const int code = capture_windows()) return code;
+    // Keep staging through tier sizing so the RAM copy cannot use the first image's upload budget.
+    if (o.vision_in_engine) vis_enc.release_staging();
     return init_slots();   // (it reads what the tiers and the windows set: the adaptive tier, the window width)
 }
 

@@ -96,7 +96,13 @@ model::Result InklingModel::discard_start_experts(size_t first_buffer) {
         staging_.pop_back();
     }
     if (spill_host_) {
-        if (model::Result r = checked(cudaFreeHost(spill_host_), "cudaFreeHost"); !r.ok()) return r;
+        if (spill_map_base_) {
+            platform::free_region(spill_map_base_, spill_map_bytes_);
+            spill_map_base_ = nullptr;
+            spill_map_bytes_ = 0;
+        } else if (model::Result r = checked(cudaFreeHost(spill_host_), "cudaFreeHost"); !r.ok()) {
+            return r;
+        }
         spill_host_ = nullptr;
     }
     for (LayerWeights& w : layers_) {
@@ -135,16 +141,18 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             host_at[(size_t) l] = host;
             host += (uint64_t) spill_.n_spill[(size_t) l] * layers_[(size_t) l].expert_stride;
         }
-        const auto status = cudaHostAlloc((void**) &spill_host_, host, cudaHostAllocPortable);
-        if (status != cudaSuccess) {
-            std::string why = "cannot pin " + std::to_string(host >> 20) +
-                              " MiB of RAM for the experts that leave the card: " + cudaGetErrorString(status);
-            uint64_t limit = 0;
+        if (cudaHostAlloc((void**) &spill_host_, host, cudaHostAllocPortable) != cudaSuccess) {
+            cudaGetLastError();
+            platform::RegionBacking backing = platform::RegionBacking::NormalPages;
             std::string note;
-            if (core::host_pin_budget(limit, note))
-                why += ". Estimated pin budget " + std::to_string(limit >> 20) + " MiB (" + note + ")";
-            return fail(why + ". All spilled experts need page-locked RAM. Free VRAM to reduce the spill or "
-                        "use a smaller pack. Page file space cannot back pinned pages" + platform::commit_headroom_note());
+            spill_host_ = static_cast<uint8_t*>(
+                platform::alloc_region(host, backing, note, "", 0, spill_map_base_, spill_map_bytes_));
+            if (!spill_host_)
+                return fail("cannot allocate " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card" +
+                            (note.empty() ? "" : " (" + note + ")") + platform::commit_headroom_note());
+            basalt::log::warn("basalt inkling2",
+                              "experts in RAM: could not pin %llu MiB (using pageable RAM%s)",
+                              (unsigned long long) (host >> 20), note.empty() ? "" : (", " + note).c_str());
         }
         std::memset(spill_host_, 0, host);
         for (uint64_t at = 0; at < spill_.staging; at += gran) {

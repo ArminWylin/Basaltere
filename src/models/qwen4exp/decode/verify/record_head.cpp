@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -27,7 +28,7 @@ using namespace verify_detail;
 bool Verifier::WindowRecorder::head() {
     using namespace basalt::kernels;
     // ---- the head, T columns, and the argmax of each
-    stamp(g.n_layers, 0);
+    stamp(v_.n_steps_, 0);
     {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
@@ -80,7 +81,10 @@ bool Verifier::WindowRecorder::head() {
         for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
             if (v_.df_layers_[k] + 1 == g.n_layers) {
                 taps_last = true;
-                copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
+                if (v_.df_tap_hc_mean_)
+                    hc_mean_f32_strided(Rt(0), v_.df_taps_ + k * N, v_.df_ld_, N, (int) HC, T, cs);
+                else
+                    copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
             }
         if (taps_last && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
             cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
@@ -218,7 +222,7 @@ bool Verifier::WindowRecorder::head() {
             sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
         }
     }
-    stamp(g.n_layers, 1);
+    stamp(v_.n_steps_, 1);
     return true;
 }
 

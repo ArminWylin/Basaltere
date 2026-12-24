@@ -12,6 +12,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/prompt_iq.hpp"
 
 #include <algorithm>
 
@@ -109,13 +110,16 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     {
         bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
         bk::native_expert_gateless(L, g.clamp);
-        w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
+        if (!chunk) w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
+        const int64_t scr_floats =
+            chunk ? (int64_t) ((bk::native_expert_scratch_bytes(L, std::max<int>((int) (RW * g.n_used), iq::kEntries)) + 3) / 4) : 0;
+        w.ex_rows = share ? scratch : f(pairs);
+        // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
+        w.score_cap = std::max<int64_t>({(int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0, scr_floats});
+        w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
+        w.scores = chunk ? f(w.score_cap) : temp(w.score_cap, w.upd);
+        if (chunk) w.ex_scr = w.scores;
     }
-    w.ex_rows = share ? scratch : f(pairs);
-    // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
-    w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
-    w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
-    w.scores = temp(w.score_cap, w.upd);
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
     w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
     w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));

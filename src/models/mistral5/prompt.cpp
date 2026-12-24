@@ -16,6 +16,7 @@
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
+#include "models/mistral5/prompt_iq.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
@@ -134,6 +135,11 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    // The MTP layer runs on the window path. Its MXFP4 weights do not require full-layer prompt staging.
+    const auto& layers = m_.pack().experts;
+    selective_ = !m_.tier()->peer() && std::none_of(layers.begin(), layers.begin() + m_.geo().n_moe, [](const ExpertLayer& e) {
+        return e.gu_type == kTypeMxfp4 && e.d_type == kTypeMxfp4;
+    });
     return open_bounce(err);
 }
 
@@ -215,6 +221,8 @@ void PromptPath::free_all() {
     bufs_.owned.clear();
     bufs_.base = nullptr;
     bufs_.left = 0;
+    if (file_buf_) cudaFreeHost(file_buf_);
+    file_buf_ = nullptr;
     staging_ = nullptr;
     stage_n_ = 0;
     *w_ = Work{};
@@ -225,7 +233,7 @@ void PromptPath::free_all() {
     hold_ = false;
 }
 
-int PromptPath::pass_limit() const { return kPassChunks; }
+int PromptPath::pass_limit() const { return selective_ ? 1 : kPassChunks; }
 
 void PromptPath::use(int s) {
     const bool tail = s >= pass_cap();   // the short last chunk's
@@ -263,7 +271,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
             most = std::max(most, n);
         }
-        return most;
+        return selective_ ? std::min(most, iq::kGroup) : most;
     };
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
     uint64_t own = work_bytes(rows_) + kMargin;
@@ -301,7 +309,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                                            most > 0 ? staging + kStageRoom : 0);
         if (avail >= need) break;
         // without partial_lend (homes on the card, or non-VMM copies), drop grown ext slots before narrowing the chunk
-        if (!shrunk && !tier->partial_lend()) {
+        if (!shrunk && !tier->partial_lend() && !tier->frozen()) {
             shrunk = true;
             tier->shrink();
             tier->settle();
@@ -352,7 +360,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
     // several reads the same numbers. Their streams were lent room above where the tier could give it; else the room left.
     int pass = 1;
-    if (most > 0 && rows > rows_) {
+    if (!selective_ && most > 0 && rows > rows_) {
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             err = "cannot query free memory for prompt passes";
@@ -381,6 +389,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     pass_streams_.assign(1, w_->streams);
     pass_io_.assign(1, w_->io);
+    if (selective_) {
+        if (most && tier->reads_open() &&
+            cudaHostAlloc((void**) &file_buf_, 2 * (size_t) most * slot, cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            file_buf_ = nullptr;   // mapped file fallback
+        }
+        began_ = true;
+        return true;
+    }
     for (int s = 1; s < pass; ++s) {
         bool ok = true;
         float* sb = (float*) bufs_.take((size_t) rows_ * kStreams * g.n_embd * 4, ok);
@@ -462,7 +479,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 ram_[(size_t) l].push_back(x);
             }
             up[(size_t) l * NE + e] = dev;
-            dn[(size_t) l * NE + e] = dev + L.down_off;
+            dn[(size_t) l * NE + e] = dev + m_.pack().experts[(size_t) l].layout.down_off;
         }
     }
     if (ready) {
@@ -492,6 +509,11 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     began_ = false;
     cudaStreamSynchronize(st);
     free_all();
+    if (used_) {
+        basalt::log::info("basalt mistral5", "prompt experts: %lld used, %lld copied, %lld from file",
+                          (long long) used_, (long long) transfers_, (long long) file_count_);
+        used_ = transfers_ = file_count_ = 0;
+    }
     return restore_tier(st, err);
 }
 
@@ -622,7 +644,7 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 }
 
 void PromptPath::start(cudaStream_t st) {
-    first_pending_ = staging_ && m_.geo().n_moe > 0;
+    first_pending_ = staging_ && !selective_ && m_.geo().n_moe > 0;
     if (!first_pending_) return;
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
     cudaEventRecord(done_[1], st);
@@ -800,13 +822,24 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
+    if (selective_) return iq_experts(l, lat, ids, rows, out, st);
+    const ExpertLayer& layer = m_.pack().experts[(size_t) l];
     const int NE = g.n_expert, LT = g.n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    const auto* up = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);
+    const bool mx4 = layer.gu_type == kTypeMxfp4 && layer.d_type == kTypeMxfp4;
+    if (mx4) mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+    if (mx4) {
+        const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
+        expert_products(g, eb_, up, reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_,
+                        rows, ids, rows, (int64_t) rows * g.n_used, out, st, colmajor_dn,
+                        m_.tier() && m_.tier()->fmt(l).down_sectors);
+    } else {
+        // The native products use one window of scratch, even for a much longer staged prompt.
+        for (int r = 0; r < rows; r += kRows)
+            grouped_experts(*w_, g, layer, up, lat + (size_t) r * LT, ids + (size_t) r * g.n_used,
+                            std::min(kRows, rows - r), out + (size_t) r * g.n_used * LT, st);
+    }
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.

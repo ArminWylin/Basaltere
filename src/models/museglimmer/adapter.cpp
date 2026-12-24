@@ -67,15 +67,26 @@ public:
     int max_slots() const override { return kMaxSlots; }
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // --kv: the attention caches
-    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"zha", true}}; }
     // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
-        return draft_block(o.model);
+        if (o.kv == "zha") return 0;
+        return draft_block(o.model, true);
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
-        const int block = draft_block(o.model);
+        if (o.kv == "zha") {
+            if ((o.spec_given && o.spec != 0) || o.max_running > 1) {
+                basalt::log::error("basalt museglimmer", "--kv zha requires --spec 0 and --max-running 1");
+                return 2;
+            }
+            o.lossy.push_back({"--kv=zha", "--kv zha approximates distant attention using chunk summaries"});
+            o.suffix_draft = 0;
+            o.spec = 0;
+            return std::nullopt;
+        }
+        const int block = draft_block(o.model, !o.spec_given);
         if (o.spec_given && (o.spec < 0 || o.spec > kRows)) {
             basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d", o.spec, kRows);
             return 2;
@@ -97,10 +108,13 @@ public:
 private:
     static constexpr int kMaxSlots = 64;
     // the drafter's block (its widest window) when the pack holds one, else 0
-    static int draft_block(const std::string& path) {
+    static int draft_block(const std::string& path, bool automatic = false) {
         core::ModelFile file;
         std::string err;
         const core::Json* kv = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
+        // The compressed packs target small cards. Keep the optional drafter out of the default memory plan.
+        const auto* native = kv ? kv->get("museglimmer.native_gguf") : nullptr;
+        if (automatic && kv && ((native && native->b) || file.meta().get("stq"))) return 0;
         const core::Json* n = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
         return n ? std::min(kRows, (int) n->num()) : 0;
     }
