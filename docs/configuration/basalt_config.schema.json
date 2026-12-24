@@ -195,6 +195,7 @@
     "cvec-dir": {"type": ["string", "number"], "description": "Flash-Next only. Each layer's own direction, or layer L's everywhere."},
     "ablate": {"type": ["string", "number"], "description": "Flash-Next and Qwen4-35B-A3B: a `controlvector` GGUF of `direction.<layer>` unit rows at layers 1 to the last (layer 0 carries none), projected out of the stream after the FFN write (`h <- h - (h.v) v`)."},
     "prefill": {"type": ["string", "number"], "description": "Flash-Next only. Prompt chunk size."},
+    "fused-prefill": {"enum": ["auto", "on", "off"], "description": "Flash-Next only. The fused int8 prompt kernels; auto = when they do not cut the chunk."},
     "no-pool": {"type": "boolean", "description": "Skip the CPU expert pool: the GPU-only floor."},
     "dump-mixed": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},
     "dump-final-r": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},

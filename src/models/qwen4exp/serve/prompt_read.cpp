@@ -4,6 +4,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/program/image_loan.hpp"
+#include "loans.hpp"
+#include "prompt_chunk.hpp"
 #include "prompt_read.hpp"
 #include "slot_read.hpp"
 #include "tp_prompt_coord.hpp"
@@ -278,6 +281,58 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
     return false;
 }
 
+// Before a prompt read settles for a chunk below the full-cache ceiling: return only the active slot's spare elastic
+// KV (cells past the request's prompt and window; live slots, checkpoints and reused prefixes are within that keep),
+// regrow the cache into the room, and relend so chunk_full can be restored.  Best effort: a failed reclaim leaves the
+// read on its current chunk rather than failing the request.
+bool Engine::reclaim_prompt_kv(int slot, int64_t last, std::string& e) {
+    const int64_t ceiling = chunk_full > 0 ? chunk_full : o.prefill_chunk;
+    if (ceiling <= 0 || o.prefill_chunk >= ceiling || kv_floor <= 0 || !xcache.segmented() || !stages.empty()) return true;
+    for (const PfPart& p : pf_parts)
+        if (!p.lent.empty()) return true;   // a loan is out: the next read/pass reclaims when it is back
+    const int nslots = std::max(1, o.batch);
+    const int active = slot >= 0 ? slot : 0;
+    const int64_t positions = std::max<int64_t>(0, last + 1 + prompt_max_window());
+    std::vector<basalt::program::KvHold> holds;
+    std::vector<basalt::core::SessionState*> states;
+    holds.reserve((size_t) nslots);
+    states.reserve((size_t) nslots);
+    for (int b = 0; b < nslots; ++b) {
+        basalt::core::SessionState& s = slot_state(b);
+        const int64_t backed = basalt::core::session_kv_cells(s);
+        const int64_t keep = b == active ? prompt_kv_hold(backed, cells_needed(s, positions), true).keep : backed;
+        holds.push_back({backed, keep, b == active});
+        states.push_back(&s);
+    }
+    int64_t given = 0;
+    for (const auto& [b, keep] : basalt::program::kv_giveback_order(holds, o.batch > 0 ? 0 : kv_floor)) {
+        basalt::core::SessionState& s = *states[(size_t) b];
+        const int64_t before = basalt::core::session_kv_cells(s);
+        std::string re;
+        if (!kv_release(s, keep, re, false)) {
+            basalt::log::warn("basalt serve", "elastic KV reclaim: %s", re.c_str());
+            break;
+        }
+        given += std::max<int64_t>(0, before - basalt::core::session_kv_cells(s));
+    }
+    const int64_t before_slots = xcache.slots();
+    const int64_t before_chunk = o.prefill_chunk;
+    std::string re;
+    const bool regrown = cache_regrow_side(kv_side(0), re, true);
+    if (!regrown) {
+        basalt::log::warn("basalt serve", "elastic KV reclaim: %s", re.c_str());
+        res_upload();
+    }
+    relend();
+    const int64_t after_slots = xcache.slots();
+    if (given > 0 || after_slots != before_slots || o.prefill_chunk != before_chunk)
+        basalt::log::info("basalt serve", "elastic KV reclaim: %lld spare cells given back, expert cache %lld -> %lld "
+                             "slots, prompt chunk %lld -> %lld", (long long) given, (long long) before_slots,
+                             (long long) after_slots, (long long) before_chunk, (long long) o.prefill_chunk);
+    e.clear();
+    return true;
+}
+
 // What a read of `tokens` tokens on an idle card lacks for buffers of its own (lend's own-memory test, its chunk at the
 // full ring depth): the free memory it wants beyond what the card has.  0 where lend would not take memory of its own.
 uint64_t Engine::read_room_wanted(int64_t tokens) {
@@ -308,7 +363,8 @@ std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk) {
     }
     // the held region goes back before a bigger one is taken (lend), so its bytes count as free
     const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
-    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + kOwnHeadroom;
+    const uint64_t floor = prompt_floor((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20,
+                                        o.vram_reserve_given, !multi_gpu && o.batch <= 1);
     return own_buffers_fit(free_now, floor, need) ? 0 : floor + need - std::min<uint64_t>(free_now, floor + need);
 }
 
@@ -339,6 +395,11 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // the full depth is restored on the way out for the sizing done elsewhere
     basalt::prefill::Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);
     struct RingReset { ~RingReset() { basalt::prefill::Prefill::set_ring_depth(kFullRing); } } ring_reset;
+    // A transient KV grow may have lowered the loan chunk; try to get the spare KV and cache slots back before settling
+    // for the smaller chunk.  Only a loaned part can use them.
+    bool loaned = false;
+    for (const PfPart& p : rt_.pf_parts) loaned = loaned || p.first >= 0;
+    if (loaned && !rt_.reclaim_prompt_kv(slot_, last, e)) return false;
     // what this segment needs, capped by the configured chunk: a request lends only what its own
     // prompt needs, so a large chunk costs a short prompt nothing
     // A bare `auto` reads a prompt in equal chunks of at most this many tokens: past a few thousand tokens
@@ -386,8 +447,6 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     rt_.sp.set_head_chunk(head_tok);
     // the loans lie in every loaned part's cache for the shared chunk relend() chose (the least over the parts): a read
     // never asks for a bigger one
-    bool loaned = false;
-    for (const PfPart& p : rt_.pf_parts) loaned = loaned || p.first >= 0;
     const int64_t want = loaned && rt_.o.prefill_chunk > 0 ? std::min<int64_t>(want_full, rt_.o.prefill_chunk) : want_full;
     if (want <= 0) {
         e = "prefill: cannot lend buffers for an empty request segment";
@@ -414,7 +473,8 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             bool mem_read = false;
             const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20;
             // the headroom the slots' cells and any other allocation need while the read runs
-            const uint64_t own_floor = reserve + rt_.kOwnHeadroom;
+            const uint64_t own_floor =
+                prompt_floor(reserve, rt_.o.vram_reserve_given, !rt_.multi_gpu && rt_.o.batch <= 1);
             // a bigger region than the part holds: the held one goes back first, so its bytes count as free below
             // (the prompt path is idle inside `lend`, and `relayout` needs nothing of an earlier layout)
             if (p.own != nullptr && p.own_bytes < need) free_own(p);

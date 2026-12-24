@@ -83,7 +83,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // 8-bit copies (hc8)
         if (!basalt::core::hc_fp8_read(model_file, merr)) return fatal_start_error(o.model + ": " + merr);
         const bool hc_fp8 = basalt::core::hc_fp8_loaded();
-        if (srcs.dense.empty() || srcs.dense_index.empty() || (!hc_fp8 && srcs.hc8.empty()) ||
+        // a build with no FP8 tensor core decodes hc_fp8 into the 8-bit copies at open (core/pack86.cpp), so the
+        // load has its copies even though the pack carries no hc8 section
+        const bool hc8_copies = !srcs.hc8.empty() || !basalt::core::hc8_all().empty();
+        if (srcs.dense.empty() || srcs.dense_index.empty() || (!hc_fp8 && !hc8_copies) ||
             (!dense_pack && (srcs.experts.empty() || srcs.experts_layout.empty()))) {
             return fatal_start_error(o.model + (dense_pack ? " lacks the dense, dense.index or hc8 section"
                                                            : " lacks the dense, dense.index, experts, experts.layout or hc8 section"));
@@ -147,7 +150,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 }
             }
         }
-        if (!hc_fp8) {   // the 8-bit hyper-connection copies
+        if (!hc_fp8 && !srcs.hc8.empty()) {   // the 8-bit hyper-connection copies, from the pack's own section
             std::map<std::string, basalt::core::Hc8Copy> table;
             if (!basalt::core::hc8_read(srcs.hc8, table, merr)) {
                 return fatal_start_error(o.model + ": " + merr);
@@ -555,6 +558,28 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (sam != basalt::prefill::Prefill::kStreamAllMinDefault)
             basalt::log::info("basalt generate", "prompt chunks stream every expert from %lld tokens on (%.1f GB/s link)",
                               (long long) sam, main_link_gbps);
+    }
+    // An NVFP4 pack paired with a peer GPU lacking FP4 tensor cores (sm_8x) caps peer prefill at kPeerNoFp4Rows (767),
+    // well below kStreamAllMinDefault (2048). Leaving stream_all_min at kStreamAllMinPeer (6144) disables stream_all and
+    // fp4_fused for 2048..6143-token chunks (including pp4096) even though the peer takes none of those chunks.
+    if (o.peer_device >= 1 && !split_mode && !dense_pack) {
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        const bool nvfp4_all = lay.native && !lay.fmt.empty() &&
+                               std::all_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
+                                   return f.gu_type == 40 && f.up_type == 40 && f.d_type == 40;
+                               });
+        int pmajor = 0;
+        if (nvfp4_all &&
+            cudaDeviceGetAttribute(&pmajor, cudaDevAttrComputeCapabilityMajor, o.peer_device) == cudaSuccess &&
+            pmajor < 10) {
+            const int64_t sam = main_link_gbps > 0.0
+                ? stream_all_min_for_gbps(main_link_gbps, basalt::prefill::Prefill::kStreamAllMinDefault,
+                                          basalt::prefill::Prefill::kStreamAllMinCap)
+                : basalt::prefill::Prefill::kStreamAllMinDefault;
+            basalt::prefill::Prefill::set_stream_all_min(sam);
+            basalt::log::info("basalt generate", "NVFP4 with sm_%d peer (peer prefill <= 767): prompt chunks stream "
+                                 "every expert from %lld tokens on", pmajor, (long long) sam);
+        }
     }
     if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
         basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "

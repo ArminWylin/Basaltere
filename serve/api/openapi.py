@@ -365,7 +365,7 @@ def spec(version: str | None = None) -> dict:
     """The document. `version` is the engine's build when the server knows one, else None."""
     return {
         "openapi": OPENAPI,
-        "info": {"title": "Basalt", "version": version or "0",
+        "info": {"title": "Basaltere", "version": version or "0",
                  "summary": "a local inference engine for NVIDIA Blackwell: one OpenAI-shaped server, three APIs",
                  "license": {"name": "MIT"}},
         "servers": [{"url": "./"}],   # the document's own place: a proxy prefix keeps every API call under it
@@ -384,7 +384,7 @@ _DOCS = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Basalt API — {title}</title>
+<title>Basaltere API — {title}</title>
 {head}
 </head>
 <body>

@@ -338,6 +338,19 @@ def may_save(client_address, headers, api_key: str, names=()) -> bool:
 def on_this_machine(client_address, headers) -> bool:
     """Whether a request is from the server's own page in a browser on this machine, key or not."""
     return own_page(headers) and not _elsewhere(client_address, headers)
+def loopback_request(client_address, headers) -> bool:
+    """A request from this machine with no proxy in front of it: a loopback peer, no forwarding header and one
+    Host only a client of this machine sends. The local half of remote_reason without its Origin rule: the
+    server's own page is a client of its own machine too."""
+    if not loopback_peer(peer_of(client_address)):
+        return False
+    if headers is None or headers.defects or headers.get_payload():
+        return False
+    names = [k.lower().replace("_", "-") for k in headers.keys()]
+    if any(n in FORWARDING_HEADERS or n.startswith(FORWARDING_PREFIXES) for n in names):
+        return False
+    hosts = headers.get_all("Host") or []
+    return len(hosts) == 1 and _loopback_host(hosts[0])
 
 
 def origins_of(value, key: str, wildcard: bool) -> list[str]:

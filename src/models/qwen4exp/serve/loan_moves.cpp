@@ -76,4 +76,9 @@ bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_
     return need_bytes > 0 && free_bytes > reserve_bytes && need_bytes <= free_bytes - reserve_bytes;
 }
 
+uint64_t prompt_floor(uint64_t reserve_bytes, bool reserve_given, bool solo) {
+    if (!solo) return reserve_bytes + (1ull << 30);
+    return reserve_given ? reserve_bytes : std::min<uint64_t>(reserve_bytes, 128ull << 20);
+}
+
 }  // namespace basalt::models::qwen4exp::serve

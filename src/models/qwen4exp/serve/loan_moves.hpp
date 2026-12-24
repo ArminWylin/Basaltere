@@ -100,4 +100,10 @@ int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t*
 /// leaves the cache for the read, and the decoding slots compute every expert where they did before it.
 bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_bytes);
 
+/// The free-VRAM floor a prompt read's own buffers keep above (own_buffers_fit's `reserve_bytes`): the reserve plus
+/// 1 GiB while decoding slots run beside the read (their elastic KV grows out of free memory), the reserve alone
+/// for a read that owns the card with an explicit reserve (the reserve is the protection the operator asked for),
+/// and at most 128 MiB over it for a solo read on the automatic reserve.
+uint64_t prompt_floor(uint64_t reserve_bytes, bool reserve_given, bool solo);
+
 }  // namespace basalt::models::qwen4exp::serve

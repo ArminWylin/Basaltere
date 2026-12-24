@@ -1055,6 +1055,10 @@ void plan_blocks(const int32_t*, int, int32_t*, void*) {
     basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
     std::exit(1);
 }
+void plan_blocks_w4(const int32_t*, int, int32_t*, void*) {
+    basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
+    std::exit(1);
+}
 void quantize_tokens(const float*, int64_t, int64_t, int64_t, void*, void*) {
     basalt::log::error("basalt", "prefill mxfp8 requires sm_120+ block-scaled MMA");
     std::exit(1);

@@ -71,8 +71,11 @@ int64_t Engine::read_kv_vram_room(int side, int64_t reserve) const {
     // (kv_ceiling_note runs inside a stage's kv_fit_side / kv_release_side). One card: -1, no switch.
     const basalt::core::OnDevice on(side > 0 ? stages[(size_t) side - 1]->dev : (stages.empty() ? -1 : 0));
     const size_t base_res = o.vram_reserve_mib > 0 ? ((size_t) o.vram_reserve_mib << 20) : 0;
+    const bool card_free = o.vram_reserve_given && basalt::platform::gpu_memory_pages();
     size_t avail_b = 0, free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info_after_reserve(base_res, &avail_b, &total_b) == cudaSuccess) {
+    const cudaError_t me = card_free ? basalt::core::gpu_mem_info_after_reserve_card(base_res, &avail_b, &total_b)
+                                     : basalt::core::gpu_mem_info_after_reserve(base_res, &avail_b, &total_b);
+    if (me == cudaSuccess) {
         if (avail_b > 0) free_b = avail_b + base_res;
         else (void) basalt::core::gpu_mem_info(&free_b, &total_b);
     } else if (repro_budget(side)) {
@@ -355,7 +358,7 @@ bool Engine::pipe_give_back(std::string& e) {
 // layer's most-routed expert that no GPU holds and RAM does
 bool Engine::cache_regrow(std::string& e) { return cache_regrow_side(kv_side(0), e); }
 
-bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
+bool Engine::cache_regrow_side(const KvSide& sd, std::string& e, bool elastic_reclaim) {
     basalt::core::ExpertCache& xc = *sd.cache;
     if (!xc.segmented()) return true;
     // a full-size cache may still owe slots their experts: an earlier refill whose copies failed left its entries listed
@@ -368,7 +371,9 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - kv_mapped_at).count() < 15.0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
+    // absorb paged-driver jitter without thrashing; a prompt reclaim has just freed KV cells for this cache and needs
+    // the same reserve + window-graph headroom kv_fit kept, or it cannot map the tail back to its pre-grow size
+    const int64_t cushion = basalt::platform::gpu_memory_pages() && !elastic_reclaim ? (64LL << 20) : 0;
     const int64_t room = xc.mapped_bytes() >= xc.full_bytes() ? 0 :
         read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
     if (room <= 0 && !owed) return true;
@@ -818,8 +823,10 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     int64_t reserve = ((int64_t) o.vram_reserve_mib << 20) + keep_free;
     const auto read_live_free = [&](size_t& out) -> cudaError_t {
         const size_t base_res = o.vram_reserve_mib > 0 ? ((size_t) o.vram_reserve_mib << 20) : 0;
+        const bool card_free = o.vram_reserve_given && basalt::platform::gpu_memory_pages();
         size_t avail = 0, tb = 0;
-        const cudaError_t me = basalt::core::gpu_mem_info_after_reserve(base_res, &avail, &tb);
+        const cudaError_t me = card_free ? basalt::core::gpu_mem_info_after_reserve_card(base_res, &avail, &tb)
+                                         : basalt::core::gpu_mem_info_after_reserve(base_res, &avail, &tb);
         if (me != cudaSuccess) return me;
         if (avail > 0) { out = avail + base_res; return cudaSuccess; }
         return basalt::core::gpu_mem_info(&out, &tb);

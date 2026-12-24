@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 da95b04615e15cc16613135d72e664964db4f5f06fe691127218120a6fe7d631
+// table sha256 ac6cb26ce2c0473b3738515953aacea466fbe351815cf73edc1f8eeea3868a1a
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -69,6 +69,7 @@ BASALT_FLAG(expert_profile, "--expert-profile", String, true, false, 0x0, 0x0, 0
 BASALT_FLAG(expert_profile_save, "--expert-profile-save", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(expert_profile_save_every, "--expert-profile-save-every", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(force_zero_doorbell, "--force-zero-doorbell", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(fused_prefill, "--fused-prefill", Choice, false, false, 0x1, 0x0, 0, "auto|on|off", "--fused-prefill: auto, on or off", "basalt")
 BASALT_FLAG(gap_warnings, "--gap-warnings", Custom, true, true, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(gpu, "--gpu", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(gpu_mode, "--gpu-mode", String, true, false, 0x0, 0x0, 0, "", "", "basalt")

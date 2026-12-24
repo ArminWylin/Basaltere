@@ -66,7 +66,7 @@ function drawBench(c,d){
  const L=72;
  if(d.markImg)x.drawImage(d.markImg,L,63,65,62);
  x.fillStyle="#E9ECEE";x.textBaseline="alphabetic";
- x.font='700 66px Geist';x.fillText("Basalt",L+92,118);
+ x.font='700 66px Geist';x.fillText("Basaltere",L+92,118);
  x.font='500 36px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,196);
  x.font='500 22px Geist';x.fillStyle="#A7B0B8";if(d.gpu)x.fillText(d.gpu,L,232);
  const n=(v,dp)=>v==null?"-":v.toLocaleString("en-US",{minimumFractionDigits:dp,maximumFractionDigits:dp});
@@ -89,7 +89,7 @@ function drawBest(c,d){
  const L=72;
  if(d.markImg)x.drawImage(d.markImg,L,63,65,62);
  x.fillStyle="#E9ECEE";x.textBaseline="alphabetic";
- x.font='700 66px Geist';x.fillText("Basalt",L+92,118);x.fillStyle="#E9ECEE";
+ x.font='700 66px Geist';x.fillText("Basaltere",L+92,118);x.fillStyle="#E9ECEE";
  x.font='500 40px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,214);
  const stat=(sx,label,val)=>{x.font='500 13px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(label.toUpperCase().split("").join(String.fromCharCode(8202)),sx,318);
   x.font='500 84px "Geist Mono"';x.fillStyle="#E9ECEE";x.fillText(val,sx,398);
@@ -103,7 +103,7 @@ function drawBest(c,d){
  x.textAlign="right";x.fillText("basaltllm.com",W-L,592);x.textAlign="left";
 }
 
-/* The playful Bench card, the Switch style button's other look: Salty on a trading card, one of six poses at random. Basalt colours
+/* The playful Bench card, the Switch style button's other look: Salty on a trading card, one of six poses at random. Basaltere colours
    only, edge to edge. A pose's x, y, w, h place its picture in a 406 x 494 window: each is scaled so Salty's body is the same size. */
 const POSES = {
  wave: { name: "Spark Wave", at: [12, 25, 389, 392], flavor: "Waves hello, then answers before you finish typing." },
@@ -183,9 +183,9 @@ function drawSalty(c, d) {
  }
  x.font = 'italic 400 16px Geist'; x.fillStyle = "#A7B0B8"; x.fillText(`“${p.flavor}”`, L, 534, R - L);
  if (d.markImg) x.drawImage(d.markImg, L, 560, 32, 31);
- x.font = '700 30px Geist'; x.fillStyle = "#E9ECEE"; x.fillText("Basalt", L + 44, 587);
+ x.font = '700 30px Geist'; x.fillStyle = "#E9ECEE"; x.fillText("Basaltere", L + 44, 587);
  // the build beside the wordmark, small and dim, on its baseline
- if (d.build) { const vx = L + 44 + x.measureText("Basalt").width + 14; x.font = '400 13px "Geist Mono"'; x.fillStyle = "#6B7682"; x.fillText(d.build, vx, 587); }
+ if (d.build) { const vx = L + 44 + x.measureText("Basaltere").width + 14; x.font = '400 13px "Geist Mono"'; x.fillStyle = "#6B7682"; x.fillText(d.build, vx, 587); }
  // the site in the bottom-right corner, over the glow
  x.save(); x.textAlign = "right"; x.shadowColor = "rgba(0,0,0,.85)"; x.shadowBlur = 6; x.font = '400 15px "Geist Mono"'; x.fillStyle = "#E9ECEE";
  x.fillText("basaltllm.com", W - 40, 587); x.restore();

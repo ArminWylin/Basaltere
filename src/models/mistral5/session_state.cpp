@@ -10,6 +10,7 @@
 #include "models/mistral5/tp_worker.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"

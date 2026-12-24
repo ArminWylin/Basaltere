@@ -11,6 +11,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
+#include <memory>
 #include <cmath>
 #include <string>
 #include <tuple>
@@ -40,6 +41,27 @@ const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows
         reads.add(it);
     }
     return key;
+}
+
+bool hc8_place_from_fp8(WeightTable& wt, LoadPlan& reads, std::string& err) {
+    if (!hc8_synthesized()) return true;   // the pack's own copies: the paths below place them, as they always did
+    size_t placed = 0;
+    for (const auto& [name, c] : hc8_all()) {
+        if (name.rfind("mtp.", 0) == 0) continue;   // the draft layer's copies: mtp/load.cpp places its own
+        if (wt.find(name) != nullptr) continue;     // the pack's own matrix, or one already placed
+        const void* key = hc8_table_adopt(name, nullptr, (int) c.rows, (int) c.cols, reads);
+        if (key == nullptr || !wt.add_hc8(name, (int64_t) c.cols, (int64_t) c.rows, key)) {
+            err = "hc8: no 8-bit copy of " + name + " from the pack's hc_fp8 rows";
+            return false;
+        }
+        ++placed;
+    }
+    // the injection matrices are not in hc_fp8: their copies were quantized from the pack's own BF16 rows and are
+    // adopted by prepare_hc8 like a pack with an hc8 section (hc8_table_adopt, keyed by the arena's BF16 pointer).
+    if (placed != 0)
+        basalt::log::info("basalt hc8", "%zu hyper-connection matrices placed from the hc_fp8 rows, %.0f MiB of "
+                           "8-bit copies in VRAM", placed, (double) basalt::kernels::hc8_bytes() / 1048576.0);
+    return true;
 }
 
 namespace {
@@ -155,6 +177,9 @@ bool Verifier::prepare_hc8(const WeightTable& wt, const ModelGeometry& g, LoadPl
     for (const Hc8Tensor& t : tensors) {
         const WeightRef* r = wt.find(t.name);
         if (r == nullptr || r->data == nullptr) continue;   // not held on this device
+        const int8_t* q = nullptr;
+        const uint16_t* sc = nullptr;
+        if (basalt::kernels::hc8_lookup(r->data, &q, &sc)) continue;   // its copy is already made (hc8_place_from_fp8)
         if (hc8_table_adopt(t.name, (const uint16_t*) r->data, t.rows, t.cols, reads) == nullptr) {
             err = "hc8: no 8-bit copy of " + t.name;
             return false;

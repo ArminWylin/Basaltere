@@ -27,7 +27,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     basalt::core::Diag& diag = basalt::core::diagnostics();
     const std::string text = value.text != nullptr ? value.text : "";
     switch (row.id) {
-    case Flag::prompt_cache_every: o.prompt_cache_every = value.number; break;
     case Flag::dump_residual: o.dump_residual = text; break;
     case Flag::dump_mixed: o.dump_mixed = text; break;
     case Flag::dump_routing: o.dump_routing = text; break;
@@ -80,6 +79,9 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         }
         break;
     case Flag::short_read: o.short_read = value.number; break;
+    case Flag::fused_prefill:
+        o.fused_prefill = text == "on" ? kFusedPrefillOn : text == "off" ? kFusedPrefillOff : kFusedPrefillAuto;
+        break;
     case Flag::drafter: o.drafter = text; break;
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
     case Flag::draft_vocab: o.draft_vocab = text; break;

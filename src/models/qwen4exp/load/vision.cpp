@@ -211,7 +211,6 @@ int vision(Context& context) {
     // Warm the encoder in a temporary arena before sizing the expert cache. A request borrows cache slots
     // or, in tensor mode, allocates its own arena on the second card.
     basalt::vision::CudaEncoder vis_enc;
-    const int vis_max_tokens = vision_geometry().max_tokens;
     const bool tp_on = context.tp != nullptr && context.tp->active;
     if (o.vision_in_engine && o.serve) {
         const auto t0 = Clock::now();
@@ -224,15 +223,29 @@ int vision(Context& context) {
             return 1;
         }
         mp.release();
+        // the warm-up image is fitted to the shape's canvas limit (16,384 merged tokens for this one), and the temporary
+        // region is sized for the tokens that image makes: the limit itself is what an image may ask for, not what the
+        // warm-up run needs, and its arena does not fit a 6 GB card before the tiers are sized.  A card too small even
+        // for that steps the warm-up image down to what fits; the real encode sizes its own region per image.
+        const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
+        basalt::vision::Geometry geo = vision_geometry();
+        basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);
+        int warm_tokens = (sz.w / (geo.patch * geo.merge)) * (sz.h / (geo.patch * geo.merge));
         void* tmp = nullptr;
-        const size_t tmp_bytes = vis_enc.arena_bytes(vis_max_tokens);
-        if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, vis_max_tokens, verr)) {
+        size_t tmp_bytes = 0;
+        while (warm_tokens >= geo.min_tokens) {
+            tmp_bytes = vis_enc.arena_bytes(warm_tokens);
+            if (cudaMalloc(&tmp, tmp_bytes) == cudaSuccess) break;
+            (void) cudaGetLastError();
+            tmp = nullptr;
+            warm_tokens /= 2;
+        }
+        if (tmp == nullptr || !vis_enc.attach(tmp, tmp_bytes, warm_tokens, verr)) {
             basalt::log::error("basalt generate", "the image encoder warm-up: %s", verr.empty() ? "out of device memory" : verr.c_str());
             return 1;
         }
-        const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
-        const basalt::vision::Geometry geo = vision_geometry();
-        const basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);
+        geo.max_tokens = warm_tokens;
+        sz = basalt::vision::fit_size(gray.w, gray.h, geo);
         std::vector<float> planar, patches, out;
         basalt::vision::normalize_planar(basalt::vision::to_canvas(gray, sz), planar);
         basalt::vision::patchify(planar, sz, geo, patches);
@@ -243,17 +256,15 @@ int vision(Context& context) {
             basalt::log::error("basalt generate", "the image encoder warm-up failed: %s", vis_enc.last_error().c_str());
             return 1;
         }
-        const double weights = (double) vis_enc.weights_bytes() / 1048576.0;
-        const char* memory = vis_enc.weights_pinned() ? "pinned" : "pageable";
-        const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
-        if (tp_on)
-            basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image allocates "
-                              "up to %.2f GiB of free VRAM on CUDA%d while it is read (%.1f s)",
-                              weights, memory, (double) tmp_bytes / 1073741824.0, context.tp->dev, seconds);
-        else
-            basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image borrows up "
-                              "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
-                              weights, memory, (double) tmp_bytes / 1073741824.0, seconds);
+        // The warm-up's pinned host image is dropped before the expert tiers are sized: a text-only session holds none
+        // of it, and the memory goes to the RAM expert tier instead.  The first image stages the weights again from the
+        // model file's mapped section (serve/vision.cpp's vis_attach).
+        const bool was_pinned = vis_enc.weights_pinned();
+        vis_enc.release_staging();
+        basalt::log::info("basalt serve", "image encoder warmed up: %.0f MiB of weights in %s memory (staging released), an image borrows "
+                             "up to %.2f GiB of expert-cache slots while it is read (%.1f s)",
+                     (double) vis_enc.weights_bytes() / 1048576.0, was_pinned ? "pinned" : "pageable", (double) tmp_bytes / 1073741824.0,
+                     std::chrono::duration<double>(Clock::now() - t0).count());
     }
 
     float* d_parts = nullptr;

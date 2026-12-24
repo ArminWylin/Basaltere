@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/prefill/chunk_plan.hpp"
+#include "../prefill/common.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../load/split_budget.hpp"
 #include "engine.hpp"
@@ -165,6 +166,18 @@ int Engine::init_prompt() {
                 basalt::log::info("basalt serve", "prompt chunk %lld -> %lld tokens so its buffers fit in "
                                      "every expert cache", (long long) o.prefill_chunk, (long long) chunk);
             o.prefill_chunk = chunk;
+            // The link's stream-all threshold can sit above the chunk this card's expert-cache slots let it lend (a
+            // 6 GB card caps a 13 GB/s laptop at 4096 against a threshold of 8192): stream every non-resident expert
+            // from the chunk on instead.  That is also what the fused int8 native prompt kernels need (they take the
+            // stream-all ring); a pack with a layer they do not cover keeps its threshold.
+            if (chunk > 0 && o.fused_prefill == kFusedPrefillOff) {
+                // --fused-prefill off: no expert ever streams through the fused ring; keep the threshold above the
+                // chunk from the start (relend re-commits it on every loan)
+                if (chunk >= basalt::prefill::detail::stream_all_min())
+                    basalt::prefill::Prefill::set_stream_all_min(chunk + 1);
+            } else if (chunk > 0 && chunk < basalt::prefill::detail::stream_all_min() &&
+                       basalt::prefill::detail::fused_ring())
+                basalt::prefill::Prefill::set_stream_all_min(chunk);
             for (PfPart& p : pf_parts) {
                 p.first = (int32_t) (p.cache->slots() - part_slots(p, chunk));
                 p.first_now = p.first;

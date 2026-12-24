@@ -142,6 +142,8 @@ int weights(Context& context) {
     // the 2048-wide shape's hyper-connection down and up matrices: the pack's FP8 copies, their only form
     if (basalt::core::hc_fp8_loaded() && !basalt::core::hc_fp8_place(wt, 0, i8_hi, nullptr, *context.reads, err))
         return fatal_start_error(err);
+    // an Ampere build of a pack that holds those matrices only as FP8 rows: their 8-bit copies, placed here
+    if (!basalt::core::hc8_place_from_fp8(wt, *context.reads, err)) return fatal_start_error(err);
     // every tensor's shape and engine form against what the kernels read (skipped rows keep their metadata)
     if (!basalt::core::check_all(wt, g, err)) {
         return fatal_start_error(o.model + ": " + err);

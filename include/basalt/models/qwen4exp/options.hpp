@@ -7,6 +7,12 @@
 
 namespace basalt::models::qwen4exp {
 
+/// --fused-prefill modes (Options::fused_prefill): the fused int8 prompt kernels (IQ3_S / IQ4_XS down rows) on
+/// packs whose layers they all cover.
+inline constexpr int kFusedPrefillAuto = 0;   ///< when their fatter staging does not force the chunk down
+inline constexpr int kFusedPrefillOn = 1;     ///< always, when the pack covers them
+inline constexpr int kFusedPrefillOff = 2;    ///< never
+
 struct Options : CommonOptions {
     /// The forms the pack's weights are in, from its sections and its tensors' types (engine_run): the prompt path's
     /// readers and buffers follow them.
@@ -85,6 +91,10 @@ struct Options : CommonOptions {
     /// `auto:32768` lets it go further, never past the context
     int64_t prefill_auto_max = 8192;
     bool prefill_auto_fit = false;   // a bare `auto`: the ceiling is what the lend can fund (see auto_ceiling)
+    /// --fused-prefill (kFusedPrefill*): the fused int8 prompt kernels (IQ3_S / IQ4_XS down rows) on packs whose
+    /// layers they all cover; auto = when their fatter staging does not force the chunk down (see
+    /// serve/prompt_chunk.hpp's choose_loan_chunk).
+    int fused_prefill = kFusedPrefillAuto;
     /// Validation: batch only positions [0, P) and run the rest of the prompt through the token path (teacher-forced),
     /// so the logits of positions >= P - which depend on the batched state - can be scored against the oracle at many
     /// positions.  0 = the whole prompt but the last position.
