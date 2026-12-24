@@ -116,11 +116,11 @@ public:
     /// A cache that silently allocates less than it was asked for would report a hit rate for slots it does
     /// not have, which is the shape of error this project keeps paying for.
     bool open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes, std::string& err,
-              void* zero_stream = nullptr);
+              void* zero_stream = nullptr, bool card_free = false);
     /// slots of the given sizes, back to back (a native pack's blobs differ per layer, and a profile-filled tier never
     /// moves an expert to another layer's slot, so each slot keeps its first size).
     bool open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert, std::string& err,
-                    void* zero_stream = nullptr);
+                    void* zero_stream = nullptr, bool card_free = false);
     /// Byte offset of each slot in the arena (null for uniform slots).
     const uint64_t* slot_offsets() const { return off_.empty() ? nullptr : off_.data(); }
     void close();
