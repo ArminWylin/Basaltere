@@ -93,11 +93,51 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
 // NVFP4 kernels use (ggml halves it and doubles the codes)
 // Branch free: the byte converts in both halves, its magnitude kept (bit 7 is E4M3's sign), and 0x7F's NaN becomes 0 in
 // the max with 0 (max takes the other operand of a NaN).
+
+static __constant__ int c_xt_nvint4 = 0;
+
+inline void set_nvint4_mode(int v) {
+    static thread_local int cur_dev = -1, cur_val = -1;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (cur_dev != dev || cur_val != v) {
+        cudaMemcpyToSymbol(c_xt_nvint4, &v, sizeof(int));
+        cur_dev = dev;
+        cur_val = v;
+    }
+}
+
+__device__ __forceinline__ void s4x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
+    // 4-bit two's complement (-8..7) -> IEEE FP16 bits (exact)
+    static constexpr uint16_t kS4[16] = {
+        0x0000, 0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700,
+        0xc800, 0xc700, 0xc600, 0xc500, 0xc400, 0xc200, 0xc000, 0xbc00,
+    };
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t byte = (w >> (j * 8)) & 0xffu;
+        d[j] = (uint32_t) kS4[byte & 0xfu] | ((uint32_t) kS4[byte >> 4] << 16);
+    }
+}
+
 __device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t d;
     asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
         " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(x));
     return d;
+#else
+    // Bit-exact branchless UE4M3 (7-bit unsigned, 0x7F -> 0) -> replicated FP16 pair for Ampere sm_80/sm_86:
+    // (b << 7) represents UE4M3(b) * 2^-8 in IEEE-754 half (subnormal for b = 1..7, normal for b = 8..126);
+    // explicit non-FTZ mul.rn.f16x2 by 256.0h (0x5C00) yields the bit-exact replicated FP16 scale pair.
+    const uint32_t b = x & 0x7Fu;
+    const uint32_t h = (b == 0x7Fu) ? 0u : (b << 7);
+    const uint32_t h2 = h | (h << 16);
+    constexpr uint32_t k256_bits = 0x5C005C00u;
+    uint32_t d;
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(h2), "r"(k256_bits));
+    return d;
+#endif
 }
 // MXFP8's UE8M0 block scale (0xFF as 0, 0 as 2^-127)
 __device__ __forceinline__ float ue8m0_f32(uint32_t u) {
@@ -124,8 +164,8 @@ __device__ __forceinline__ void decode_row(const uint8_t* row, int o, int h, int
         const uint32_t u0 = *reinterpret_cast<const uint32_t*>(blk + 4 + 8 * c);
         const uint32_t u1 = *reinterpret_cast<const uint32_t*>(blk + 8 + 8 * c);
         uint32_t d0[4], d1[4];
-        e2m1x8_f16x2(u0, d0);
-        e2m1x8_f16x2(u1, d1);
+        if (c_xt_nvint4) { s4x8_f16x2(u0, d0); s4x8_f16x2(u1, d1); }
+        else             { e2m1x8_f16x2(u0, d0); e2m1x8_f16x2(u1, d1); }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             p[j] = hmul2_u(d0[j], s2);
@@ -373,7 +413,7 @@ __device__ __forceinline__ void gate_up_item(const Plan& P, const NativeExpertLa
 template<int TY, int K, class C, bool PDL = true>
 __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
                                                            uint16_t* __restrict__ H) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
     const int nblk = 2 * (int) L.n_ff / C::ROWS;
     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
@@ -498,7 +538,7 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
 template<int TY, int K, class C, class F, bool PDL = true>
 __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
                                                         float* __restrict__ out, F f, bool fin) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
     const int nblk = (int) L.n_embd / C::ROWS;
     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;

@@ -35,12 +35,31 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
     return h;
 }
 
+/// One E4M3 byte as bf16 bits without a hardware convert. Every E4M3 value (three mantissa bits) is exact in bf16;
+/// the OCP E4M3 format has no infinity, and 0x7F / 0xFF are NaN. Used below sm_89, where `cvt.*.e4m3x2` does not exist.
+__device__ __forceinline__ unsigned e4m3_byte_bf16_sw(unsigned c) {
+    const unsigned s = (c & 0x80u) << 8;
+    const unsigned e = (c >> 3) & 0xfu;
+    const unsigned m = c & 0x7u;
+    if (e == 0xfu && m == 0x7u) return s | 0x7fc0u;   // NaN, quiet
+    if (e == 0u) {
+        if (m == 0u) return s;                         // +-0
+        const unsigned k = (m >= 4u) ? 2u : (m >= 2u ? 1u : 0u);
+        return s | ((118u + k) << 7) | ((m - (1u << k)) << (7u - k));   // subnormal: m * 2^-9
+    }
+    return s | ((e + 120u) << 7) | (m << 4);           // normal: (1 + m/8) * 2^(e-7)
+}
+
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
 __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     unsigned f;
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
     return f16x2_bf16x2(f);
+#else
+    return e4m3_byte_bf16_sw(x & 0xffu) | (e4m3_byte_bf16_sw((x >> 8) & 0xffu) << 16);
+#endif
 }
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2

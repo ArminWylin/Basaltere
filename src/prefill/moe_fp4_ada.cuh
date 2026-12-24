@@ -1,9 +1,10 @@
-﻿// src/prefill/moe_fp4_ada.cuh - Ada (sm_89) NVFP4 MoE prefill fallback.
+// src/prefill/moe_fp4_ada.cuh - Ada (sm_89) NVFP4 MoE prefill fallback.
 #pragma once
 
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include <cstdlib>
 
 namespace basalt::prefill::fp4 {
 namespace {
@@ -145,7 +146,7 @@ __global__ void fill_ones_kernel(float* __restrict__ gs, int64_t n) {
 }
 
 struct AdaGemmArgs {
-    const uint8_t* blob[kMaxExperts];
+    const uint8_t* blob[kMaxBatch];
     const uint8_t* base;
     const unsigned long long* blobs;
     size_t stride, w_off, tail_off;
@@ -154,6 +155,7 @@ struct AdaGemmArgs {
     const int32_t *bounds, *blk_off, *ids, *dst_ids;
     float* dst;
     uint16_t* dst_f16;
+    uint16_t* dst_bf16;
     int64_t ld_dst;
     int n, w_cols, half;
     float cg, cu, swiglu_limit;
@@ -249,7 +251,7 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
 
     int j, tp;
     if (a.blk_off) {
-        const int y = blockIdx.y;
+        const int y = a.blk_off[0] + (int) blockIdx.y;
         if (y >= a.blk_off[a.n]) return;
         int lo = 0, hi = a.n;
         while (hi - lo > 1) {
@@ -409,7 +411,9 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
                 for (int r = 0; r < 4; ++r) {
                     const int col = rb * kAdaBR + warp_n * 32 + r * 8 + 2 * tig;
                     const float v0 = acc[mt][r][2 * h] * gscale, v1 = acc[mt][r][2 * h + 1] * gscale;
-                    if (a.dst_f16)
+                    if (a.dst_bf16)
+                        *reinterpret_cast<__nv_bfloat162*>(a.dst_bf16 + out_row * a.ld_dst + col) = __floats2bfloat162_rn(v0, v1);
+                    else if (a.dst_f16)
                         *reinterpret_cast<__half2*>(a.dst_f16 + out_row * a.ld_dst + col) = __floats2half2_rn(v0, v1);
                     else
                         *reinterpret_cast<float2*>(a.dst + out_row * a.ld_dst + col) = make_float2(v0, v1);
@@ -418,6 +422,9 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
         }
     }
 }
+
+
+#include "moe_fp4_ada_kernels.cuh"
 
 }  // namespace
 
@@ -468,8 +475,36 @@ void quantize_f16(const uint16_t* x, const int32_t*, const int32_t*, int, void* 
         ck(cudaGetLastError(), "quantize_f16 scales");
     }
 }
-void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream, bool) {
+void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream, bool, int fmt) {
     if (tokens <= 0) return;
+    const bool use_imma = (fmt == 49) || (fmt == 40 && ada_use_imma_u4_g64());
+    const bool use_lm31 = (fmt == 48) || (fmt == 40 && ada_use_lm31_rot());
+    if (use_imma && cols == 2048) {
+        uint8_t* aq = static_cast<uint8_t*>(a4);
+        float2* asz = reinterpret_cast<float2*>(aq + (size_t) tokens * 1024);
+        const unsigned qblk = (unsigned) std::min<int64_t>(tokens, 2048);
+        if (tokens < 4096 || ada_imma_two_gu()) {
+            uint8_t* aq2 = aq + (size_t) tokens * 1280;
+            float2* asz2 = reinterpret_cast<float2*>(aq2 + (size_t) tokens * 1024);
+            imma_fwht_quant_s4_g64_kernel<2048, false, true><<<qblk, 512, 0, (cudaStream_t) stream>>>(
+                x, ld, nullptr, 0, aq, asz, aq2, asz2, tokens);
+        } else {
+            imma_fwht_quant_s4_g64_kernel<2048, false, false><<<qblk, 512, 0, (cudaStream_t) stream>>>(
+                x, ld, nullptr, 0, aq, asz, nullptr, nullptr, tokens);
+        }
+        ck(cudaGetLastError(), "quantize tokens imma u4");
+        return;
+    }
+    if ((ada_use_w4a8() || use_lm31) && cols == 2048) {
+        if (use_lm31 || (fmt == 40 && ada_use_nvint4_rot()))
+            w4a8_quant_s8_kernel<2048, true, false><<<(unsigned) tokens, 512, 0, (cudaStream_t) stream>>>(
+                x, ld, nullptr, 0, static_cast<int8_t*>(a4), gs, tokens);
+        else
+            w4a8_quant_s8_kernel<2048, false, false><<<(unsigned) tokens, 512, 0, (cudaStream_t) stream>>>(
+                x, ld, nullptr, 0, static_cast<int8_t*>(a4), gs, tokens);
+        ck(cudaGetLastError(), "quantize tokens w4a8");
+        return;
+    }
     f32_to_f16_rows_kernel<<<(unsigned) tokens, 256, 0, (cudaStream_t) stream>>>(
         x, nullptr, tokens, (int) cols, ld, static_cast<uint16_t*>(a4), gs);
     ck(cudaGetLastError(), "quantize tokens");
@@ -560,8 +595,109 @@ int run_length(const Group& g, int i0, int64_t row_cap) {
     return n;
 }
 void run_experts(const Group& g, int i0, int n, void* stream) {
-    const int64_t kN = g.n_embd, kFF = g.ff;
-    if (kN <= 0 || kFF <= 0) { basalt::log::error("basalt", "prefill fp4: the group names no expert widths"); std::exit(1); }
+    const bool use_imma = (g.fmt == 49) || (g.fmt == 40 && ada_use_imma_u4_g64());
+    const bool use_lm31 = (g.fmt == 48) || (g.fmt == 40 && ada_use_lm31_rot());
+    if ((g.n_embd <= 0 || g.ff <= 0) && !use_imma && !use_lm31 && !ada_use_w4a8()) {
+        basalt::log::error("basalt", "prefill fp4: the group names no expert widths"); std::exit(1);
+    }
+    const int64_t kN = g.n_embd > 0 ? g.n_embd : 2560, kFF = g.ff > 0 ? g.ff : 640;
+    if (use_imma && kN == 2048 && kFF == 512) {
+        const int32_t* bh = g.bounds_host + i0;
+        const int64_t r0 = bh[0], nr = bh[n] - r0;
+        if (nr <= 0) return;
+        int64_t maxr = 0;
+        for (int i = 0; i < n; ++i) maxr = std::max<int64_t>(maxr, bh[i + 1] - bh[i]);
+        const cudaStream_t s = (cudaStream_t) stream;
+        int dev = 0;
+        ck(cudaGetDevice(&dev), "device");
+        ensure_imma_u4_g64_smem(dev);
+
+        uint16_t* h_f16_buf = reinterpret_cast<uint16_t*>(g.h);
+        const unsigned blk_y = (unsigned) ((maxr + kImmaG64BM - 1) / kImmaG64BM);
+        const uint8_t* aqx = static_cast<const uint8_t*>(g.a4x);
+        const float2* aszx = reinterpret_cast<const float2*>(aqx + (size_t) g.tokens * 1024);
+
+        const uint8_t* aqx2 = aqx + (size_t) g.tokens * 1280;
+        const float2* aszx2 = reinterpret_cast<const float2*>(aqx2 + (size_t) g.tokens * 1024);
+        ImmaU4Args gu{};
+        for (int i = 0; i < n; ++i) gu.blob[i] = g.blob[i0 + i];
+        gu.w_off = 0; gu.a_q = aqx; gu.a_sz = aszx; gu.a_q2 = aqx2; gu.a_sz2 = aszx2;
+        gu.bounds = g.bounds_dev + i0; gu.ids = g.ids;
+        gu.dst_f16 = h_f16_buf - r0 * kFF; gu.ld_dst = kFF;
+        gu.n = n; gu.w_cols = (int) kN; gu.half = (int) kFF;
+        if (g.tokens < 4096 || ada_imma_two_gu())
+            ada_imma_u4_g64_gemm_kernel<true, true, true><<<dim3((unsigned) (2 * kFF / 128), blk_y, (unsigned) n), 256, kImmaG64TwoSmem, s>>>(gu);
+        else
+            ada_imma_u4_g64_gemm_kernel<true, true, false><<<dim3((unsigned) (2 * kFF / 128), blk_y, (unsigned) n), 256, kImmaG64Smem, s>>>(gu);
+        ck(cudaGetLastError(), "re imma u4 gu");
+
+        rebase(g.bounds_dev + i0, n, g.rel, stream);
+        uint8_t* aqh = static_cast<uint8_t*>(g.a4h);
+        float2* aszh = reinterpret_cast<float2*>(aqh + (size_t) nr * 256);
+        uint8_t* aqh2 = aqh + (size_t) nr * 320;
+        float2* aszh2 = reinterpret_cast<float2*>(aqh2 + (size_t) nr * 256);
+        const unsigned qblk = (unsigned) std::min<int64_t>(nr, 2048);
+        imma_fwht_quant_s4_g64_kernel<512, true, true><<<qblk, 128, 0, s>>>(
+            h_f16_buf, kFF, nullptr, 0, aqh, aszh, aqh2, aszh2, nr);
+        ck(cudaGetLastError(), "re imma u4 qh");
+
+        ImmaU4Args dn{};
+        for (int i = 0; i < n; ++i) dn.blob[i] = gu.blob[i];
+        dn.w_off = g.down_off; dn.a_q = aqh; dn.a_sz = aszh; dn.a_q2 = aqh2; dn.a_sz2 = aszh2;
+        dn.bounds = g.rel; dn.dst = g.dm + r0 * kN; dn.ld_dst = kN;
+        dn.n = n; dn.w_cols = (int) kFF; dn.half = (int) (kN / 2);
+        ada_imma_u4_g64_gemm_kernel<false, false, true><<<dim3((unsigned) (kN / 128), blk_y, (unsigned) n), 256, kImmaG64TwoSmem, s>>>(dn);
+        ck(cudaGetLastError(), "re imma u4 dn");
+        return;
+    }
+    if ((ada_use_w4a8() || use_lm31) && kN == 2048 && kFF == 512) {
+        const int32_t* bh = g.bounds_host + i0;
+        const int64_t r0 = bh[0], nr = bh[n] - r0;
+        if (nr <= 0) return;
+        int64_t maxr = 0;
+        for (int i = 0; i < n; ++i) maxr = std::max<int64_t>(maxr, bh[i + 1] - bh[i]);
+        const cudaStream_t s = (cudaStream_t) stream;
+        const bool lm31 = use_lm31;
+        const bool rot = lm31 || (g.fmt == 40 && ada_use_nvint4_rot());
+        int dev = 0;
+        ck(cudaGetDevice(&dev), "device");
+        ensure_w4a8_smem(dev);
+
+        uint16_t* h_f16_buf = reinterpret_cast<uint16_t*>(g.h);
+        const unsigned blk_y = (unsigned) ((maxr + kAdaBT - 1) / kAdaBT);
+        dim3 g_gu((unsigned) (2 * kFF / kAdaBR), blk_y, (unsigned) n);
+        dim3 g_dn((unsigned) (kN / kAdaBR), blk_y, (unsigned) n);
+
+        AdaGemmArgs gu{};
+        for (int i = 0; i < n; ++i) gu.blob[i] = g.blob[i0 + i];
+        gu.w_off = 0; gu.tail_off = g.tail_off;
+        gu.a16 = static_cast<const uint16_t*>(g.a4x); gu.gs = g.gsx;
+        gu.bounds = g.bounds_dev + i0; gu.ids = g.ids;
+        gu.dst_f16 = h_f16_buf - r0 * kFF; gu.ld_dst = kFF;
+        gu.n = n; gu.w_cols = (int) kN; gu.half = (int) kFF;
+        if (lm31)     ada_w4a8_gemm_kernel<true, true, 2><<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
+        else if (rot) ada_w4a8_gemm_kernel<true, true, 0><<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
+        else          ada_w4a8_gemm_kernel<true, true, 1><<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
+        ck(cudaGetLastError(), "re w4a8 gu");
+
+        rebase(g.bounds_dev + i0, n, g.rel, stream);
+        if (rot) w4a8_quant_s8_kernel<512, true, true><<<(unsigned) nr, 128, 0, s>>>(
+                     h_f16_buf, kFF, nullptr, 0, static_cast<int8_t*>(g.a4h), g.gsh, nr);
+        else     w4a8_quant_s8_kernel<512, false, true><<<(unsigned) nr, 128, 0, s>>>(
+                     h_f16_buf, kFF, nullptr, 0, static_cast<int8_t*>(g.a4h), g.gsh, nr);
+        ck(cudaGetLastError(), "re w4a8 qh");
+
+        AdaGemmArgs dn{};
+        for (int i = 0; i < n; ++i) dn.blob[i] = gu.blob[i];
+        dn.w_off = g.down_off; dn.a16 = static_cast<const uint16_t*>(g.a4h); dn.gs = g.gsh;
+        dn.bounds = g.rel; dn.dst = g.dm + r0 * kN; dn.ld_dst = kN;
+        dn.n = n; dn.w_cols = (int) kFF; dn.half = (int) (kN / 2);
+        if (lm31)     ada_w4a8_gemm_kernel<false, false, 2><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
+        else if (rot) ada_w4a8_gemm_kernel<false, false, 0><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
+        else          ada_w4a8_gemm_kernel<false, false, 1><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
+        ck(cudaGetLastError(), "re w4a8 dn");
+        return;
+    }
     const int32_t* bh = g.bounds_host + i0;
     const int64_t r0 = bh[0];
     int64_t maxr = 0;
@@ -593,10 +729,39 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
 }
 
 
+// the flat run_batch path stays off on this fork until it has an sm_86 ABAB gate; run_group serves the same math
 bool batch_supported() { return false; }
 bool tma_fits(int, int) { return false; }
-void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream) {
+void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream, int fmt) {
     if (tokens <= 0) return;
+    const bool use_imma = (fmt == 49) || (fmt == 40 && ada_use_imma_u4_g64());
+    const bool use_lm31 = (fmt == 48) || (fmt == 40 && ada_use_lm31_rot());
+    if (use_imma && cols == 2048) {
+        uint8_t* aq = static_cast<uint8_t*>(a4);
+        float2* asz = reinterpret_cast<float2*>(aq + (size_t) tokens * 1024);
+        const unsigned qblk = (unsigned) std::min<int64_t>(tokens, 2048);
+        if (tokens < 4096 || ada_imma_two_gu()) {
+            uint8_t* aq2 = aq + (size_t) tokens * 1280;
+            float2* asz2 = reinterpret_cast<float2*>(aq2 + (size_t) tokens * 1024);
+            imma_fwht_quant_s4_g64_kernel<2048, true, true><<<qblk, 512, 0, (cudaStream_t) stream>>>(
+                x, ld, nullptr, 0, aq, asz, aq2, asz2, tokens);
+        } else {
+            imma_fwht_quant_s4_g64_kernel<2048, true, false><<<qblk, 512, 0, (cudaStream_t) stream>>>(
+                x, ld, nullptr, 0, aq, asz, nullptr, nullptr, tokens);
+        }
+        ck(cudaGetLastError(), "quantize tokens f16 imma u4");
+        return;
+    }
+    if ((ada_use_w4a8() || use_lm31) && cols == 2048) {
+        if (use_lm31 || (fmt == 40 && ada_use_nvint4_rot()))
+            w4a8_quant_s8_kernel<2048, true, true><<<(unsigned) tokens, 512, 0, (cudaStream_t) stream>>>(
+                x, ld, nullptr, 0, static_cast<int8_t*>(a4), gs, tokens);
+        else
+            w4a8_quant_s8_kernel<2048, false, true><<<(unsigned) tokens, 512, 0, (cudaStream_t) stream>>>(
+                x, ld, nullptr, 0, static_cast<int8_t*>(a4), gs, tokens);
+        ck(cudaGetLastError(), "quantize tokens f16 w4a8");
+        return;
+    }
     if (gs) {
         fill_ones_kernel<<<(unsigned) ((tokens + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gs, tokens);
         ck(cudaGetLastError(), "ada quantize_tokens_f16 scales");
@@ -610,9 +775,129 @@ void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_
            "ada quantize_tokens_f16 2d");
     }
 }
-void run_batch(const Batch&, void*) {
-    basalt::log::error("basalt", "prefill fp4: run_batch requires sm_100+");
-    std::exit(1);
+void run_batch(const Batch& b, void* stream) {
+    if (b.n <= 0 || b.total_rows <= 0) return;
+    if (b.n > kMaxBatch) {
+        basalt::log::error("basalt", "prefill fp4: Ada batch of %d experts exceeds %d", b.n, kMaxBatch);
+        std::exit(1);
+    }
+    const int kN = b.n_embd, kFF = b.ff;
+    if (kN <= 0 || kFF <= 0 || (2 * kFF) % kAdaBR != 0 || kN % kAdaBR != 0 || kN % kAdaBK != 0 || kFF % kAdaBK != 0) {
+        basalt::log::error("basalt", "prefill fp4: bad Ada batch widths n_embd=%d ff=%d", kN, kFF);
+        std::exit(1);
+    }
+    static std::atomic<bool> batch_raised[64];
+    int dev = 0;
+    ck(cudaGetDevice(&dev), "device");
+    if (!batch_raised[dev].load(std::memory_order_acquire)) {
+        auto opt = [](auto fn) {
+            ck(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kAdaSmem), "smem");
+            ck(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, 100), "carveout");
+        };
+        opt(ada_gemm_kernel<true, true>);
+        opt(ada_gemm_kernel<false, false>);
+        batch_raised[dev].store(true, std::memory_order_release);
+    }
+    const int64_t blocks = max_blocks(b.total_rows, b.n);
+    const cudaStream_t s = (cudaStream_t) stream;
+
+    const bool use_imma = (b.fmt == 49) || (b.fmt == 40 && ada_use_imma_u4_g64());
+    const bool use_lm31 = (b.fmt == 48) || (b.fmt == 40 && ada_use_lm31_rot());
+    if (use_imma && kN == 2048 && kFF == 512 && b.h_bf16 && b.tile_off) {
+        ensure_imma_u4_g64_smem(dev);
+        const int64_t tiles64 = (b.total_rows + kImmaG64BM - 1) / kImmaG64BM + b.n;
+        const uint8_t* aqx = static_cast<const uint8_t*>(b.a4x);
+        const float2* aszx = reinterpret_cast<const float2*>(aqx + (size_t) b.tokens * 1024);
+
+        const bool two_gu = ada_imma_two_gu();
+        const uint8_t* aqx2 = aqx + (size_t) b.tokens * 1280;
+        const float2* aszx2 = reinterpret_cast<const float2*>(aqx2 + (size_t) b.tokens * 1024);
+        ImmaU4Args gu{};
+        for (int j = 0; j < b.n; ++j) gu.blob[j] = b.blob[j];
+        gu.w_off = 0; gu.a_q = aqx; gu.a_sz = aszx; gu.a_q2 = aqx2; gu.a_sz2 = aszx2;
+        gu.bounds = b.bounds; gu.tile_off = b.tile_off; gu.ids = b.ids;
+        gu.dst_f16 = b.h_bf16; gu.ld_dst = kFF; gu.n = b.n; gu.w_cols = kN; gu.half = kFF;
+        if (two_gu)
+            ada_imma_u4_g64_gemm_kernel<true, true, true><<<dim3((unsigned) (2 * kFF / 128), (unsigned) tiles64, 1), 256, kImmaG64TwoSmem, s>>>(gu);
+        else
+            ada_imma_u4_g64_gemm_kernel<true, true, false><<<dim3((unsigned) (2 * kFF / 128), (unsigned) tiles64, 1), 256, kImmaG64Smem, s>>>(gu);
+        ck(cudaGetLastError(), "ada imma u4 gu");
+
+        uint8_t* aqh = static_cast<uint8_t*>(b.a4h);
+        float2* aszh = reinterpret_cast<float2*>(aqh + (size_t) b.total_rows * 256);
+        uint8_t* aqh2 = aqh + (size_t) b.total_rows * 320;
+        float2* aszh2 = reinterpret_cast<float2*>(aqh2 + (size_t) b.total_rows * 256);
+        const unsigned qblk = (unsigned) std::min<int64_t>(b.total_rows, 2048);
+        imma_fwht_quant_s4_g64_kernel<512, true, true><<<qblk, 128, 0, s>>>(
+            b.h_bf16, kFF, b.bounds, b.n, aqh, aszh, aqh2, aszh2, b.total_rows);
+        ck(cudaGetLastError(), "ada imma u4 qh");
+
+        ImmaU4Args dn{};
+        for (int j = 0; j < b.n; ++j) dn.blob[j] = b.blob[j];
+        dn.w_off = b.down_off; dn.a_q = aqh; dn.a_sz = aszh; dn.a_q2 = aqh2; dn.a_sz2 = aszh2;
+        dn.bounds = b.bounds; dn.tile_off = b.tile_off;
+        dn.dst = b.dm; dn.dst_bf16 = b.dm16; dn.ld_dst = kN; dn.n = b.n; dn.w_cols = kFF; dn.half = kN / 2;
+        ada_imma_u4_g64_gemm_kernel<false, false, true><<<dim3((unsigned) (kN / 128), (unsigned) tiles64, 1), 256, kImmaG64TwoSmem, s>>>(dn);
+        ck(cudaGetLastError(), "ada imma u4 dn");
+        return;
+    }
+    if ((ada_use_w4a8() || use_lm31) && kN == 2048 && kFF == 512 && b.h_bf16 && b.gsh) {
+        const bool lm31 = use_lm31;
+        const bool rot = lm31 || (b.fmt == 40 && ada_use_nvint4_rot());
+        ensure_w4a8_smem(dev);
+
+        AdaGemmArgs gu{};
+        for (int j = 0; j < b.n; ++j) gu.blob[j] = b.blob[j];
+        gu.w_off = 0; gu.tail_off = b.tail_off;
+        gu.a16 = static_cast<const uint16_t*>(b.a4x); gu.gs = b.gsx;
+        gu.bounds = b.bounds; gu.blk_off = b.blk_off; gu.ids = b.ids;
+        gu.dst_f16 = b.h_bf16; gu.ld_dst = kFF; gu.n = b.n; gu.w_cols = kN; gu.half = kFF;
+        dim3 g_gu((unsigned) (2 * kFF / kAdaBR), (unsigned) blocks, 1);
+        if (lm31)     ada_w4a8_gemm_kernel<true, true, 2><<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
+        else if (rot) ada_w4a8_gemm_kernel<true, true, 0><<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
+        else          ada_w4a8_gemm_kernel<true, true, 1><<<g_gu, kAdaThreads, kW4A8Smem, s>>>(gu);
+        ck(cudaGetLastError(), "ada w4a8 gu");
+
+        if (rot) w4a8_quant_s8_kernel<512, true, true><<<(unsigned) b.total_rows, 128, 0, s>>>(
+                     b.h_bf16, kFF, b.bounds, b.n, static_cast<int8_t*>(b.a4h), b.gsh, b.total_rows);
+        else     w4a8_quant_s8_kernel<512, false, true><<<(unsigned) b.total_rows, 128, 0, s>>>(
+                     b.h_bf16, kFF, b.bounds, b.n, static_cast<int8_t*>(b.a4h), b.gsh, b.total_rows);
+        ck(cudaGetLastError(), "ada w4a8 qh");
+
+        AdaGemmArgs dn{};
+        for (int j = 0; j < b.n; ++j) dn.blob[j] = b.blob[j];
+        dn.w_off = b.down_off; dn.a16 = static_cast<const uint16_t*>(b.a4h); dn.gs = b.gsh;
+        dn.bounds = b.bounds; dn.blk_off = b.blk_off;
+        dn.dst = b.dm; dn.dst_bf16 = b.dm16; dn.ld_dst = kN; dn.n = b.n; dn.w_cols = kFF; dn.half = kN / 2;
+        dim3 g_dn((unsigned) (kN / kAdaBR), (unsigned) blocks, 1);
+        if (lm31)     ada_w4a8_gemm_kernel<false, false, 2><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
+        else if (rot) ada_w4a8_gemm_kernel<false, false, 0><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
+        else          ada_w4a8_gemm_kernel<false, false, 1><<<g_dn, kAdaThreads, kW4A8Smem, s>>>(dn);
+        ck(cudaGetLastError(), "ada w4a8 dn");
+        return;
+    }
+
+    AdaGemmArgs gu{};
+    for (int j = 0; j < b.n; ++j) gu.blob[j] = b.blob[j];
+    gu.w_off = 0; gu.tail_off = b.tail_off;
+    gu.a16 = static_cast<const uint16_t*>(b.a4x);
+    gu.gs = b.gsx;
+    gu.bounds = b.bounds; gu.blk_off = b.blk_off; gu.ids = b.ids;
+    gu.dst_f16 = static_cast<uint16_t*>(b.a4h);
+    gu.ld_dst = kFF; gu.n = b.n; gu.w_cols = kN; gu.half = kFF;
+    ada_gemm_kernel<true, true><<<dim3((unsigned) (2 * kFF / kAdaBR), (unsigned) blocks, 1), kAdaThreads, kAdaSmem, s>>>(gu);
+    ck(cudaGetLastError(), "ada batch gu");
+
+    AdaGemmArgs dn{};
+    for (int j = 0; j < b.n; ++j) dn.blob[j] = b.blob[j];
+    dn.w_off = b.down_off;
+    dn.a16 = static_cast<const uint16_t*>(b.a4h);
+    dn.gs = nullptr;
+    dn.bounds = b.bounds; dn.blk_off = b.blk_off;
+    dn.dst = b.dm; dn.dst_bf16 = b.dm16; dn.ld_dst = kN;
+    dn.n = b.n; dn.w_cols = kFF; dn.half = kN / 2;
+    ada_gemm_kernel<false, false><<<dim3((unsigned) (kN / kAdaBR), (unsigned) blocks, 1), kAdaThreads, kAdaSmem, s>>>(dn);
+    ck(cudaGetLastError(), "ada batch dn");
 }
 void warm() {}
 

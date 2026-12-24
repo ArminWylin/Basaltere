@@ -16,10 +16,23 @@ struct AdaParams {
 
 __device__ __forceinline__ uint32_t ada_su(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ uint32_t ada_ue4m3_f16x2(uint32_t sb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t d;
     asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
         " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(sb));
     return d;
+#else
+    // Bit-exact branchless UE4M3 (7-bit unsigned, 0x7F -> 0) -> replicated FP16 pair for Ampere sm_80/sm_86:
+    // (b << 7) represents UE4M3(b) * 2^-8 in IEEE-754 half (subnormal for b = 1..7, normal for b = 8..126);
+    // explicit non-FTZ mul.rn.f16x2 by 256.0h (0x5C00) yields the bit-exact replicated FP16 scale pair.
+    const uint32_t b = sb & 0x7Fu;
+    const uint32_t h = (b == 0x7Fu) ? 0u : (b << 7);
+    const uint32_t h2 = h | (h << 16);
+    constexpr uint32_t k256_bits = 0x5C005C00u;
+    uint32_t d;
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(h2), "r"(k256_bits));
+    return d;
+#endif
 }
 __device__ __forceinline__ void ada_decode_16_f16(uint2 codes, uint8_t sb, uint4& out0, uint4& out1) {
     static constexpr uint16_t kE2M1[16] = {
