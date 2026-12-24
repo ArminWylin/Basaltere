@@ -35,6 +35,7 @@ inline constexpr VramReserveDefault kQwen4A3bReserve = {
 /// The reserve an unset value shrinks to on a card the default leaves too few expert slots (qwen4exp).
 inline constexpr int kQwen4expSmallCardReserveMib = 300;
 
+
 inline constexpr VramReserveDefault kHy4flashReserve = {
     "hy4flash", 1536, 512,
     "the 41-layer graph capture, `dfly` and the `mmq` prefill scratch on one card; on a layer split each card runs half "

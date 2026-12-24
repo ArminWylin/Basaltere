@@ -38,8 +38,25 @@ struct DmShared {
     int32_t stop;                                          // this block left its ring (the window aborted)
 };
 
+// Compact shared state for TILE == true (omits 19.9 KiB dead grid/hq/out arrays and packs grouping tables):
+// fits 2 blocks/SM on sm_86 (100 KiB SMEM/SM) even at kDmCap=512 (64 rows).
+struct DmTileShared {
+    int32_t ids[kDmCap];
+    int32_t start[kDmCap + 1];
+    int32_t tok[kDmCap];
+    int32_t dst[kDmCap];
+    unsigned long long gptr[kDmCap];
+    int16_t cnt[kDmCap], gstart[kDmCap], gidx[kDmCap], pos[kDmCap];
+    int8_t kind[kDmCap];
+    uint8_t first[kDmCap];
+    int32_t ng, ne;
+    int32_t ntile;
+    int32_t stop;
+};
+
 // The tensor-core experts' tiles over sm's groups (a group's entries in tiles of kDmTileEnt8).
-__device__ __forceinline__ int dm_tile_count(const DmShared& sm) {
+template<class SmT>
+__device__ __forceinline__ int dm_tile_count(const SmT& sm) {
     int t = 0;
     for (int g = 0; g < sm.ng; ++g) t += (sm.start[g + 1] - sm.start[g] + kDmTileEnt8 - 1) / kDmTileEnt8;
     return t;
@@ -68,7 +85,8 @@ __device__ __forceinline__ unsigned long long dm_now() {
 // 2 a group of more entries than tokens, 3 released by the host), ring, layer, tokens, block, phase (1 a down wait,
 // 2 a grid barrier), group, count / wanted, the block's groups / entries, the group's entries, a checksum of the ids
 // the block grouped and of the device header.  Thread 0 of a block calls it.
-__device__ void dm_abort(const DmWatch& w, const DmShared* sm, uint32_t reason, uint32_t phase, int g, uint32_t have,
+template<class SmT = DmShared>
+__device__ void dm_abort(const DmWatch& w, const SmT* sm, uint32_t reason, uint32_t phase, int g, uint32_t have,
                          uint32_t want) {
     if (atomicCAS(w.abort, 0u, 1u) != 0u) return;
     doorbell_store_release(w.done_m, UINT32_MAX);
@@ -76,7 +94,7 @@ __device__ void dm_abort(const DmWatch& w, const DmShared* sm, uint32_t reason, 
     if (w.diag_m == nullptr) return;
     uint32_t h0 = 0, h1 = 0;
     for (int i = 0; sm != nullptr && i < w.n; ++i) {
-        h0 = h0 * 16777619u ^ (uint32_t) sm->ids[i] ^ (uint32_t) sm->kind[i] << 20;
+        h0 = h0 * 16777619u ^ (uint32_t) sm->ids[i] ^ (uint32_t) (int32_t) sm->kind[i] << 20;
         h1 = h1 * 16777619u ^ (uint32_t) __ldcg(w.hdr_ids + i) ^ (uint32_t) __ldcg(w.hdr_ids + kDmCap + i) << 20;
     }
     volatile uint32_t* d = w.diag_m;
@@ -92,7 +110,8 @@ __device__ void dm_abort(const DmWatch& w, const DmShared* sm, uint32_t reason, 
 // release and a wait past kDmWaitLimitNs, when `limit`, abort it with a record).  Only block 0 reads the host's word:
 // many blocks reading host memory queue on the bus ahead of the doorbell and the ring's rows; the others follow the
 // abort word.
-__device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm, const unsigned int* word,
+template<class SmT>
+__device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const SmT* sm, const unsigned int* word,
                                            unsigned int want, uint32_t phase, int g, bool limit) {
     unsigned int v, spins = 0;
     unsigned long long t0 = 0;
@@ -245,7 +264,7 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     X(20, 12) X(21, 12) X(22, 12) X(23, 12) X(20, 13) X(21, 13) X(22, 13) X(23, 13) \
     X(12, 14) X(13, 14) X(14, 14) X(12, 13) X(12, 12) X(14, 12) X(13, 12) \
     X(10, 23) X(11, 23) X(12, 23) X(23, 23) X(11, 12) \
-    X(29, 21) X(13, 13) X(18, 23)   // IQ1_M / IQ3_S, Q5_K / Q5_K (issue #66) and IQ3_XXS / IQ4_XS
+    X(29, 21) X(13, 13) X(18, 23) X(21, 23)   // IQ1_M / IQ3_S, Q5_K / Q5_K (issue #66), IQ3_XXS / IQ4_XS, IQ3_S / IQ4_XS (the IQ3 pack's tail)
 // the mixed gate/up layers (GU_MIX) as (gate, up) for gate/up dispatch and (gate, up, down) for supported triples
 #define DM_MIX_GU_FMTS(X) X(22, 16) X(13, 12) X(12, 13) X(18, 23) X(23, 12)
 #define DM_MIX(X) X(22, 16, 42) X(13, 12, 12) X(12, 13, 12) X(13, 12, 13) X(12, 13, 13) \

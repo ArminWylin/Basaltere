@@ -3,9 +3,14 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/vram_backing.hpp"
 #include "engine.hpp"
+#include "prompt_chunk.hpp"
+
+#include "../prefill/common.hpp"
 
 #include "basalt/core/host_plan.hpp"
 #include "basalt/core/loader.hpp"
+
+#include <limits>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -31,35 +36,53 @@ void Engine::vram_commit_sweep() {
 
 // the prompt path's loan with `live` slots: its chunk as large as fits, and the first slot it covers
 int32_t Engine::loan_plan(const PfPart& p, int64_t live, int64_t& chunk) {
-    auto fits = [&](int64_t c) {
-        const int64_t k = part_slots(p, c);
-        return k > 0 && k + 128 <= live && !(o.prefill_auto && k * 100 > auto_lend_pct * live);
-    };
-    // auto: the largest chunk on the start-up's 256-token grid, so a few slots lent away cost a few tokens
-    // of chunk, not half of it
-    int64_t c = chunk_full;
-    if (o.prefill_auto && !fits(c)) {
-        c = engine_local::biggest_chunk(chunk_full, fits);
-        if (c == 0) c = 256;
-    }
-    while (c > 256 && !fits(c)) c = std::max<int64_t>(256, c / 2 / 256 * 256);
-    chunk = c;
-    return (int32_t) std::max<int64_t>(0, live - part_slots(p, c));
+    const int64_t ceiling = chunk_full > 0 ? chunk_full : o.prefill_chunk;
+    return plan_loan_chunk(live, ceiling, o.prefill_auto, auto_lend_pct,
+                           [&](int64_t c) { return part_slots(p, c); }, chunk);
 }
 
 void Engine::relend() {   // the prompt path's loans: each part's end of the slots left; one chunk for all of them
     bool any = false;
     for (const PfPart& p : pf_parts) any = any || p.first >= 0;
     if (!any) return;
-    // each loaned part's largest chunk on its own card and cache; the shared chunk is the least of them
-    int64_t shared = INT64_MAX;
-    for (const PfPart& p : pf_parts) {
-        if (p.first < 0) continue;
-        const basalt::core::OnDevice on(p.dev);   // a stage's card (CUDA0: no switch)
-        int64_t c = 0;
-        loan_plan(p, p.cache->slots(), c);
-        shared = std::min<int64_t>(shared, c);
+    const int64_t ceiling = chunk_full > 0 ? chunk_full : o.prefill_chunk;
+    const int64_t was = o.prefill_chunk;
+    // The fused int8 staging is fatter than MMQ's (a stream-all ring of whole expert blobs plus the grouping
+    // tables), so a cache that just shrank can make the fused plan fall off a cliff (1024 -> 512 on a 6 GB
+    // card's 64K read) where the MMQ staging still holds the larger chunk.  Plan both sizings and take the
+    // fused chunk only when it is not below the MMQ plan's.  A peer or split read keeps the start's threshold
+    // (kStreamAllMinPeer): its chunks are MMQ-sized already, and the fallback must not lower it.
+    const auto plan_shared = [&](int64_t sam_for_plan) {
+        const int64_t saved = basalt::prefill::detail::stream_all_min();
+        basalt::prefill::Prefill::set_stream_all_min(sam_for_plan);
+        int64_t shared = INT64_MAX;
+        for (const PfPart& p : pf_parts) {
+            if (p.first < 0) continue;
+            const basalt::core::OnDevice on(p.dev);   // a stage's card (CUDA0: no switch)
+            int64_t c = 0;
+            loan_plan(p, p.cache->slots(), c);
+            shared = std::min<int64_t>(shared, c);
+        }
+        basalt::prefill::Prefill::set_stream_all_min(saved);
+        return shared;
+    };
+    int64_t shared;
+    bool fused = false;
+    if (multi_gpu) {
+        shared = plan_shared(basalt::prefill::detail::stream_all_min());
+    } else {
+        const bool pack_fused = basalt::prefill::detail::fused_ring() && o.fused_prefill != kFusedPrefillOff;
+        // every candidate chunk is at least 256, so a threshold of 256 sizes every candidate fused
+        const int64_t c_fused = pack_fused ? plan_shared(256) : 0;
+        const int64_t c_mmq = plan_shared(std::numeric_limits<int64_t>::max());
+        shared = choose_loan_chunk(c_fused, c_mmq, o.fused_prefill, fused);
     }
+    // chunk_full stays the ceiling: a temporary KV shrink may lower the current loan, but the next relend() once slots
+    // return must be able to restore the full-cache chunk.
+    shared = std::min<int64_t>(shared, ceiling);
+    if (!multi_gpu)
+        // layout and runtime follow the committed threshold: the fused kernels at the chunk, MMQ above it
+        basalt::prefill::Prefill::set_stream_all_min(fused ? shared : shared + 1);
     for (PfPart& p : pf_parts) {
         if (p.first < 0) continue;
         const basalt::core::OnDevice on(p.dev);
@@ -67,6 +90,9 @@ void Engine::relend() {   // the prompt path's loans: each part's end of the slo
         p.first_now = -1;   // laid out again at the next loan
     }
     o.prefill_chunk = shared;
+    if (o.prefill_auto && chunk_full > 0 && shared == chunk_full && was < chunk_full)
+        basalt::log::info("basalt serve", "prompt chunk restored: %lld -> %lld tokens",
+                          (long long) was, (long long) shared);
 }
 
 // The resident RAM mode holds only the experts no slot holds, so an expert in a slot about to go has no RAM

@@ -16,10 +16,28 @@
 #include "basalt/core/peer_experts.hpp"
 #include <vector>
 #include <string>
+#include <cstdlib>
 #include <future>
 
 namespace basalt::prefill {
 using namespace detail;
+
+inline bool ada_nvint4_rot_enabled() {
+    static const bool v = [] {
+        auto check = [](const char* name) {
+#ifdef _MSC_VER
+            char* e = nullptr; size_t len = 0;
+            bool on = (_dupenv_s(&e, &len, name) == 0 && e != nullptr && e[0] != '\0' && e[0] != '0');
+            std::free(e); return on;
+#else
+            const char* e = std::getenv(name);
+            return e && e[0] != '\0' && e[0] != '0';
+#endif
+        };
+        return check("BASALT_ADA_NVINT4_ROT") || check("BASALT_ADA_IMMA_U4_G64") || check("BASALT_ADA_LM31_ROT");
+    }();
+    return v;
+}
 
 struct Prefill::Run::Chunk::Experts {
     struct Group;
@@ -104,9 +122,10 @@ struct Prefill::Run::Chunk::Experts {
         form.scale_down = mmq_dt == GGML_TYPE_NVFP4;
         return form;
     }
-    // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
-    const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
-                       lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
+    const bool ada_rot_type_l = (mmq_gt == GGML_TYPE_LM31_ROT || mmq_gt == GGML_TYPE_IMMA_U4_G64) && mmq_dt == mmq_gt;
+    // NVFP4 / LM31_ROT (48) / IMMA_U4_G64 (49) experts: read in place from the blobs
+    const bool fp4_l = use_mmq && lay.native && basalt::kernels::cpu::is_ada_fp4_type(mmq_gt) && mmq_dt == mmq_gt &&
+                       lay.fmt[(size_t) l].tail != 0 && (T >= FP4_MIN_TOKENS || ada_rot_type_l || ada_nvint4_rot_enabled());
     const bool fused_nat = use_mmq && stream_all && lay.native &&
                            fused::native_supported(mmq_gt, mmq_dt, mmq_ut, lay.fmt[(size_t) l].n_embd,
                                                    lay.fmt[(size_t) l].n_ff);
@@ -230,9 +249,12 @@ struct Prefill::Run::Chunk::Experts::Group {
     int64_t rows_local = T * K, rows_peer = 0;
     std::vector<int32_t> order, order_peer;
     // a gate/up slot (gate rows, then up rows) and the gate's bytes in it; mmq_gub - mmq_gb or less are the up's
-    const size_t mmq_gub = use_mmq ? mmq::gu_slot_bytes(mmq_gt, mmq_ut, FF, N) : 0;
-    const size_t mmq_gb = use_mmq ? mmq::matrix_bytes(mmq_gt, FF, N) : 0, mmq_ub = use_mmq ? mmq::matrix_bytes(mmq_ut, FF, N) : 0;
-    const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, FF) : 0;
+    const int sz_gt = (mmq_gt == GGML_TYPE_LM31_ROT || mmq_gt == GGML_TYPE_IMMA_U4_G64) ? GGML_TYPE_NVFP4 : mmq_gt;
+    const int sz_ut = (mmq_ut == GGML_TYPE_LM31_ROT || mmq_ut == GGML_TYPE_IMMA_U4_G64) ? GGML_TYPE_NVFP4 : mmq_ut;
+    const int sz_dt = (mmq_dt == GGML_TYPE_LM31_ROT || mmq_dt == GGML_TYPE_IMMA_U4_G64) ? GGML_TYPE_NVFP4 : mmq_dt;
+    const size_t mmq_gub = use_mmq ? mmq::gu_slot_bytes(sz_gt, sz_ut, FF, N) : 0;
+    const size_t mmq_gb = use_mmq ? mmq::matrix_bytes(sz_gt, FF, N) : 0, mmq_ub = use_mmq ? mmq::matrix_bytes(sz_ut, FF, N) : 0;
+    const size_t mmq_db = use_mmq ? mmq::matrix_bytes(sz_dt, N, FF) : 0;
     int stage_next = 0;
     std::vector<int> stage_of, job_of;
     Chunk::StagerDone stager_done{nullptr};
