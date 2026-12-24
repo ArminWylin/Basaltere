@@ -286,18 +286,28 @@ int main() {
               "hc8_read rejects rows*cols uint64 overflow: " + herr);
     }
     {
-        const std::string fp8_sec(64, '\0');
+        // 2 x 32: a whole number of hc8's 32-value groups, so a build that decodes the rows into hc8 copies accepts it
+        const std::string fp8_sec(128, '\0');
         const std::string ok_meta =
-            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":4,"cols":8,"codes":0,"scales":32}}}})";
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":2,"cols":32,"codes":0,"scales":64}}}})";
         const std::string ok_path = write_model(d.path / "ok_hcfp8.basalt", {{"meta", ok_meta}, {"hc_fp8", fp8_sec}});
         ModelFile ok_mf;
         std::string ferr;
         check(ok_mf.open(ok_path, ferr) && ok_mf.load_meta(ferr) && hc_fp8_read(ok_mf, ferr),
               "hc_fp8_read accepts valid entry: " + ferr);
-        const HcFp8Copy* found = hc_fp8_find("w", 4, 8);
+#if BASALT_CUDA_CC < 89
+        // no FP8 tensor core: hc_fp8_read decodes the rows into the 8-bit copies this arch reads (core/pack86.cpp) and
+        // leaves its own table empty, so every caller takes the int8 route
+        const Hc8Copy* hc8 = hc8_find("w", 2, 32);
+        check(hc8 != nullptr && hc8->rows == 2 && hc8->cols == 32 && hc8->srow == 8,
+              "hc_fp8_read decodes the rows into the hc8 table on a no-FP8 build");
+        check(hc_fp8_find("w", 2, 32) == nullptr, "hc_fp8_read leaves the FP8 table empty on a no-FP8 build");
+#else
+        const HcFp8Copy* found = hc_fp8_find("w", 2, 32);
         check(found != nullptr && found->codes == ok_mf.range("hc_fp8").offset &&
-                  found->scales == ok_mf.range("hc_fp8").offset + 32,
+                  found->scales == ok_mf.range("hc_fp8").offset + 64,
               "hc_fp8_find resolves section-relative offsets");
+#endif
 
         const std::vector<std::string> bad_fp8 = {
             R"({"format":"basalt","gguf_kv":{},"tensors":{},"hc_fp8":{"tensors":{"w":{"rows":9223372036854775808,"cols":2,"codes":0,"scales":0}}}})",
@@ -315,7 +325,7 @@ int main() {
             check(bm.open(bp, berr) && bm.load_meta(berr) && !hc_fp8_read(bm, berr),
                   "hc_fp8_read rejects invalid/overflow entry #" + std::to_string(idx) + ": " + berr);
         }
-        check(hc_fp8_find("w", 4, 8) == nullptr, "failed hc_fp8_read clears previous table entries");
+        check(hc_fp8_find("w", 2, 32) == nullptr, "failed hc_fp8_read clears previous table entries");
     }
 
     std::printf("9. a pack in parts\n");

@@ -27,6 +27,8 @@ from test_checkpoint import needs_regex  # noqa: E402
 
 # mode MIXED: an ISTA GSQ-RCO-shaped GGUF. Per layer (gate_up, down) expert types, and the dense types.
 MIXED_EXPERTS = [("IQ1_S", "Q2_0"), ("IQ3_S", "IQ4_NL")]
+# mode UD: an Unsloth dynamic NVFP4-style GGUF (type 40 + per-expert .scale sidecars) mixed with stored i-quants
+UD_EXPERTS = [("BF16", "NVFP4"), ("NVFP4", "NVFP4"), ("IQ2_S", "IQ4_NL")]
 MIXED_DENSE = {"attn_q.weight": "Q5_K", "attn_k.weight": "IQ4_XS", "attn_v.weight": "Q8_0",
                "attn_output.weight": "Q6_K", "attn_sink_proj.weight": "BF16"}
 MIXED_OUTPUT = "Q6_K"
@@ -51,9 +53,10 @@ def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16", head:
     `head` sets the embedding/head type (unsloth's UD GGUFs ship Q8_0), `exp_modes` gives a type per expert layer
     (UD GGUFs mix NVFP4 with Q8_0 or BF16 instead of using one type for the file)."""
     rng = np.random.RandomState(42)
-    n_layers = 2
+    ud = mode == "UD"
+    n_layers = 3 if ud else 2
     n_expert = 2
-    hidden = 256 if mode == "MIXED" else 64
+    hidden = 256 if mode in ("MIXED", "UD") else 64
     inter = 64
     vocab_padded = 16
     vocab_unpadded = 12
@@ -75,7 +78,7 @@ def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16", head:
     gw.add("inkling2_loop.attention.key_length_swa", 32, "u32")
     gw.add("inkling2_loop.attention.layer_norm_rms_epsilon", 1e-6, "f32")
     gw.add("inkling2_loop.attention.sliding_window", 64, "u32")
-    gw.add("inkling2_loop.attention.sliding_window_pattern", [True, False], "array:bool")
+    gw.add("inkling2_loop.attention.sliding_window_pattern", [l % 2 == 0 for l in range(n_layers)], "array:bool")
     gw.add("inkling2_loop.attention.relative_length", 8, "u32")
     gw.add("inkling2_loop.attention.relative_extent", 64, "u32")
     gw.add("inkling2_loop.attention.qk_clip", 22.6, "f32")
@@ -156,9 +159,12 @@ def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16", head:
         add_mat(f"blk.{l}.ffn_norm.weight", [hidden], "F32")
         add_mat(f"blk.{l}.ffn_gate_inp.weight", [hidden, n_expert], "F32")
         add_mat(f"blk.{l}.exp_probs_b.bias", [n_expert], "F32")
-        gu_fmt, dn_fmt = MIXED_EXPERTS[l] if mixed else (exp_fmt, exp_fmt)
+        gu_fmt, dn_fmt = (UD_EXPERTS[l] if ud else MIXED_EXPERTS[l]) if (mixed or ud) else (exp_fmt, exp_fmt)
         add_mat(f"blk.{l}.ffn_gate_up_exps.weight", [hidden, 2 * inter, n_expert], gu_fmt)
         add_mat(f"blk.{l}.ffn_down_exps.weight", [inter, hidden, n_expert], dn_fmt)
+        if ud and l == 0:   # a non-NVFP4 expert tensor with a sidecar scale: the values are scaled before rounding
+            gw.add_raw("blk.0.ffn_gate_up_exps.scale", [n_expert], "F32",
+                       np.array([0.5, 0.25], dtype="<f4").tobytes())
         if l == 1:
             add_mat(f"blk.{l}.loop_q_ctrl_down.weight", [2 * hidden, 16], "F32")
 
@@ -303,6 +309,89 @@ class Inkling2GgufTest(unittest.TestCase):
             self.assertEqual(tensors["output.weight"]["shape"], [hidden, 12])
             ref = deq(src_raw("output.weight"), MIXED_OUTPUT)[:hidden * 12]
             self.assertEqual(pack_raw("output.weight"), IG._f32_to_bf16(ref).tobytes())
+
+    @needs_regex
+    def test_ud_nvfp4_scale_gguf(self):
+        """Unsloth UD-style GGUF: NVFP4 expert tensors with per-expert `.scale` sidecars; a layer holding any NVFP4
+        matrix or sidecar becomes all-NVFP4 (NVFP4 matrices copied as stored, BF16 gate_up re-rounded), a stored i-quant
+        layer stays as stored, and the sidecars are folded into the FP32 tail instead of the gguf section."""
+        with tempfile.TemporaryDirectory() as d:
+            td = pathlib.Path(d)
+            src = td / "tiny-ud.gguf"
+            out = td / "tiny-ud.basalt"
+            _write_synthetic_inkling2_gguf(src, "UD")
+            r = self._run_convert(src, out)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
+            g = GGUFFile(src)
+            by_name = {t.name: t for t in g.tensors}
+
+            def src_raw(name: str) -> bytes:
+                t = by_name[name]
+                with open(src, "rb") as f:
+                    f.seek(g.data_start + t.offset)
+                    return f.read(t.expected_bytes())
+
+            m = ModelFile(str(out))
+            for sec in ("experts", "experts.layout", "gguf", "meta"):
+                self.assertTrue(m.verify(sec))
+            meta = json.loads(m.read("meta"))
+            tensors = meta["tensors"]
+            self.assertNotIn("blk.0.ffn_down_exps.scale", tensors)
+            self.assertNotIn("blk.1.ffn_gate_up_exps.scale", tensors)
+            self.assertNotIn("blk.1.ffn_down_exps.scale", tensors)
+
+            layout = m.read("experts.layout").decode().splitlines()
+            self.assertEqual([ln.split()[:3] for ln in layout[1:]],
+                             [["0", "40", "40"], ["1", "40", "40"], ["2", "22", "20"]])
+
+            hidden, inter, n_expert = 256, 64, 2
+            row = hidden // 64 * 36
+            gate_b = inter * row
+            down_b = hidden * (inter // 64 * 36)
+            blob = 2 * gate_b + down_b + S.NVFP4_TAIL
+            experts = m.read("experts")
+
+            # layer 1: NVFP4 gate_up + down copied as stored, tail {s_gu, s_gu, s_dn, 0}
+            gu1 = src_raw("blk.1.ffn_gate_up_exps.weight")
+            dn1 = src_raw("blk.1.ffn_down_exps.weight")
+            sgu1 = np.frombuffer(src_raw("blk.1.ffn_gate_up_exps.scale"), dtype="<f4")
+            sdn1 = np.frombuffer(src_raw("blk.1.ffn_down_exps.scale"), dtype="<f4")
+            gu1_eb, dn1_eb = len(gu1) // n_expert, len(dn1) // n_expert
+            off1 = n_expert * blob
+            for e in range(n_expert):
+                want = (gu1[e * gu1_eb:(e + 1) * gu1_eb] + dn1[e * dn1_eb:(e + 1) * dn1_eb] +
+                        np.array([sgu1[e], sgu1[e], sdn1[e], 0.0], dtype="<f4").tobytes())
+                self.assertEqual(experts[off1 + e * blob: off1 + (e + 1) * blob], want, f"layer 1 expert {e}")
+
+            # layer 0: NVFP4 down copied with its scale; BF16 gate_up dequantized, scaled by its sidecar [0.5, 0.25]
+            # and rounded to NVFP4 with its own matrix scales
+            dn0 = src_raw("blk.0.ffn_down_exps.weight")
+            sdn0 = np.frombuffer(src_raw("blk.0.ffn_down_exps.scale"), dtype="<f4")
+            dn0_eb = len(dn0) // n_expert
+            gu0_ti = by_name["blk.0.ffn_gate_up_exps.weight"]
+            for e, side_scale in enumerate((0.5, 0.25)):
+                rec = experts[e * blob: (e + 1) * blob]
+                self.assertEqual(rec[2 * gate_b: 2 * gate_b + down_b], dn0[e * dn0_eb:(e + 1) * dn0_eb])
+                tail = np.frombuffer(rec[-S.NVFP4_TAIL:], dtype="<f4")
+                self.assertTrue(np.isfinite(tail).all() and tail[0] > 0 and tail[1] > 0)
+                self.assertEqual(float(tail[2]), float(sdn0[e]))
+                self.assertEqual(float(tail[3]), 0.0)
+                gu_eb = gu0_ti.expected_bytes() // n_expert
+                mat = IG._read_f32(str(src), g.data_start + gu0_ti.offset + e * gu_eb, gu_eb,
+                                   "BF16").reshape(2 * inter, hidden) * np.float32(side_scale)
+                for i, m in enumerate((mat[:inter], mat[inter:])):
+                    want_gs = float(IG.H.Q.fp4q_global(float(np.abs(m).max())))
+                    self.assertAlmostEqual(float(tail[i]), want_gs, delta=abs(want_gs) * 1e-5)
+
+            # layer 2: stored IQ2_S gate_up + IQ4_NL down copied as stored
+            off2 = 2 * n_expert * blob
+            gu2 = src_raw("blk.2.ffn_gate_up_exps.weight")
+            dn2 = src_raw("blk.2.ffn_down_exps.weight")
+            gu2_eb, dn2_eb = len(gu2) // n_expert, len(dn2) // n_expert
+            for e in range(n_expert):
+                want = gu2[e * gu2_eb:(e + 1) * gu2_eb] + dn2[e * dn2_eb:(e + 1) * dn2_eb]
+                self.assertEqual(experts[off2 + e * (gu2_eb + dn2_eb): off2 + (e + 1) * (gu2_eb + dn2_eb)], want)
 
     def test_unsupported_quant_refused(self):
         with tempfile.TemporaryDirectory() as d:
