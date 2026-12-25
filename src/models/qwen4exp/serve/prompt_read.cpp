@@ -447,10 +447,29 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     rt_.sp.set_head_chunk(head_tok);
     // the loans lie in every loaned part's cache for the shared chunk relend() chose (the least over the parts): a read
     // never asks for a bigger one
-    const int64_t want = loaned && rt_.o.prefill_chunk > 0 ? std::min<int64_t>(want_full, rt_.o.prefill_chunk) : want_full;
+    int64_t want = loaned && rt_.o.prefill_chunk > 0 ? std::min<int64_t>(want_full, rt_.o.prefill_chunk) : want_full;
     if (want <= 0) {
         e = "prefill: cannot lend buffers for an empty request segment";
         return false;
+    }
+    // A loan must cover the whole chunk's buffers: the cache can shrink between relend()'s plan (a transient KV grow)
+    // and this read, so clamp to the largest chunk the live cache can lend beside its persistent first slot.
+    if (loaned) {
+        for (const PfPart& p : rt_.pf_parts) {
+            if (p.first < 0) continue;
+            const int64_t room = p.cache->slots() - p.first;
+            const auto fits = [&](int64_t c) {
+                const int64_t k = rt_.part_slots(p, c);
+                return k > 0 && k <= room;
+            };
+            if (!fits(want)) {
+                int64_t c = want;
+                while (c > 256 && !fits(c)) c = std::max<int64_t>(256, c / 2 / 256 * 256);
+                want = c;
+                if (head_tok > want) head_tok = 0;
+            }
+        }
+        rt_.sp.set_head_chunk(head_tok);
     }
     bool any = false;
     const int ring_now = (int) basalt::prefill::Prefill::ring_slots_for(want);
