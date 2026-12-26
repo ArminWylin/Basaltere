@@ -18,7 +18,7 @@ An **Adabess** `.basalt` pack of `Qwen/Qwen4-35B-A3B` replacing the 10,240 route
 
 ## Quality & Speed vs. Official `NVFP4` Pack (Strictly Fair &mdash; Identical `IQ4_NL` Engram & Dense Trunk!)
 
-Evaluated with `basalt-bench --quality` against `jesdga/basalt-quality-v2` (`ref_qwen4_35b_assistant.safetensors`, **410 conversations / 201,448 assistant rows**) on a single headless RTX 4090 (`--seed 42 --kv int8 --ple-io ram --vram-reserve-mib 0`, DFlash 2 on):
+Evaluated with `basalt-bench --quality` against `jesdga/basalt-quality-v2` (`ref_qwen4_35b_assistant.safetensors`, **410 conversations / 201,448 assistant rows**) on a single headless RTX 4090 (`--seed 42 --kv int8 --ple-io ram`, DFlash 2 on):
 
 | Pack (`30.3 GiB`, identical `IQ4_NL` Engram) | Full 410-Conv BF16 KLD | Same Top-1 | PPL (`base 1.1753`) | `p99.9` KLD | `pp16384` | `tg conv / struct / prose` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -31,5 +31,5 @@ Evaluated with `basalt-bench --quality` against `jesdga/basalt-quality-v2` (`ref
 
 ## Quick Run
 ```sh
-basalt serve --model Qwen4-35B-A3B-LM31-B16.basalt --kv int8 --ple-io ram --vram-reserve-mib 0
+basalt serve --model Qwen4-35B-A3B-LM31-B16.basalt --kv int8 --ple-io ram
 ```
