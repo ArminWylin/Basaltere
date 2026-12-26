@@ -34,9 +34,6 @@ constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: th
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
 constexpr int kTypeNvfp4Planes = 45;   // NVFP4_PLANES matrices (Linear::type, nvfp4_planes.hpp)
-/// Below sm_90 the split GDN recurrence writes no state_out: a one-row window commits normally instead of swapping in
-/// gdn_alt, and a session keeps no second GDN buffer.
-inline constexpr bool kOneRowAlt = BASALT_CUDA_CC >= 90;
 
 /// The priority of every stream a decode window runs on: the lowest. A prompt chunk read beside windows (pre_stream, the
 /// greatest) takes the card first, so a newcomer's prompt reads about as fast as alone; the windows run in what it leaves,
