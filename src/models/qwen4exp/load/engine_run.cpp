@@ -307,8 +307,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         const bool a3b_default = a3b_pack && !basalt::platform::gpu_memory_pages();
         const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(
             o.vram_reserve_given, o.vram_reserve_mib,
-            a3b_default ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib, vram_floor_mib());
+            a3b_default ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib,
+            basalt::program::vram_reserve_floor(o.vram_reserve_given, vram_floor_mib()));
         basalt::program::log_vram_reserve("basalt generate", reserve);
+        if (reserve.how == basalt::program::VramReserve::How::Given && reserve.mib < 256 &&
+            basalt::platform::gpu_memory_pages())
+            basalt::log::warn("basalt generate", "--vram-reserve-mib %d leaves under 256 MiB free on a paged (WDDM/WSL2) "
+                               "driver; paging can slow requests or fail allocations", reserve.mib);
         o.vram_reserve_mib = reserve.mib;
     }
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
