@@ -4,6 +4,45 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.11.0` through
 [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.11.0-ada.3`, main `9cee10da1`), ported to
 **NVIDIA Ampere (`sm_86`, optional `sm_80` peer build)** and optimized for low-VRAM and constrained-RAM setups.
 
+## v5.2
+
+- **Late-December engine fixes and kernel alignment** — looped-window expert rings and batch states count steps
+  rather than model layers; shared blocks in window GEMM and QSA prompt union start on a 32-byte `cp.async`
+  boundary; the 7/8-row hyper-connection read stays in registers instead of spilling at the 2048-wide geometry;
+  LoRA adapter files that are not regular files are refused portably on every standard library; verifier
+  score/logit buffers are shared and cell scores are sized by block; the stall watchdog can exit while a protocol
+  writer holds stdout; startup skips retries for incompatible native projection matrices; timed-out cache clears
+  drain before a retry; and batch identity reports the correct RAM expert count.
+- **Quality and gates on the v5.2 reference run** — `v4_quality` **18/18** (IQ3 9/9, stock `0.7` NVFP4 9/9),
+  `v20_tasks` **42/42** greedy, `v3_tasks_hard` **79/85** greedy, fresh 6-domain 64K PPL mean **3.0727**; `0.000 GiB`
+  load writes on IQ3 and stock `0.7` NVFP4; qwen4 262K/524K, stock `0.7` NVFP4 262K and Inkling 2 196K smokes pass
+  with math and tool calls and 0 MiB VRAM left after graceful shutdown.
+- **ABAB parity with v5.1** — 5 alternating pairs: IQ3 64K prefill 2,703.4 vs 2,686.2 tok/s (**+0.64 %**),
+  decode 67.1 vs 67.6 tok/s (**−0.74 %**); stock `0.7` NVFP4 prefill 2,252.5 vs 2,257.5 tok/s (**−0.22 %**), decode
+  61.1 vs 60.2 tok/s (**+1.50 %**); reserve-1024 cliff 3-pair check keeps its large prompt chunk (1,274.9 vs
+  1,268.0 tok/s prefill, 59.5 vs 58.2 tok/s decode). All deltas are within run variance; 0 B written.
+- **Runtime requirements** — Windows x64; NVIDIA Ampere `sm_86` GPU (optional peer build adds `sm_80`); NVIDIA driver
+  R580 or newer; CUDA 13 cuBLAS libraries (`cublas64_13.dll`, `cublasLt64_13.dll`) beside the executable or on
+  `PATH` (CUDA runtime linked statically); static MSVC CRT (no Visual C++ redistributable needed); Python 3.12+ for
+  the server. Linux x64 builds from source (`ntfs3`, never FUSE `ntfs-3g`); the `0.11.0` line is pending live Linux
+  verification.
+
+## Verified binaries (v5.2)
+
+- `cuobjdump --list-elf`: `basalt.exe` **195/195 `sm_86`** (0 other), `basalt-vision.exe` 2/2 `sm_86`,
+  `basalt-device.exe` 1/1 `sm_86`; `basalt-bench.exe` host-only.
+- `strings -a` across all four executables: 0 builder/local path strings; no data written to model packs.
+- Static CUDA runtime and static MSVC CRT (PE imports only `ADVAPI32.dll`, `KERNEL32.dll`, `dxgi.dll` for the engine).
+- SHA-256:
+  - `basalt.exe` (204,088,832 bytes) `121c5da3315fe880dbea4332696700b9771ab7f9dd8ab4bc8ea8559b36749e44`
+  - `basalt-vision.exe` (1,185,280 bytes) `edbab5e845ca63b8f69aec610267195ec439cd5933628a3fcfcd876ecac015f3`
+  - `basalt-device.exe` (458,240 bytes) `fa9f5b955eae486c8afbc96aaa47b2017a6821637ee2c1d0754ededaa4597603`
+  - `basalt-bench.exe` (939,520 bytes) `4ac294d848a88b27828ec7f1ea63f419b0421f0144369da940d7e3f4afc1b5a8`
+
+## Archive SHA-256 (v5.2)
+
+- `basaltere-v5.2-win64-sm86.zip`: `09ece1e1d4648262e4b71ccfe6eb2c73a2bae10782c4e7532d8e1875d8c1b170` (91,765,382 bytes)
+
 ## v5.1
 
 - **Rebased onto Basalt-Ada `v0.11.0-ada.3` (`9cee10da1`)** — keeps the full v5.0 Ampere enablement and fixes and
