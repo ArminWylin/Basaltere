@@ -6,26 +6,27 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.11.0` through
 
 ## v5.2
 
-- **Late-December engine fixes and kernel alignment** — looped-window expert rings and batch states count steps
-  rather than model layers; shared blocks in window GEMM and QSA prompt union start on a 32-byte `cp.async`
-  boundary; the 7/8-row hyper-connection read stays in registers instead of spilling at the 2048-wide geometry;
-  LoRA adapter files that are not regular files are refused portably on every standard library; verifier
-  score/logit buffers are shared and cell scores are sized by block; the stall watchdog can exit while a protocol
-  writer holds stdout; startup skips retries for incompatible native projection matrices; timed-out cache clears
-  drain before a retry; and batch identity reports the correct RAM expert count.
-- **Quality and gates on the v5.2 reference run** — `v4_quality` **18/18** (IQ3 9/9, stock `0.7` NVFP4 9/9),
-  `v20_tasks` **42/42** greedy, `v3_tasks_hard` **79/85** greedy, fresh 6-domain 64K PPL mean **3.0727**; `0.000 GiB`
-  load writes on IQ3 and stock `0.7` NVFP4; qwen4 262K/524K, stock `0.7` NVFP4 262K and Inkling 2 196K smokes pass
-  with math and tool calls and 0 MiB VRAM left after graceful shutdown.
-- **ABAB parity with v5.1** — 5 alternating pairs: IQ3 64K prefill 2,703.4 vs 2,686.2 tok/s (**+0.64 %**),
-  decode 67.1 vs 67.6 tok/s (**−0.74 %**); stock `0.7` NVFP4 prefill 2,252.5 vs 2,257.5 tok/s (**−0.22 %**), decode
-  61.1 vs 60.2 tok/s (**+1.50 %**); reserve-1024 cliff 3-pair check keeps its large prompt chunk (1,274.9 vs
-  1,268.0 tok/s prefill, 59.5 vs 58.2 tok/s decode). All deltas are within run variance; 0 B written.
-- **Runtime requirements** — Windows x64; NVIDIA Ampere `sm_86` GPU (optional peer build adds `sm_80`); NVIDIA driver
-  R580 or newer; CUDA 13 cuBLAS libraries (`cublas64_13.dll`, `cublasLt64_13.dll`) beside the executable or on
-  `PATH` (CUDA runtime linked statically); static MSVC CRT (no Visual C++ redistributable needed); Python 3.12+ for
-  the server. Linux x64 builds from source (`ntfs3`, never FUSE `ntfs-3g`); the `0.11.0` line is pending live Linux
-  verification.
+### Kernels & Qwen4
+
+* **Looped-window state counting** — expert rings and batch states in looped Qwen4 windows count window steps rather than model layers.
+* **Shared-memory alignment** — dynamic shared blocks in window GEMM and QSA prompt union start on a 32-byte `cp.async` boundary.
+* **Hyper-connection register use** — the 7/8-row hyper-connection read stays in registers at the 2048-wide geometry instead of spilling to local memory.
+* **LoRA file validation** — adapter files that are not regular files are refused with a clear error on every standard library.
+* **Verifier and startup hardening** — score and logits buffers are shared, cell scores are sized by block, incompatible native projection matrices skip startup retries, and batch identity reports the correct RAM expert count.
+
+### Core & Server
+
+* **Stall watchdog** — can exit while a protocol writer still holds stdout.
+* **Timed-out cache clears** — drain before the server sends a retry.
+
+### Runtime
+
+* Windows x64; NVIDIA Ampere `sm_86` GPU (optional `-DPEER_AMPERE=ON` build adds `sm_80`); NVIDIA driver R580+ (CUDA 13); `cublas64_13.dll` and `cublasLt64_13.dll` beside the executable or on `PATH`; static CUDA runtime and static MSVC CRT (no Visual C++ redistributable required); Python 3.12+ for the server.
+* Linux x64 builds from source (`ntfs3`, never FUSE `ntfs-3g`); the `0.11.0` line is pending live Linux verification.
+
+### Reference benchmark
+
+* Performance is unchanged within run variance vs v5.1 in paired runs. Hardware-specific benchmark and quality tables are in [docs/ampere-sm86.md](https://github.com/ArminWylin/Basaltere/blob/v5.2/docs/ampere-sm86.md). Optimal flags and throughput depend on GPU, VRAM, CPU, system RAM, and workload.
 
 ## Verified binaries (v5.2)
 
@@ -45,35 +46,28 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.11.0` through
 
 ## v5.1
 
-- **Rebased onto Basalt-Ada `v0.11.0-ada.3` (`9cee10da1`)** — keeps the full v5.0 Ampere enablement and fixes and
-  inherits the late-December Ada.3 work: Windows working-set trimming and the trim-before-stop grace window;
-  `--kv-disk` IOCP/read-deadline fixes; multi-slot `--kv-resident`; 256-row NVFP4 down tiles below `sm_90`; E2M1
-  byte-permute conversion; INT8 prompt products for Muse Glimmer on compute capability 8.x; GDN split recurrence at
-  32 rows across widths; `--lora`, `--chat-template-file`, `--prompt-tight-staging`, `--route-tail-skip` and
-  `--prompt-replay`; Mistral 5 Nano Q8_0 vision tower; and `--legacy-pack` conversion fixes.
-- **Quality-preserving prompt accumulation below `sm_90`** — wide FP16 prompt products keep FP32 accumulation on
-  Ampere, preserving the v5.0 tool-calling quality behavior while taking the other Ada.3 engine improvements.
-- **Hybrid-CPU P-core worker pinning** — `--pool-affinity p-cores` restricts CPU expert workers to a hybrid CPU's
-  performance cores; low-power efficiency cores are classified separately; `auto` (default) stays unpinned.
-- **Profile-aware GPU planning and low-VRAM controls** — the automatic Qwen4 expert cache is sized from the ranked
-  profile's padded expert blobs, CPU spill remains visible when peers hold duplicate experts, explicit cache counts
-  are never raised by the planner, and `--min-free-vram-wait` controls how long a load waits for
-  `--min-free-vram-mib` to be satisfied. Explicit `--vram-reserve-mib` values are honored down to zero MiB on Qwen4
-  models (the unset default is unchanged) with a warning on paged/WDDM drivers, and the load-time free-VRAM headroom
-  check warns when free memory falls below the safe floor.
-- **Ampere and verifier correctness** — narrow verifier plans stay within their staging buffer capacity; layer splits
-  hand over the pending write between stages; Mistral 5 tensor mode refuses unsupported `< sm_120` builds and
-  non-MXFP4 packs before allocation.
-- **NVFP4 pack behavior** — on `sm_86` the stock `0.7` NVFP4 layout (pre-quantized int8 dense/head copies) loads with
-  **0 B written** and measured **+6.3 %** prefill / **+7.0 %** decode over a repacked variant with identical NVFP4
-  expert blobs. The `v5.1` build measured **+6.3 %** prefill over the earlier `0.10`-line build on the stock pack
-  and is ABAB parity-neutral with v5.0 on IQ3 and both NVFP4 layouts (within run variance).
-- **Quality and gates on the v5.1 reference run** — `v4_quality` **27/27** (IQ3, stock 0.7 NVFP4, repacked NVFP4),
-  `v20_tasks` **42/42** greedy, `v3_tasks_hard` **80/85** greedy, fresh 6-domain PPL mean **3.0727**; `0.000 GiB`
-  load writes on IQ3 and both NVFP4 layouts; qwen4 262K/524K and Inkling 2 196K smokes pass with 0 MiB VRAM left
-  after graceful shutdown. Runtime requirements are unchanged from v5.0
-  (Windows 10 1903+/11 x64; NVIDIA driver R580 or newer; CUDA 13 cuBLAS libraries beside the executable or on `PATH`;
-  static CUDA runtime and static MSVC CRT; Python 3.12+; Linux x64 build-ready, live Linux verification pending).
+### Kernels & Qwen4
+
+* **Basalt-Ada `v0.11.0-ada.3` rebase** — inherits Windows working-set trimming with the trim-before-stop grace window, disk-backed KV streaming I/O and deadline fixes, multi-slot KV residency, 256-row NVFP4 down tiles below `sm_90`, E2M1 byte-permute conversion, INT8 prompt products for Muse Glimmer on compute capability 8.x, and GDN split recurrence at 32 rows across widths.
+* **Engine features** — adds LoRA adapter merging (`--lora`), chat-template files (`--chat-template-file`), prompt staging and tail-skip controls (`--prompt-tight-staging`, `--route-tail-skip`, `--prompt-replay`), a Mistral 5 Nano Q8_0 vision tower, and legacy-pack conversion fixes.
+* **Prompt accumulation quality** — wide FP16 prompt products keep FP32 accumulation below `sm_90`, preserving tool-calling behavior.
+* **Profile-aware GPU planning** — the automatic Qwen4 expert cache is sized from ranked profile expert blobs, CPU spill stays visible with duplicate peers, explicit cache counts are never raised, and `--min-free-vram-wait` controls the wait for free VRAM.
+* **Explicit VRAM reserve** — explicit `--vram-reserve-mib` values are honored down to zero MiB on Qwen4 models with a warning on paged drivers. The unset default is unchanged and the free-VRAM headroom warning is retained.
+* **Verifier and tensor-mode guards** — narrow verifier plans stay within staging capacity, layer splits hand over pending writes, and Mistral 5 tensor mode refuses unsupported builds and non-MXFP4 packs before allocation.
+* **NVFP4 layout behavior** — pre-quantized NVFP4 dense and head layouts load with 0 B written and run faster on `sm_86` than block-quant variants with identical expert blobs.
+
+### Core & Server
+
+* **Hybrid-CPU worker affinity** — `--pool-affinity p-cores` restricts CPU expert workers to performance cores, classifies low-power efficiency cores separately, and leaves `auto` unpinned.
+
+### Runtime
+
+* Windows x64; NVIDIA Ampere `sm_86` GPU (optional `-DPEER_AMPERE=ON` build adds `sm_80`); NVIDIA driver R580+ (CUDA 13); `cublas64_13.dll` and `cublasLt64_13.dll` beside the executable or on `PATH`; static CUDA runtime and static MSVC CRT (no Visual C++ redistributable required); Python 3.12+ for the server.
+* Linux x64 builds from source (`ntfs3`, never FUSE `ntfs-3g`); the `0.11.0` line is pending live Linux verification.
+
+### Reference benchmark
+
+* Performance is unchanged within run variance vs v5.0 in paired runs. Hardware-specific benchmark and quality tables are in [docs/ampere-sm86.md](https://github.com/ArminWylin/Basaltere/blob/v5.1/docs/ampere-sm86.md). Optimal flags and throughput depend on GPU, VRAM, CPU, system RAM, and workload.
 
 ## Verified binaries (v5.1)
 
@@ -93,58 +87,38 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.11.0` through
 
 ## v5.0
 
-- **Rebased onto Basalt-Ada `v0.11.0-ada.1` (`d432326f4`)** — inherits the `0.11.0` engine and Ada line:
-  `--kv-disk DIR` disk-backed INT8 KV streaming (unbuffered Direct I/O for committed K/V blocks; requires
-  `kv: int8`, an explicit `kv-resident` above the window minimum and one active conversation), `--gpu-mode tensor`
-  two-card tensor mode for Qwen4-35B-A3B and Mistral 5 Nano, wider `--spec` verify windows (up to 32 rows),
-  Mistral 5 Nano improvements, Muse Glimmer MXFP8 support, a web console editor and the `0.11` model registry.
-  `--kv-disk`, `--gpu-mode`, `--profile` and the full flag table are exposed through `--list-flags`.
-- **Adaptive fused INT8 prefill and low-VRAM cliff recovery** — `--fused-prefill auto|on|off` (default `auto`)
-  plans the fused INT8 prompt path and the MMQ path against the live expert cache: it keeps the fused path when it
-  does not shrink the affordable chunk and reads the larger MMQ chunk otherwise. A prompt reserve floor
-  (`vram-reserve-mib`) keeps the prompt's own buffers from starving decode slots. At `vram-reserve-mib: 1024` the
-  64K prompt keeps a 1024-token fused chunk and ~1,490 tok/s prefill (an earlier build collapsed to ~1,048 tok/s at
-  a 512-token MMQ chunk under the same reserve).
-- **Elastic-KV prompt-chunk recovery and robust prompt loans** — when elastic KV growth trims the expert cache, the
-  next prompt read reclaims spare KV cells, regrows the cache tail and restores the full prompt chunk without
-  touching active request or reused-prefix cells. The elastic index + RoPE arena stays streamed under
-  `--kv-resident`, keeping the VRAM floor; a prompt read clamps its loan chunk to the cache slots available at read
-  time, so long prompts no longer fail with a buffer-fit error after a transient KV grow.
-- **Ampere kernel and platform work** — software E4M3 conversion paths for Ampere (no FP8 tensor cores on `sm_86`),
-  a software E4M3x2-to-bf16 fallback below `sm_89`, stale INT8 mask clearing below `sm_90`, a safe compile-out path
-  for the MXFP8 tile kernels on `sm_86`, a clearer `doctor` architecture report, Muse Glimmer `Q2_0` pack support,
-  and a solo decode `--profile` GPU stage breakdown (single-request decode and DFlash 2).
-- **Correctness fixes** — Mistral 5 resolves its shipped `72 x 512` expert profile again (the next-token layer is
-  counted apart from its 72 blocks); the Mistral 5 sampled top-k waits before clearing its candidate count (fixes a
-  rare race and wrong picks on long prompts); the Qwen4 batched GDN split recurrence clamps to its segment width so
-  17–32-row batch decode windows run instead of exiting.
-- **Optional `sm_80` peer build** — `-DPEER_AMPERE=ON` compiles the `sm_86` engine plus the designed `sm_80` peer
-  kernels (194 `sm_86` + 53 `sm_80` cubins); the default `build-sm86` remains 100 % `sm_86`. Peer kernels are
-  parity- and memcheck-verified on one card; dual-GPU speed is untested.
-- **Reference benchmark (single-machine)** — Qwen4-35B-A3B (IQ3_XXS), `kv: int8`, `spec: 8`, `vram-reserve-mib: 256`,
-  medians of 5 alternating paired runs: load 19.1 s, 36K / 64K prompt prefill 2,660 / 2,841 tok/s, 36K
-  reused-prefix decode 69 tok/s, long-answer decode 67 tok/s, peak VRAM 5,535 MiB, 0 B written. At
-  `vram-reserve-mib: 1024`: 64K prefill 1,491 tok/s, decode 59.3 tok/s, peak 4,767 MiB, 0 B written. 42-task suite
-  42/42 greedy (grammar on), 85-task hard suite 79/85 greedy, 6-domain 64K PPL mean 3.0783, 9-check quality suite
-  9/9 on both Qwen4 IQ3 and NVFP4 (18/18), zero-write I/O gate 0.000 GiB on both. Hardware-specific tables in
-  [docs/ampere-sm86.md](docs/ampere-sm86.md).
-- **Runtime requirements** — Windows x64; NVIDIA Ampere `sm_86` GPU (optional peer build adds `sm_80`); NVIDIA
-  driver R580 or newer; CUDA 13 cuBLAS libraries (`cublas64_13.dll`, `cublasLt64_13.dll`) beside the executable or on
-  `PATH` (CUDA runtime linked statically); static MSVC CRT (no Visual C++ redistributable needed); Python 3.12+ for
-  the server. Linux x64 builds from source (`ntfs3`, never FUSE `ntfs-3g`); the `0.11.0` line is pending live Linux
-  verification.
+### Kernels & Qwen4
+
+* **Basalt-Ada `v0.11.0-ada.1` rebase** — inherits disk-backed INT8 KV streaming (`--kv-disk`), two-card tensor mode, wider verify windows, Mistral 5 Nano improvements, Muse Glimmer MXFP8 support, the web console editor, and the `0.11` model registry.
+* **Adaptive fused INT8 prefill** — `--fused-prefill auto|on|off` plans the fused INT8 and MMQ prompt paths against the live expert cache, keeping the fused path when it does not shrink the prompt chunk and using the larger MMQ chunk otherwise.
+* **Elastic-KV prompt-chunk recovery** — after elastic KV growth trims the expert cache, the next prompt read reclaims spare cells and restores the full prompt chunk without touching active or reused-prefix cells. Streamed residency keeps the elastic index and RoPE arena in their VRAM floor, and prompt reads clamp loan chunks to the cache slots actually available.
+* **Ampere kernel and platform work** — adds software E4M3 conversion paths, a software E4M3x2-to-BF16 fallback below `sm_89`, stale INT8 mask clearing below `sm_90`, a compile-out path for MXFP8 tile kernels on `sm_86`, a clearer `doctor` architecture report, Muse Glimmer `Q2_0` pack support, and a solo decode `--profile` GPU stage breakdown.
+* **Correctness fixes** — Mistral 5 resolves its shipped expert profile, its sampled top-k waits before clearing the candidate count, and the Qwen4 batched GDN split recurrence clamps to its segment width for 17–32-row batch windows.
+
+### Core & Server
+
+* **Engine controls** — `--kv-disk`, `--gpu-mode`, `--profile`, and the full flag table are exposed through `--list-flags`.
+* **Optional `sm_80` peer build** — `-DPEER_AMPERE=ON` compiles the `sm_86` engine with the designed `sm_80` peer kernels while the default build remains 100% `sm_86`. Peer kernels are parity- and memcheck-verified on one card, with dual-GPU speed untested.
+
+### Runtime
+
+* Windows x64; NVIDIA Ampere `sm_86` GPU (optional `-DPEER_AMPERE=ON` build adds `sm_80`); NVIDIA driver R580+ (CUDA 13); `cublas64_13.dll` and `cublasLt64_13.dll` beside the executable or on `PATH`; static CUDA runtime and static MSVC CRT (no Visual C++ redistributable required); Python 3.12+ for the server.
+* Linux x64 builds from source (`ntfs3`, never FUSE `ntfs-3g`); the `0.11.0` line is pending live Linux verification.
+
+### Reference benchmark
+
+* Hardware-specific benchmark and quality tables for this release are in [docs/ampere-sm86.md](https://github.com/ArminWylin/Basaltere/blob/v5.0/docs/ampere-sm86.md). Optimal flags and throughput depend on GPU, VRAM, CPU, system RAM, and workload.
 
 ## Verified binaries (v5.0)
 
-- `cuobjdump --list-elf`: `basalt.exe` **194/194 `sm_86`** (0 other), `basalt-vision.exe` 2/2 `sm_86`,
-  `basalt-device.exe` 1/1 `sm_86`; `basalt-bench.exe` host-only.
-- `strings -a` across all four executables: 0 builder/local path strings; no data written to model packs.
-- Static CUDA runtime and static MSVC CRT (PE imports only `ADVAPI32.dll`, `KERNEL32.dll`, `dxgi.dll` for the engine).
-- SHA-256:
-  - `basalt.exe` `13c780ba5c657fd5695658716050391d4fc6c34449e03ae58b08aa6ff3d73f77`
-  - `basalt-vision.exe` `144f4fc4d78add82fa5464cc1c9e8cb4308fb7ef9b7e831d418bcf237ba85753`
-  - `basalt-bench.exe` `345cabf8bd45e41480aca70bc5cb409857fdb44bb188d8e286910bb78b706880`
-  - `basalt-device.exe` `c65f7df1cb9021c09231f38181153d6ec37e13815b3a958d788ac514b51dde9d`
+* `cuobjdump --list-elf`: `basalt.exe` **194/194 `sm_86`** (0 other), `basalt-vision.exe` 2/2 `sm_86`, `basalt-device.exe` 1/1 `sm_86`; `basalt-bench.exe` host-only.
+* `strings -a` across all four executables: 0 builder/local path strings; no data written to model packs.
+* Static CUDA runtime and static MSVC CRT (PE imports only `ADVAPI32.dll`, `KERNEL32.dll`, `dxgi.dll` for the engine).
+* SHA-256:
+  * `basalt.exe` (203,371,008 bytes) `13c780ba5c657fd5695658716050391d4fc6c34449e03ae58b08aa6ff3d73f77`
+  * `basalt-vision.exe` (1,185,280 bytes) `144f4fc4d78add82fa5464cc1c9e8cb4308fb7ef9b7e831d418bcf237ba85753`
+  * `basalt-device.exe` (458,240 bytes) `c65f7df1cb9021c09231f38181153d6ec37e13815b3a958d788ac514b51dde9d`
+  * `basalt-bench.exe` (939,520 bytes) `345cabf8bd45e41480aca70bc5cb409857fdb44bb188d8e286910bb78b706880`
 
 ## Archive SHA-256 (v5.0)
 
