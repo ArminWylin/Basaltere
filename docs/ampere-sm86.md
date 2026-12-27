@@ -8,6 +8,33 @@
 > setup — re-tune on other Ampere GPUs or memory sizes. Linux x64 is build-ready and CPU-test-portable on this line but
 > was not live-tested here; the last live Linux pass was on the `0.8.0` line.
 
+## v5.2 update
+
+Basaltere v5.2 is an incremental engine update on the same `0.11.0-ada.3` base: looped-window expert rings and batch
+states count steps, shared blocks in window GEMM and QSA prompt union start on a 32-byte boundary, the 7/8-row
+hyper-connection read stays in registers, non-regular LoRA adapter files are refused portably, verifier
+score/logit buffers are shared and cell scores are block-sized, the stall watchdog can exit while a protocol writer
+holds stdout, startup skips retries for incompatible native projection matrices, timed-out cache clears drain before
+a retry, and batch identity reports the correct RAM expert count.
+
+## v5.2 reference benchmark (single-machine results)
+
+Measured on the reference system above, Qwen4-35B-A3B, `kv: int8`, `spec: 8`, `vram-reserve-mib: 256`, 5 alternating
+ABAB pairs against v5.1 (`--decode-timing`), 64K prompt + 4,096-token decode, 0 B written to the pack:
+
+| Comparison | 64K prefill (tok/s) | 4,096-token decode (tok/s) | Peak VRAM |
+| --- | ---: | ---: | ---: |
+| IQ3_XXS vs v5.1 | 2,703.4 vs 2,686.2 (**+0.64 %**) | 67.1 vs 67.6 (**−0.74 %**) | 5,534 vs 5,536 MiB |
+| Stock `0.7` NVFP4 vs v5.1 | 2,252.5 vs 2,257.5 (**−0.22 %**) | 61.1 vs 60.2 (**+1.50 %**) | 5,550 vs 5,550 MiB |
+| IQ3_XXS, reserve 1,024 MiB (3 pairs) | 1,274.9 vs 1,268.0 (**+0.54 %**) | 59.5 vs 58.2 (**+2.23 %**) | 4,768 vs 4,768 MiB |
+
+All deltas are within run variance on this setup; the reserve-1,024 prompt path keeps its large chunk (no cliff).
+
+Quality gates on the same v5.2 binary: `v4_quality` 18/18 (IQ3 9/9, stock 0.7 NVFP4 9/9), `v20_tasks` 42/42
+greedy, `v3_tasks_hard` 79/85 greedy, fresh 6-domain 64K PPL mean 3.0727, `v20_io` 0.000 GiB on IQ3 and stock 0.7
+NVFP4, and qwen4 262K/524K, stock 0.7 NVFP4 262K and Inkling 2 196K smokes pass (math + tool calls, 0 MiB VRAM
+after graceful shutdown).
+
 ## v5.1 base update
 
 Basaltere v5.1 rebases the Ampere fork onto **Basalt-Ada `v0.11.0-ada.3`** (`main` `9cee10da1`), keeping the full
@@ -176,14 +203,14 @@ it collapsed to ~1,048 tok/s at a 512-token chunk under the same reserve.
 ## One build, one architecture
 
 `-DCMAKE_CUDA_ARCHITECTURES=86` sets the primary architecture to `sm_86`; every CUDA binary in the release is 100 %
-`sm_86` (`basalt.exe` 194/194 cubins, `basalt-vision.exe` 2/2, `basalt-device.exe` 1/1; `basalt-bench.exe` is
+`sm_86` (`basalt.exe` 195/195 cubins, `basalt-vision.exe` 2/2, `basalt-device.exe` 1/1; `basalt-bench.exe` is
 host-only). Every architecture gate reads the compile-time architecture: paths that need `sm_90+` (TMA, thread-block
 clusters, mbarrier rings, programmatic dependent launch) or `sm_89` (FP8 tensor cores) compile out below their
 architecture, with a named refusal rather than a silently empty result. INT8 tensor cores
 (`mma.sync.aligned.m16n8k32.s8`) and `dp4a` cover the rest.
 
 - **Optional peer build:** `-DPEER_AMPERE=ON` keeps the `sm_86` engine and adds the designed `sm_80` peer kernels
-  (194 `sm_86` + 53 `sm_80` cubins in `basalt.exe`). Both builds write `bin/`; rebuild `build-sm86` before
+  (adds the designed `sm_80` peer cubins in `basalt.exe`). Both builds write `bin/`; rebuild `build-sm86` before
   benchmarking or releasing.
 - **Models:** the `0.11` registry's built-in models (Qwen4-35B-A3B, Qwen3.8-Flash-Next / Qwen3.6 / Qwen3.5 families,
   Mistral 5 Nano, Muse Glimmer 1.5, Inkling 2 Mini, Gemma 4, Hy4-flash, ERNIE-5.5-Flash, GLM-5.3-Flash) compile and
