@@ -401,6 +401,9 @@ class ConfigFile(unittest.TestCase):
                          ({"models": [entry], "engine": {"control-vector-layer-range": [4, [44]]}}, "expected a string or number"),
                          ({"models": [entry], "engine": {"control-vector-layer-range": [4, True]}}, "expected a string or number"),
                          ({"models": [entry], "engine": {"kv": {"a": 1}}}, "expected a string or number"),
+                         ({"models": [entry], "engine": {"expert-profile-save": True}}, "engine\\.expert-profile-save: takes a value \\(P\\), not true or false"),
+                         ({"models": [{"model": "m.basalt", "expert-profile-save": True}]}, "models\\[0\\]\\.expert-profile-save: takes a value \\(P\\), not true or false"),
+                         ({"models": [{"model": "m.basalt", "kv": False}]}, "models\\[0\\]\\.kv: takes a value \\(FORMAT\\), not true or false"),
                          ({"models": [entry], "engine": []}, "must be an object")):
             with self.assertRaisesRegex(ValueError, msg, msg=str(obj)):
                 load_config_file(conf(obj), ap)
