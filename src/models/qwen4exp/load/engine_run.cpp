@@ -339,6 +339,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_fp4(o.kv == "nvfp4");
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
+    // experimental test hook: an explicit selection budget overrides the model's own (set before any sizing)
+    basalt::core::qsa_set_topk(o.qsa_top_k);
     // --spec past the window's rows is refused here, before prompt lookup's bonus and the auto-sized cache rewrite
     // o.spec: validate_generation_options alone would read the already-narrowed value and pass --spec 100.
     if (const char* reason = cli::spec_window_error(o)) {
@@ -350,7 +352,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // the guard hands it back to the default for whatever starts next in the process, as memory_plan's does.
     basalt::core::qsa_set_kv_window_rows(cli::kv_stream_window_rows(o));
     struct KvWindowGuard {
-        ~KvWindowGuard() { basalt::core::qsa_set_kv_window_rows(0); }
+        ~KvWindowGuard() {
+            basalt::core::qsa_set_kv_window_rows(0);
+            basalt::core::qsa_set_topk(0);
+        }
     } kv_window_guard;
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;

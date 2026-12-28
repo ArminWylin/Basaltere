@@ -165,6 +165,8 @@ struct Options : CommonOptions {
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
     /// --kv-disk DIR: back streamed INT8 K/V blocks on disk in this directory (empty = off).
     std::string kv_disk;
+    /// `--qsa-top-k` (experimental test hook): the QSA selection budget in cells; 0 keeps the model's own (2048).
+    int64_t qsa_top_k = model::flag_default::qsa_top_k;
     /// Opt-in looped core adapter directory or safetensors file (`Looped-Qwen4-35B-A3B`). Empty = disabled.
     std::string loop_path;
     int64_t loop_depth = 0;                    ///< --loop-depth N (0 = adapter default num_passes)

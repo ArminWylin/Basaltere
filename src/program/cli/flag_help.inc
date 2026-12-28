@@ -34,6 +34,8 @@
 "  --kv-disk DIR        disk-backed INT8 KV streaming: store committed K/V blocks in DIR instead of\n"
 "                       holding the full K/V in RAM (requires --kv int8, explicit --kv-resident N\n"
 "                       above the window's minimum, single active conversation)\n"
+"  --qsa-top-k N        experimental test hook: override the QSA selection budget in cells (0 = the model's own,\n"
+"                       2048); values above 2048 are refused\n"
 "  --serve              stay resident and take requests on stdin (the server's mode)\n"
 "  --exp NAME=VALUE[,...]  diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's\n"
 "                       logits on stderr; beside_loan=1 makes a prompt read beside decoding slots\n"

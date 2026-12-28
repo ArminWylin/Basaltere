@@ -31,6 +31,9 @@ CASES = [
     ("-", ["--expert-cache", "12x"], 2, "--expert-cache needs an integer within range"),
     ("qwen4exp", ["--prefill", "auto:16384x"], 2, "--prefill needs an integer within range"),
     ("qwen4exp", ["--prefill", "4096"], None, "qwen4exp.prefill_chunk=4096"),
+    ("qwen4exp", [], None, "qwen4exp.qsa_top_k=0"),                                   # experimental hook: default OFF
+    ("qwen4exp", ["--qsa-top-k", "1024"], None, "qwen4exp.qsa_top_k=1024"),
+    ("qwen4exp", ["--qsa-top-k", "4096"], 2, "--qsa-top-k takes at most 2048"),
     ("qwen4exp", ["--control-vector-layer-range", "4", "x"], 2, "--control-vector-layer-range needs an integer within range"),
     ("qwen4exp", ["--cvec-dir", "single:x"], 2, "--cvec-dir needs an integer within range"),
     ("-", ["--prompt-cache", "-4"], None, "prompt_cache=0"),                          # raised to the flag's minimum

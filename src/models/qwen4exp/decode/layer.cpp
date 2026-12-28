@@ -157,6 +157,9 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool k8v5, bool hybrid
 }  // namespace
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
+int64_t g_qsa_topk = 0;
+void qsa_set_topk(int64_t cells) { g_qsa_topk = cells > 0 ? cells : 0; }
+int64_t qsa_topk() { return g_qsa_topk; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
 void qsa_set_kv_disk_dir(const std::string& dir) { g_kv_disk_dir = dir; }
 const std::string& qsa_kv_disk_dir() { return g_kv_disk_dir; }

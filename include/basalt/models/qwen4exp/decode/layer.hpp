@@ -303,6 +303,10 @@ uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
 /// An explicit `ring_cells` to qsa_state_bytes/init instead takes precedence (-1 forces a fully resident state).
 void qsa_set_kv_resident(int64_t cells);
 int64_t qsa_kv_resident();
+/// Experimental test hook (`--qsa-top-k`): override the QSA selection budget in cells; 0 keeps the model's own
+/// (2048). Set before sizing and initializing the session (the selection width and every buffer follow it).
+void qsa_set_topk(int64_t cells);
+int64_t qsa_topk();
 /// Disk-backed INT8 KV streaming directory (empty: disabled).
 void qsa_set_kv_disk_dir(const std::string& dir);
 const std::string& qsa_kv_disk_dir();
