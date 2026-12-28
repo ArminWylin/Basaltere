@@ -31,6 +31,10 @@
 
 namespace basalt::core {
 
+bool Verifier::alone() const {
+    return peer_ == nullptr && xpeers_.empty() && lb_ == 0 && (le_ < 0 || le_ == g_->n_layers);
+}
+
 int Verifier::tile_type(int64_t l) const {
     // NVFP4: CUDA0's groups run on the tiles whichever tier the window's other experts sit in (the CPU share runs the q8_1
     // dot on its own rows). Beside a tile-capable peer card (dm_->ptile), CUDA0 also runs the 16-bit tiles so both cards
