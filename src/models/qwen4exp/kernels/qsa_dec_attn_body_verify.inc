@@ -143,8 +143,8 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             int r = -1;
             if (e < max_ids) {
                 const int cell = all_prefix ? e : __ldg(ids + e);
-                const int page = pools.page_table[cell / a.page_size];
-                if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
+                // XPool: a cell past the resident prefix resolves to its host-tail row (bit 30 set)
+                r = kv_row_to_int(kv_row_for_cell(pools, cell, kvh, a.page_size, a.n_kv_heads));
             }
             sm.row[j] = r;
         }
@@ -154,16 +154,30 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             uint16_t(*dsc)[NSC] = key ? sm.ks[i % STG] : sm.vs[i % STG];
             const int8_t* src = key ? pools.k_q : pools.v_q;
             const uint16_t* ssc = key ? pools.k_scale : pools.v_scale;
+            const int8_t* hsrc = key ? pools.hk_q : pools.hv_q;   // XPool host tail (null when off)
+            const uint16_t* hssc = key ? pools.hk_scale : pools.hv_scale;
             for (int j = t; j < VT * (HD / 16); j += NT) {
                 const int c = j / (HD / 16), o = j % (HD / 16);
-                const long long r = rr[c];
-                if (r >= 0) cp_async16(&dst[c][o * 16], src + r * HD + o * 16);
-                else *reinterpret_cast<uint4*>(&dst[c][o * 16]) = make_uint4(0, 0, 0, 0);
+                const int enc = rr[c];
+                if (enc < 0) {
+                    *reinterpret_cast<uint4*>(&dst[c][o * 16]) = make_uint4(0, 0, 0, 0);
+                } else if (kv_int_host(enc)) {   // host-tail row: a plain load into shared
+                    const size_t r = (size_t) kv_int_row(enc);
+                    *reinterpret_cast<uint4*>(&dst[c][o * 16]) = *reinterpret_cast<const uint4*>(hsrc + r * HD + o * 16);
+                } else {
+                    cp_async16(&dst[c][o * 16], src + (size_t) kv_int_row(enc) * HD + o * 16);
+                }
             }
             for (int c = t; c < VT; c += NT) {
-                const long long r = rr[c];
-                if (r >= 0) cp_async8(&dsc[c][0], ssc + r * NSC);
-                else *reinterpret_cast<uint2*>(&dsc[c][0]) = make_uint2(0, 0);
+                const int enc = rr[c];
+                if (enc < 0) {
+                    *reinterpret_cast<uint2*>(&dsc[c][0]) = make_uint2(0, 0);
+                } else if (kv_int_host(enc)) {
+                    const size_t r = (size_t) kv_int_row(enc);
+                    *reinterpret_cast<uint2*>(&dsc[c][0]) = *reinterpret_cast<const uint2*>(hssc + r * NSC);
+                } else {
+                    cp_async8(&dsc[c][0], ssc + (size_t) kv_int_row(enc) * NSC);
+                }
             }
         };
         auto expand = [&](int i, bool key) {
@@ -481,10 +495,10 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
             const int e = tile_base + (lane & 15);
             if (e >= n_ids) return -1;
             const int cell = is_prefix ? e : __ldg(ids + e);
-            const int page = pools.page_table[cell / a.page_size];
-            return page >= 0 ? (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size) : -1;
+            // XPool: a cell past the resident prefix resolves to its host-tail row (bit 30 set)
+            return kv_row_to_int(kv_row_for_cell(pools, cell, kvh, a.page_size, a.n_kv_heads));
         };
-        auto stage_warp = [&](int rows, const uint8_t* src4, unsigned char* dst_base) {
+        auto stage_warp = [&](int rows, const uint8_t* src4, const uint8_t* hsrc4, unsigned char* dst_base) {
 #pragma unroll
             for (int j = 0; j < 5; ++j) {
                 const int idx = j * 32 + lane;
@@ -492,17 +506,23 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
                 const int r = __shfl_sync(0xffffffffu, rows, k);
                 if (idx < 144) {
                     const int pc = idx - k * 9;
-                    const bool ok = r >= 0;
-                    cp_async16_ca_zfill(dst_base + k * NV4_ROWB + pc * 16,
-                                        src4 + (ok ? (size_t) r * NV4_ROWB + pc * 16 : 0), ok);
+                    unsigned char* dst = dst_base + k * NV4_ROWB + pc * 16;
+                    if (r < 0) {
+                        cp_async16_ca_zfill(dst, src4, false);
+                    } else if (kv_int_host(r)) {   // host-tail row: a plain load into shared
+                        *reinterpret_cast<uint4*>(dst) =
+                            *reinterpret_cast<const uint4*>(hsrc4 + (size_t) kv_int_row(r) * NV4_ROWB + pc * 16);
+                    } else {
+                        cp_async16_ca_zfill(dst, src4 + (size_t) kv_int_row(r) * NV4_ROWB + pc * 16, true);
+                    }
                 }
             }
         };
 
         const int rows0 = load_rows(e0 + warp * 16);
-        stage_warp(rows0, pools.k_q4, sm.s.kr[warp]);
+        stage_warp(rows0, pools.k_q4, pools.hk_q4, sm.s.kr[warp]);
         cp_async_commit();
-        stage_warp(rows0, pools.v_q4, sm.s.vr[warp]);
+        stage_warp(rows0, pools.v_q4, pools.hv_q4, sm.s.vr[warp]);
         cp_async_commit();
 
         uint32_t qf[HD / 16][2];
@@ -566,7 +586,7 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
             for (int j = 0; j < 4; ++j) sc[j] = (sq[0][j] + sq[1][j]) + (sq[2][j] + sq[3][j]);
 
             __syncwarp();
-            if (more) stage_warp(next_rows, pools.k_q4, sm.s.kr[warp]);
+            if (more) stage_warp(next_rows, pools.k_q4, pools.hk_q4, sm.s.kr[warp]);
             cp_async_commit();
 
             const bool v0 = __shfl_sync(0xffffffffu, cur_rows, gid) >= 0;
@@ -644,7 +664,7 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
                 }
             }
             __syncwarp();
-            if (more) stage_warp(next_rows, pools.v_q4, sm.s.vr[warp]);
+            if (more) stage_warp(next_rows, pools.v_q4, pools.hv_q4, sm.s.vr[warp]);
             cp_async_commit();
             cur_rows = next_rows;
         }

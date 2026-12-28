@@ -277,6 +277,10 @@ struct QsaState {
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
+    /// XPool (`--kv-xpool`, mode 1 only): prefix-resident layout. Blocks [0, n_slots) live only in the VRAM
+    /// pools at the identity slots (`page_table[block] == block`), blocks [host_block0, n_pages) only in
+    /// `host`, whose arrays then hold `pages - slots` blocks starting at block `host_block0`.
+    bool kv_xpool = false;
     basalt::kernels::KvDiskBacking* kv_disk = nullptr;   ///< non-owning; shared per SessionState when --kv-disk is active
     int kv_disk_layer = -1;
 };
@@ -303,6 +307,16 @@ uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t
 /// An explicit `ring_cells` to qsa_state_bytes/init instead takes precedence (-1 forces a fully resident state).
 void qsa_set_kv_resident(int64_t cells);
 int64_t qsa_kv_resident();
+/// XPool (`--kv-xpool`, experimental, default off): prefix-biased host KV under `--kv-resident`. Set before
+/// sizing and initializing the session (the memory plan sets it as the run's flags resolve).
+void qsa_set_kv_xpool(bool enabled);
+bool qsa_kv_xpool();
+/// Blocks of a streamed state the pinned host array holds: every one of `pages` when XPool is off
+/// (or `slots >= pages`), else `pages - slots`. Pure: the CPU tests check the sizing formula.
+int64_t kv_host_blocks(int64_t pages, int64_t slots, bool xpool);
+/// Host-array block index of logical block `block` (0-based from the array's start): `block - host_block0`
+/// under XPool (blocks below `host_block0` live only in VRAM), else `block`.
+int64_t kv_host_block_index(int64_t block, int64_t host_block0);
 /// Experimental test hook (`--qsa-top-k`): override the QSA selection budget in cells; 0 keeps the model's own
 /// (2048). Set before sizing and initializing the session (the selection width and every buffer follow it).
 void qsa_set_topk(int64_t cells);

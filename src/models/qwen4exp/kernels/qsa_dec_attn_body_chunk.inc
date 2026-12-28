@@ -154,10 +154,7 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     const int slot = kvh * a.n_chunks + chunk;
     if (t < CHUNK) {
         long long r = -1;
-        if (t < n_here) {
-            const long long page = (long long) pools.page_table[cell / a.page_size];
-            if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
-        }
+        if (t < n_here) r = kv_row_for_cell(pools, cell, kvh, a.page_size, a.n_kv_heads);
         sm.row[t] = r;
     }
     __syncthreads();
@@ -168,23 +165,46 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
         const unsigned char* vb = KV_MODE == 0 ? (const unsigned char*) pools.v_pool
                                : (KV_MODE == 6) ? (const unsigned char*) pools.v_q4
                                                                 : (const unsigned char*) pools.v_q;
+        const unsigned char* hkb = KV_MODE == 0 ? (const unsigned char*) pools.hk_pool
+                                    : (KV_MODE == 6) ? (const unsigned char*) pools.hk_q4
+                                                     : (const unsigned char*) pools.hk_q;
+        const unsigned char* hvb = KV_MODE == 0 ? (const unsigned char*) pools.hv_pool
+                                    : (KV_MODE == 6) ? (const unsigned char*) pools.hv_q4
+                                                     : (const unsigned char*) pools.hv_q;
         for (int i = t; i < CHUNK * PER; i += THREADS) {
             const int c = i / PER, j = i % PER;
-            const long long r = sm.row[c];
-            if (r < 0) {   // a masked or missing cell's values are zero, so the value loop needs no branch
+            const long long enc = sm.row[c];
+            if (enc < 0) {   // a masked or missing cell's values are zero, so the value loop needs no branch
                 *reinterpret_cast<uint4*>(&sm.v[c][j * 16]) = make_uint4(0, 0, 0, 0);
                 continue;
             }
-            cp_async16(&sm.k[c][j * 16], kb + r * ROW + j * 16);
-            cp_async16(&sm.v[c][j * 16], vb + r * ROW + j * 16);
+            // XPool: a row in the pinned host tail is a plain load; VRAM rows keep cp.async
+            const bool hr = kv_row_in_host(enc);
+            const long long r = kv_row_at(enc);
+            if (hr) {
+                *reinterpret_cast<uint4*>(&sm.k[c][j * 16]) = *reinterpret_cast<const uint4*>(hkb + r * ROW + j * 16);
+                *reinterpret_cast<uint4*>(&sm.v[c][j * 16]) = *reinterpret_cast<const uint4*>(hvb + r * ROW + j * 16);
+            } else {
+                cp_async16(&sm.k[c][j * 16], kb + r * ROW + j * 16);
+                cp_async16(&sm.v[c][j * 16], vb + r * ROW + j * 16);
+            }
         }
         if constexpr (KV_MODE == 1) {
             if (t < 2 * CHUNK) {
                 const int c = t & (CHUNK - 1);
-                const long long r = sm.row[c];
-                if (r >= 0) {
-                    if (t < CHUNK) cp_async8(&sm.ks[c][0], pools.k_scale + r * NSC);
-                    else cp_async8(&sm.vs[c][0], pools.v_scale + r * NSC);
+                const long long enc = sm.row[c];
+                if (enc >= 0) {
+                    const bool hr = kv_row_in_host(enc);
+                    const long long r = kv_row_at(enc);
+                    const uint16_t* ssc = hr ? (t < CHUNK ? pools.hk_scale : pools.hv_scale)
+                                             : (t < CHUNK ? pools.k_scale : pools.v_scale);
+                    if (t < CHUNK) {
+                        if (hr) *reinterpret_cast<uint2*>(&sm.ks[c][0]) = *reinterpret_cast<const uint2*>(ssc + r * NSC);
+                        else cp_async8(&sm.ks[c][0], ssc + r * NSC);
+                    } else {
+                        if (hr) *reinterpret_cast<uint2*>(&sm.vs[c][0]) = *reinterpret_cast<const uint2*>(ssc + r * NSC);
+                        else cp_async8(&sm.vs[c][0], ssc + r * NSC);
+                    }
                 } else if (t >= CHUNK) {
                     *reinterpret_cast<uint2*>(&sm.vs[c][0]) = make_uint2(0, 0);
                 }

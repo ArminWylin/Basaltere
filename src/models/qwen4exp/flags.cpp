@@ -152,6 +152,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::gpu_stages: o.gpu_stages = true; break;
     case Flag::mmap_experts: o.mmap_experts = true; break;
     case Flag::kv_disk: o.kv_disk = text; break;
+    case Flag::kv_xpool: o.kv_xpool = text == "on"; break;
     case Flag::expert_residency: o.expert_residency = text; break;
     case Flag::qsa_top_k:
         if (value.number > 2048) {

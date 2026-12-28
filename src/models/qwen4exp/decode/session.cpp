@@ -241,7 +241,10 @@ bool slot_state_remap(SessionState& s, std::string& err) {
     bool reset = false;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
-        if (st.kv_mode == 1) {
+        if (st.kv_mode == 1 && st.kv_xpool) {
+            basalt::kernels::kv_prefix_table(st.page_table, st.n_pages, st.n_slots, nullptr);
+            reset = true;
+        } else if (st.kv_mode == 1) {
             basalt::kernels::kv_stream_reset(st.map, nullptr);
             reset = true;
         } else if (st.kv_mode == 2) {

@@ -355,11 +355,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         ~KvWindowGuard() {
             basalt::core::qsa_set_kv_window_rows(0);
             basalt::core::qsa_set_topk(0);
+            basalt::core::qsa_set_kv_xpool(false);
         }
     } kv_window_guard;
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;
+    if (const auto code = cli::validate_kv_xpool(o, split_mode)) return *code;
     if (!o.kv_disk.empty()) o.conversation_cache_slots = 0;
+    basalt::core::qsa_set_kv_xpool(o.kv_xpool);
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     // a streamed context under the widened minimum still runs: the plan keeps the minimum, and the run says so once
     if (o.kv_resident > 0 && o.kv_resident < basalt::core::qsa_kv_resident_min())

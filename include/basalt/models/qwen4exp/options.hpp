@@ -165,6 +165,9 @@ struct Options : CommonOptions {
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
     /// --kv-disk DIR: back streamed INT8 K/V blocks on disk in this directory (empty = off).
     std::string kv_disk;
+    /// `--kv-xpool` (experimental): prefix-biased host KV under `--kv-resident N` (first N cells VRAM-only,
+    /// tail host-only with the biased host array). Default off: the legacy residency map over a full host copy.
+    bool kv_xpool = false;
     /// `--expert-residency` (experimental override): "device", "host" or "disk"; empty keeps the profile default.
     std::string expert_residency;
     /// `--qsa-top-k` (experimental test hook): the QSA selection budget in cells; 0 keeps the model's own (2048).

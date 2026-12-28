@@ -230,6 +230,10 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
         const basalt::kernels::QsaAttnPools pools = qsa_attn_pools(st);
         basalt::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn, stream);
     } else {
+    if (st.kv_xpool) {   // the gather kernels read the VRAM slots only; the dump path is a diagnostic
+        err = "qsa_layer: the residual dump is not supported with prefix-biased host KV (--kv-xpool)";
+        return false;
+    }
     if (st.kv_hybrid) {
         kv_gather_q8_step(st.k_q, st.k_q, st.k_scale, st.k_scale, st.page_table, b.ids, st.step, cap, s,
                           b.k_scratch, b.k_scratch, stream);

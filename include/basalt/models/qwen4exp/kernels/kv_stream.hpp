@@ -47,6 +47,9 @@ struct KvHostPools {
     uint8_t* k_q80 = nullptr;     ///< k8v5 mode (kv_k8v5.hpp): block_q8_0_kv K + block_q5_1_kv V
     uint8_t* v_q51 = nullptr;
     int64_t ring_blocks = 0;      ///< > 0 when host K/V arrays wrap as a circular ring (disk-backed INT8)
+    /// XPool (`--kv-xpool`): first logical block stored in the host arrays. 0 (default): block q is host block q;
+    /// > 0: blocks below it live only in VRAM slots (identity), and host block index = q - host_block0.
+    int64_t host_block0 = 0;
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr || k_q80 != nullptr; }
 };
 
@@ -100,6 +103,8 @@ inline int64_t kv_stream_window_blocks(const QsaShapes& s, int64_t rows) {
 
 /// Every block evicted: page table all -1, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
+/// XPool prefix page table: block b -> slot b for b < `slots`, -1 for b in [slots, `blocks`).
+void kv_prefix_table(int32_t* page_table, int64_t blocks, int64_t slots, void* stream);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
@@ -125,7 +130,7 @@ void kv_ring_save(const QsaAttnPools& slots, const KvHostPools& host, int fmt, i
 /// (identity-layout) pool: the prompt path's staging of one layer. Returns false on ring-backed host pools or a CUDA
 /// submission error (without calling `std::exit`). Not capturable (DMA).
 bool kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
-                        const QsaShapes& s, void* stream);
+                        const QsaShapes& s, void* stream, const QsaAttnPools* resident = nullptr);
 
 /// Copy blocks `[b0, b1)` from an identity-layout staging pool back to a linear host copy (`host.ring_blocks == 0`)
 /// via async bulk DMA D2H. Returns false on ring-backed host pools or a CUDA submission error (without calling

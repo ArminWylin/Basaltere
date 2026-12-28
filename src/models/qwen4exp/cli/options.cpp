@@ -247,6 +247,30 @@ std::optional<int> validate_kv_disk(const Options& o, bool split_mode) {
     return std::nullopt;
 }
 
+const char* kv_xpool_error(const Options& o, bool split_mode) {
+    if (!o.kv_xpool) return nullptr;
+    if (o.kv_resident <= 0)
+        return "--kv-xpool requires a positive --kv-resident value (it replaces the streamed KV's residency map)";
+    if (o.kv != "int8" && o.kv != "nvfp4" && o.kv != "fp16")
+        return "--kv-xpool supports --kv int8, nvfp4 or fp16";
+    if (!o.kv_disk.empty()) return "--kv-xpool cannot be used with --kv-disk";
+    if (split_mode || o.diag_gpu_same || o.gpus.mode != basalt::program::GpuMode::One || o.gpus.cards.size() > 1)
+        return "--kv-xpool runs on one card only (no --gpu-mode split/tensor/peer)";
+    if (o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0 || (o.serve && o.prompt_cache > 0) ||
+        o.prompt_cache_every > 0)
+        return "--kv-xpool does not support conversation or prompt cache snapshots "
+               "(--conversation-cache-mib / --conversation-cache-disk-mib / --prompt-cache 0 under --serve)";
+    return nullptr;
+}
+
+std::optional<int> validate_kv_xpool(const Options& o, bool split_mode) {
+    if (const char* reason = kv_xpool_error(o, split_mode)) {
+        basalt::log::error("basalt generate", "%s", reason);
+        return 2;
+    }
+    return std::nullopt;
+}
+
 std::optional<int> lookup_window(const CommonOptions& o) {
     if (o.suffix_draft <= 0 || o.spec < 2 || o.mtp_max_t != 0) return std::nullopt;
     return std::min(o.spec + 2, o.spec > basalt::kernels::kGlueMaxT ? basalt::kernels::kVerifySegMaxT

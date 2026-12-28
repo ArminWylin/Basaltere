@@ -104,9 +104,9 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
     const uint16_t d = FP4 ? fp4_group(x, t, byte) : q4_group(x, t, byte);
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
-    if (host.k_q4 != nullptr)
-        q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
-                 d, byte);
+    const long long hblk = pos / page_size - host.host_block0;
+    if (host.k_q4 != nullptr && hblk >= 0)
+        q4_store(is_v ? host.v_q4 : host.k_q4, (hblk * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
 }
 
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
@@ -125,8 +125,10 @@ __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
     const uint16_t d = FP4 ? fp4_group(x, th, byte) : q4_group(x, th, byte);
     const long long page = (long long) table[pos / page_size];
     const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+    const long long hblk = pos / page_size - host.host_block0;
+    const long long hrow = (hblk * kv_heads + h) * page_size + (pos % page_size);
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, th, d, byte);
-    if (host.k_q4 != nullptr) q4_store(is_v ? host.v_q4 : host.k_q4, row_id, b, th, d, byte);
+    if (host.k_q4 != nullptr && hblk >= 0) q4_store(is_v ? host.v_q4 : host.k_q4, hrow, b, th, d, byte);
     if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, d, byte);
 }
 
@@ -156,6 +158,8 @@ __global__ void kv_append_fp4_bf16_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
     const long long page = (long long) table[pos / page_size];
     const long long vram_row = (page * kv_heads + h) * page_size + (pos % page_size);
     const long long id_row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+    const long long hblk = pos / page_size - host.host_block0;
+    const long long hrow = (hblk * kv_heads + h) * page_size + (pos % page_size);
 
     uint8_t* const vram_pool = is_v ? v_q4 : k_q4;
     uint8_t* const host_pool = is_v ? host.v_q4 : host.k_q4;
@@ -166,7 +170,7 @@ __global__ void kv_append_fp4_bf16_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
         uint8_t byte;
         const uint16_t d = fp4_group(reg[b], lane, byte);
         if (page >= 0) q4_store(vram_pool, vram_row, b, lane, d, byte);
-        if (host_pool != nullptr) q4_store(host_pool, id_row, b, lane, d, byte);
+        if (host_pool != nullptr && hblk >= 0) q4_store(host_pool, hrow, b, lane, d, byte);
         if (stage_pool != nullptr) q4_store(stage_pool, id_row, b, lane, d, byte);
     }
 }

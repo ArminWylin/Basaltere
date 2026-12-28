@@ -107,7 +107,9 @@ bool Prefill::Run::Chunk::stage_history(int64_t l) {
     }
     const int fmt = core::qsa_kv_format(st);
     const int64_t n_blocks = (p0 + s.page_size - 1) / s.page_size;
-    if (!basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host, fmt, n_blocks, s, m.history_copy)) {
+    const basalt::kernels::QsaAttnPools res_pools = core::qsa_attn_pools(st);
+    if (!basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host, fmt, n_blocks, s, m.history_copy,
+                                             res_pools.page_table != nullptr ? &res_pools : nullptr)) {
         err = "prefill: queueing history copy";
         return false;
     }
@@ -200,9 +202,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                              disk_selected ? disk_blocks : 0))
                 return false;
         } else if (p0 > 0) {
+            const basalt::kernels::QsaAttnPools res_pools = core::qsa_attn_pools(st);
             if (!basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
                                                      core::qsa_kv_format(st),
-                                                     (p0 + s.page_size - 1) / s.page_size, s, m.cs)) {
+                                                     (p0 + s.page_size - 1) / s.page_size, s, m.cs,
+                                                     res_pools.page_table != nullptr ? &res_pools : nullptr)) {
                 err = "prefill: staging KV history";
                 return false;
             }

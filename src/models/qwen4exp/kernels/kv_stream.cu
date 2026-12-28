@@ -318,6 +318,20 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
     check("reset");
 }
 
+// XPool prefix page table: block b -> slot b for b < slots, -1 for the host-only tail [slots, blocks).
+__global__ void prefix_table_kernel(int32_t* table, long long blocks, long long slots) {
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < blocks;
+         i += (long long) gridDim.x * blockDim.x)
+        table[i] = i < slots ? (int32_t) i : -1;
+}
+
+void kv_prefix_table(int32_t* page_table, int64_t blocks, int64_t slots, void* stream) {
+    if (page_table == nullptr || blocks <= 0) return;
+    const unsigned gauge = (unsigned) ((blocks + 255) / 256);
+    prefix_table_kernel<<<gauge < 512 ? gauge : 512, 256, 0, (cudaStream_t) stream>>>(page_table, blocks, slots);
+    check("prefix table");
+}
+
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream) {
@@ -408,7 +422,7 @@ void kv_ring_save(const QsaAttnPools& slots, const KvHostPools& host, int fmt, i
 }
 
 bool kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
-                        const QsaShapes& s, void* stream) {
+                        const QsaShapes& s, void* stream, const QsaAttnPools* resident) {
     if (host.ring_blocks > 0) {
         basalt::log::error("basalt", "kv_stream: stage from host requires linear host pools (ring_blocks=%lld)",
                            (long long) host.ring_blocks);
@@ -416,6 +430,32 @@ bool kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     }
     if (n_blocks <= 0) return true;
     const Runs r = runs_of(stage, host, fmt, s);
+    if (host.host_block0 > 0) {
+        // XPool: blocks [0, host_block0) live only in the resident VRAM prefix (identity slots, D2D);
+        // blocks [host_block0, n_blocks) come from the host tail (host block index = b - host_block0).
+        if (resident == nullptr || resident->page_table == nullptr) {
+            basalt::log::error("basalt", "kv_stream: stage from host under kv-xpool needs the resident pools");
+            return false;
+        }
+        const Runs rr = runs_of(*resident, host, fmt, s);   // rr.dst: the resident VRAM pools
+        const int64_t head = std::min<int64_t>(n_blocks, host.host_block0);
+        for (int a = 0; a < r.n; ++a) {
+            cudaError_t e = cudaSuccess;
+            if (head > 0)
+                e = cudaMemcpyAsync(r.dst[a], rr.dst[a], (size_t) (head * r.len[a]), cudaMemcpyDefault,
+                                    (cudaStream_t) stream);
+            if (e == cudaSuccess && n_blocks > host.host_block0)
+                e = cudaMemcpyAsync(r.dst[a] + (size_t) host.host_block0 * r.len[a], r.src[a],
+                                    (size_t) ((n_blocks - host.host_block0) * r.len[a]), cudaMemcpyDefault,
+                                    (cudaStream_t) stream);
+            if (e != cudaSuccess) {
+                (void) cudaGetLastError();
+                basalt::log::error("basalt", "kv_stream: stage from host (xpool): %s", cudaGetErrorString(e));
+                return false;
+            }
+        }
+        return true;
+    }
     for (int a = 0; a < r.n; ++a) {
         const cudaError_t e = cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
                                               (cudaStream_t) stream);
@@ -436,8 +476,11 @@ bool kv_save_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt
         return false;
     }
     if (b1 <= b0) return true;
+    // XPool: blocks below host_block0 live only in VRAM (no host destination); host index = block - host_block0
+    const int64_t hb0 = std::max<int64_t>(b0, host.host_block0);
+    if (b1 <= hb0) return true;
     const Runs r = runs_of(stage, host, fmt, s);   // r.src: host copy, r.dst: staging pool
-    const cudaError_t e = copy_blocks_to_host(r, b0, b0, b1 - b0, (cudaStream_t) stream);
+    const cudaError_t e = copy_blocks_to_host(r, hb0 - host.host_block0, hb0, b1 - hb0, (cudaStream_t) stream);
     if (e != cudaSuccess) {
         (void) cudaGetLastError();
         basalt::log::error("basalt", "kv_stream: save to host: %s", cudaGetErrorString(e));
@@ -476,11 +519,13 @@ __global__ void mark_selected_history(const int32_t* __restrict__ ids, const int
 
 __device__ void copy_selected_history_stage(const Runs& planes, const ResidentRuns& res,
                                             const uint32_t* __restrict__ mask, int pages, int cells_per_page,
-                                            int kv_heads, int partial, int page, int lane) {
+                                            int kv_heads, int partial, int page, int lane, int host_block0 = 0) {
     if (page >= pages || !(mask[page >> 5] & (1u << (page & 31)))) return;
     const int sl = res.page_table != nullptr ? res.page_table[page] : -1;
     const bool from_res = sl >= 0;
-    const size_t src_idx = from_res ? (size_t) sl : (size_t) page;
+    // XPool: rows past the resident prefix are in the host tail, whose block index starts at host_block0
+    if (!from_res && page < host_block0) return;   // XPool prefix page: must come from the resident pools
+    const size_t src_idx = from_res ? (size_t) sl : (size_t) (page - host_block0);
     const bool is_partial = (page + 1 == pages && partial != 0);
     if (!is_partial && planes.n == 4 && planes.len[0] == 2048 && planes.len[1] == 2048 && planes.len[2] == 64 &&
         planes.len[3] == 64) {
@@ -573,19 +618,19 @@ __device__ void copy_selected_history_stage(const Runs& planes, const ResidentRu
 }
 
 __global__ void copy_selected_history(Runs planes, ResidentRuns res, const uint32_t* __restrict__ mask, int pages,
-                                      int cells_per_page, int kv_heads, int partial) {
+                                      int cells_per_page, int kv_heads, int partial, int host_block0) {
     const int lane = (int) (threadIdx.x & 31);
     const int page = (int) (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32);
-    copy_selected_history_stage(planes, res, mask, pages, cells_per_page, kv_heads, partial, page, lane);
+    copy_selected_history_stage(planes, res, mask, pages, cells_per_page, kv_heads, partial, page, lane, host_block0);
 }
 
 // The marked pages that a resident slot holds: copied device to device and unmarked, one warp a page.
 __global__ void take_resident_pages(Runs planes, ResidentRuns res, uint32_t* __restrict__ mask, int pages,
-                                    int cells_per_page, int kv_heads) {
+                                    int cells_per_page, int kv_heads, int host_block0) {
     const int lane = (int) (threadIdx.x & 31);
     const int page = (int) (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32);
     if (page >= pages || res.page_table[page] < 0) return;
-    copy_selected_history_stage(planes, res, mask, pages, cells_per_page, kv_heads, 0, page, lane);
+    copy_selected_history_stage(planes, res, mask, pages, cells_per_page, kv_heads, 0, page, lane, host_block0);
     __syncwarp();   // every lane has read the mask
     if (lane == 0) atomicAnd(mask + (page >> 5), ~(1u << (page & 31)));
 }
@@ -665,7 +710,8 @@ bool kv_stage_selected(const QsaAttnPools& stage, const KvHostPools& host, int f
         }
     }
     copy_selected_history<<<(unsigned) ((pages + 7) / 8), 256, 0, cs>>>(
-        planes, res, page_mask, pages, (int) s.page_size, (int) s.n_head_kv, (int) (past % s.page_size));
+        planes, res, page_mask, pages, (int) s.page_size, (int) s.n_head_kv, (int) (past % s.page_size),
+        (int) host.host_block0);
     if (const cudaError_t e = cudaPeekAtLastError(); e != cudaSuccess) {
         (void) cudaGetLastError();
         basalt::log::error("basalt", "kv_stream: staging selected history pages: %s", cudaGetErrorString(e));
@@ -1014,7 +1060,7 @@ bool kv_disk_select_blocks(const QsaAttnPools& stage, const QsaAttnPools& reside
         for (int a = 0; a < slots.n; ++a) res.src[a] = slots.dst[a];
         res.page_table = resident.page_table;
         take_resident_pages<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, cs>>>(planes, res, block_mask, (int) n_blocks,
-                                                                             (int) s.page_size, (int) s.n_head_kv);
+                                                                             (int) s.page_size, (int) s.n_head_kv, 0);
         e = cudaPeekAtLastError();
     }
     if (e == cudaSuccess) return true;
