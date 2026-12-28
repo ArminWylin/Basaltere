@@ -22,6 +22,14 @@ the graceful `POST /shutdown` endpoint and the verified upstream parser/tokenize
 [docs/ampere-sm86.md](docs/ampere-sm86.md). Ported fixes from Basalt-Ada PRs #74 (Oscar) and #82 (FloStyleHome),
 Basalt-Ampere PR #14 (palashj3) and Basalt-RTX40 PRs #33/#40/#44 (FahadAlAlawi, lededev) are credited there.
 
+## Ported fixes credited
+
+The v5.4 pass ports small fixes from [Basalt](https://github.com/jesdga95/basalt) and
+[Basalt-Ampere](https://github.com/dunkman/Basalt-Ampere), each keeping its upstream author: Jay Rodge
+(`71315698d`, `7a3e85348`, `1c11b9601`, `44f35f2d3`, `09ba19058`, `8f17a38f0`, `ba78c5dfd`, `8a972083a`),
+Lil' Sassy (`dd8829666`), Duncan (`da76a6703`), Marc Sterenseher (`ba78c5dfd`), leoncjgjk (`d0edd5e7d`),
+jemo19 (`16c67cbae`), Chiconey (`87fe6db86`), florian862-art (`06a21ed7b`), jhumbo (`32c94d56b`), gdrv (`95e713ec6`).
+
 ## Vendored and derived code
 
 | Project | Author | Licence | Where |

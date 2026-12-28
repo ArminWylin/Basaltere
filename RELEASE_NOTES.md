@@ -4,6 +4,25 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.11.0` through
 [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.11.0-ada.4`, main `771dd3bb1`), ported to
 **NVIDIA Ampere (`sm_86`, optional `sm_80` peer build)** and optimized for low-VRAM and constrained-RAM setups.
 
+## v5.4
+
+### Kernels & Qwen4
+
+* **`--qsa-top-k N` (experimental, off by default)** — overrides the QSA selection budget in cells for a run (values above 2048 are refused); the selection width and every buffer follow it. A test hook for measuring quality and speed at a smaller selection budget.
+* **`--expert-residency device|host|disk` (experimental, auto by default)** — explicit override of where the experts the VRAM cache does not hold live: `device` keeps expert compute on the GPU and streams misses from the pack (GPU-only floor, no CPU pool), `host` keeps the page-locked RAM copy, `disk` uses a file mapping the CPU pool reads. Refused beside the explicit placement flags.
+* **NVFP4 KV parity bound** — the parity test's error bound follows the rounded values.
+* **Prompt-layer copy-ahead** — a failed PLE expert copy-ahead is propagated instead of ignored; the file-tier warning is skipped in tensor mode.
+
+### Core & Server
+
+* **Config validation** — value-taking engine flags reject JSON booleans instead of stringifying them.
+* **Expert pool gate** — a failed pool setup releases the batch gate instead of leaving a second driver waiting on it; EXL3 scratch grows without value-initialising every slot.
+* **Disk restores** — a restore being staged is protected from RAM shedding started beside it.
+* **Idle RAM parking** — image mode leaves the queued snapshot route available instead of beginning a streamed write.
+* **Prompt text surrogates** — lone UTF-16 surrogates in prompt text are replaced one-for-one with U+FFFD on the text and ids paths, in `/apply-template`, and in the raw completion echo, so character spans stay aligned and responses stay valid JSON.
+* **Model log echo** — a model log file is followed once and echoed from any ready engine.
+* **Peer and model fixes** — failed peer residency and address uploads retry; the Inkling 2 doorbell thread stays on the peer device; a Mistral 5 window's output projection starts at the gate norm's wait.
+
 ## v5.3
 
 ### Kernels & Qwen4
