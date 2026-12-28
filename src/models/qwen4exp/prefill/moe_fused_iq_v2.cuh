@@ -36,18 +36,22 @@ template <int WT, bool GU> struct V2 {
     static constexpr bool SPLIT_SB = (WT == T_IQ4_XS || WT == T_Q4_K);
     static constexpr bool HALF_CHUNK = (WT == T_Q8_0);
     static constexpr bool HAS_MIN = (WT == T_Q4_K);
+    // down rows of the i-quant 256-value formats: one whole block (110/98/66/74/82 bytes) per unit, two chunks a block
+    static constexpr bool FULL_SB = !GU && !SPLIT_SB && !HALF_CHUNK &&
+                                    (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S);
     static constexpr int HDR_BYTES = WT == T_Q4_K ? 16 : WT == T_IQ4_XS ? 8 : 0;
     // max raw bytes per row transferred in one unit
     static constexpr int RB = SPLIT_SB ? (HDR_BYTES + 64)
                             : HALF_CHUNK ? 68
+                            : FULL_SB ? block_bytes(WT)
                             : (GU ? block_bytes(WT) : (WT == T_Q2_0 ? 2 : 4) * 18);
-    static constexpr int CPR = (SPLIT_SB || HALF_CHUNK) ? 1 : (GU ? 2 : 1);   // chunks per unit (HALF_CHUNK uses 2 units/chunk)
+    static constexpr int CPR = (SPLIT_SB || HALF_CHUNK) ? 1 : (GU || FULL_SB ? 2 : 1);   // chunks per unit (HALF_CHUNK uses 2 units/chunk)
     // the raw copies' granularity: 16 bytes, or 4 where a unit and its offset within 16 would not fit a slot
     static constexpr int CG = RB + 14 <= 112 ? 16 : 4;
     // bytes per row of a raw buffer: >= RB + CG - 2 (the blobs are 2-byte aligned), a multiple of 16
     static constexpr int SLOT = WT == T_Q4_K ? 96 : (RB + CG - 2 <= 80 ? 80 : 112);
     static constexpr int NP = SLOT / CG;
-    static constexpr bool P16 = GU && per16(WT);            // a scale per 16 values: two m16n8k16 per sub-block
+    static constexpr bool P16 = per16(WT);                  // a scale per 16 values (IQ2_XS/IQ2_S, gate/up or down): two m16n8k16 per sub-block
     static constexpr int ACT_BYTES = V2_NR * V2_CSTR + (HAS_MIN ? 8 : 4) * V2_NR * 4;
     static constexpr int ACT_CP = HAS_MIN ? 16 : 12;        // 8x cp16 codes + 4x cp4 d_x (+ 4x cp4 s_x for Q4_K)
     static constexpr int OFF_RAW = 2 * ACT_BYTES;
@@ -57,7 +61,8 @@ template <int WT, bool GU> struct V2 {
     static constexpr int HDR_SMEM = V2_WR * HDR_BYTES;
     static constexpr int OFF_GRID = OFF_HDR + HDR_SMEM;
     // the codebook in shared memory when it fits, else read from global memory
-    static constexpr int GSM = GU && grid_bytes(WT) > 0 && OFF_GRID + grid_bytes(WT) + 16 <= V2_SMEM_MAX ? grid_bytes(WT) : 0;
+    // the codebook in shared memory when it fits (gate/up and the i-quant down rows both decode through it)
+    static constexpr int GSM = grid_bytes(WT) > 0 && OFF_GRID + grid_bytes(WT) + 16 <= V2_SMEM_MAX ? grid_bytes(WT) : 0;
     static constexpr int OFF_MISC = OFF_GRID + GSM;
     static constexpr int SMEM = OFF_MISC + 16;
     static_assert(SLOT >= RB + CG - 2 && SLOT % 16 == 0 && SMEM <= V2_SMEM_MAX, "v2 layout");
@@ -79,7 +84,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2;
     const uint32_t t = lane & 3;
     [[maybe_unused]] const uint32_t* sgrid = nullptr;
-    if constexpr (GU && grid_bytes(WT) > 0) {
+    if constexpr (grid_bytes(WT) > 0) {
         const uint32_t* gs = (const uint32_t*) grid_src<WT>();
         if constexpr (C::GSM > 0) {
             for (int i = tid; i < C::GSM / 4; i += V2_THREADS) ((uint32_t*) (smem + C::OFF_GRID))[i] = gs[i];
@@ -222,10 +227,11 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                 for (int hh = 0; hh < 2; ++hh) {
                     uint32_t lo, hi;
                     float d0, d1;
-                    const int ib = (GU || C::SPLIT_SB) ? 4 * (c & 1) + j : j;
+                    const int ib = (GU || C::SPLIT_SB || C::FULL_SB) ? 4 * (c & 1) + j : j;
                     const uint32_t qro = C::SPLIT_SB && ((c & 1) == 0) ? pr[i][hh] + C::HDR_BYTES : pr[i][hh];
                     v2_dec<WT>(smem, qro, C::SPLIT_SB ? hro[i][hh] : pr[i][hh], ib, t, sgrid, kv,
-                               (GU && !C::HAS_MIN && !C::HALF_CHUNK) ? dd[i][hh] : 0.0f, lo, hi, d0, d1);
+                               (GU ? (C::HAS_MIN || C::HALF_CHUNK ? false : true) : (C::SPLIT_SB || C::FULL_SB))
+                                   ? dd[i][hh] : 0.0f, lo, hi, d0, d1);
                     a[i][hh] = lo;
                     a[i][2 + hh] = hi;
                     dw[i][hh] = d0;
@@ -356,10 +362,10 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                                         ((lo4[i][hh] + uoff) & (C::CG - 1u));
                             if constexpr (C::SPLIT_SB) {
                                 hro[i][hh] = (c & 1) ? (C::OFF_HDR + ridx * C::HDR_BYTES) : pr[i][hh];
-                                if constexpr (GU && !C::HAS_MIN) {
+                                if constexpr (!C::HAS_MIN) {   // gate/up and down (IQ4_XS) both scale by the super-block's d
                                     if ((c & 1) == 0) dd[i][hh] = half_at(lds16(smem, pr[i][hh])) * v2_dsf(WT);
                                 }
-                            } else if constexpr (GU) {
+                            } else if constexpr (GU || C::FULL_SB) {
                                 dd[i][hh] = half_at(lds16(smem, pr[i][hh])) * v2_dsf(WT);
                             }
                         }

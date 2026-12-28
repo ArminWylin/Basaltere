@@ -26,6 +26,7 @@ inline grammar::ToolForm qwen_tool_form() {
     f.param_open = "<parameter=";
     f.param_mid_text = f.param_mid_value = ">\n";
     f.param_close = "\n</parameter>\n";
+    f.param_close_empty = "</parameter>\n";   // an empty value: <parameter=P>\n</parameter> (the parser strips no newline then)
     f.text_end = "</parameter>";
     // a call starts at its opening and function tag, as the model writes one: a <tool_call> that prose quotes
     // leaves the text free
