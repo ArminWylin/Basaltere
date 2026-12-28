@@ -124,6 +124,7 @@ void dump_qwen4exp(const basalt::models::qwen4exp::Options& o) {
     put("qwen4exp.cvec_first", o.cvec_first); put("qwen4exp.cvec_last", o.cvec_last); put("qwen4exp.cvec_mode", o.cvec_mode);
     put("qwen4exp.cvec_single", o.cvec_single); put("qwen4exp.prompt_cache_every", o.prompt_cache_every);
     put("qwen4exp.qsa_top_k", o.qsa_top_k);
+    put("qwen4exp.expert_residency", o.expert_residency);
 }
 #endif
 

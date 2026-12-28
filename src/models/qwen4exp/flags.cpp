@@ -152,6 +152,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::gpu_stages: o.gpu_stages = true; break;
     case Flag::mmap_experts: o.mmap_experts = true; break;
     case Flag::kv_disk: o.kv_disk = text; break;
+    case Flag::expert_residency: o.expert_residency = text; break;
     case Flag::qsa_top_k:
         if (value.number > 2048) {
             basalt::log::error("basalt generate", "--qsa-top-k takes at most 2048 (the model's own selection budget)");
