@@ -364,6 +364,7 @@ class OutputParser(CodeTracker):
         self._param_has_end = False
         self._param_wait_tags = False
         self._param_tail = ""
+        self._elem_state = [0, False]
 
     @property
     def buf(self) -> str:
@@ -438,12 +439,14 @@ class OutputParser(CodeTracker):
                         self.ss, self.sval_started = "str", False
                         self._param_has_end = False
                         self._param_wait_tags = False
+                        self._elem_state = [0, False]
                         self._scan_tail = after_hdr
                     else:
                         self.ss = "raw"
                         self._scan_tail = None
                         self._param_has_end = PARAM_END in after_hdr
                         self._param_wait_tags = False
+                        self._elem_state = [0, False]
                         self._param_tail = after_hdr[-(len(PARAM_END) - 1):]
                 elif stripped.startswith("</function>"):
                     args("}")
@@ -488,7 +491,7 @@ class OutputParser(CodeTracker):
                     self.svstart = self.sp
                 end, wait_tags = (_param_end_info(buf[self.svstart:], final=final, name=self.spname,
                                                   close=self.call_close, opener=self.call_open,
-                                                  scan=None if final else self.pscan)
+                                                  scan=None if final else self.pscan, elem_state=self._elem_state)
                                   if PARAM_END in rest else (-1, False))
                 end = end - (self.sp - self.svstart) if end >= 0 else end
                 if end >= 0:
@@ -787,31 +790,30 @@ class OutputParser(CodeTracker):
                 i = self._call_end(final) if self._call_has_end and (final or self._call_check) else -1
                 if i < 0 and not final:
                     self._call_check = False
-                if self.stream_tools:
-                    if i >= 0:
-                        # scan only the call, closed: its </tool_call> tells a quoted close inside a value
-                        whole = self.buf
-                        self._buf = whole[:i + len(self.call_close)]
-                        self._scan_tail = None
-                        self._param_has_end = True
-                        self._param_wait_tags = False
-                        out += self._scan(final=True)
-                        out += self._close_scan()
-                        self._buf = whole
-                    else:
-                        out += self._scan(final=final)
                 if i < 0:
+                    if self.stream_tools:
+                        out += self._scan(final=final)
                     return out
-                body = self.buf[:i]
-                self._buf = self._buf[i + len(self.call_close):]
+                whole = self.buf
+                body = whole[:i]
                 name = body.strip()[len("<function="):].split(">", 1)[0]
                 try:
                     call = parse_tool_call(body, self.schemas.get(name), self.call_close, self.call_open)
                 except ValueError:
+                    self._buf = whole[i + len(self.call_close):]
                     out.append(Event("reasoning" if self.think_open else "content", self.call_open + body + self.call_close))
                     self._reset_scan()
                     self.state, self.lead = "content", True
                     continue
+                if self.stream_tools:
+                    # scan only the call, closed: its </tool_call> tells a quoted close inside a value
+                    self._buf = whole[:i + len(self.call_close)]
+                    self._scan_tail = None
+                    self._param_has_end = True
+                    self._param_wait_tags = False
+                    out += self._scan(final=True)
+                    out += self._close_scan()
+                self._buf = whole[i + len(self.call_close):]
                 if self.scall is not None:
                     call.id = self.scall.id
                 out.append(Event("tool_call", call=call))
@@ -829,9 +831,9 @@ class OutputParser(CodeTracker):
                     call = parse_tool_call(self.buf, self.schemas.get(self.scall.name), self.call_close,
                                            self.call_open)
                     call.id = self.scall.id
+                    out.append(Event("tool_call", call=call))
                 except ValueError:
-                    call = self.scall
-                out.append(Event("tool_call", call=call))
+                    pass
             self.buf = ""
             self._reset_scan()
             return out

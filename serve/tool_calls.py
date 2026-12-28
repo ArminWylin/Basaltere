@@ -36,6 +36,12 @@ _PARAM_GAP = " \t\r\n\v\f"
 FUNC_END = "</function>"
 PARAM_START = "<parameter="
 FUNC_START = "<function="
+# A tag that starts like a parameter's and goes on neither with its `=` nor as a longer name (`<parameters>`): the next parameter
+# misspelled (`<parameter path>`, `<parameter/path>`, `<parameter"path>`, `<parameter =path>`), or XML text in a value.
+_PARAM_LIKE = re.compile(r"<parameter(?![\w=\-]|[^\x00-\x7f])([^<>]*)(>?)")
+_ATTRIBUTE = re.compile(r"""\s+[A-Za-z_:][\w:.\-]*\s*=\s*["']""")
+# what a value opens and closes of such elements; quoted attribute values keep `/` and `>` as text
+_ELEMENT = re.compile(r"""</parameter>|<parameter(?=[ \t\r\n\v\f>])(?:[^<>'"]|"[^"]*"|'[^']*')*(>?)""")
 _QUOTED_OPEN = re.compile(r"<function=[^<>\s]+>\s*(?:<parameter=|</function>)")
 _DQUOTE = re.compile(r'(?<!\\)(?:\\\\)*"')        # a double quote behind an even run of backslashes
 _QUOTE_OPENERS = (" ", "\t", "(", "[", "{", ":")      # a quote right after one of these opens a quotation
@@ -73,14 +79,36 @@ def _closes_again(rest: str, final: bool, close: str = CALL_END, opener: str = C
     return False if final or opens >= 0 else None
 
 
+def _closes_element(text: str, at: int) -> bool:
+    """Whether the `</parameter>` at `at` closes an element the value itself opened (`<parameter name="a">1</parameter>`), so
+    that it is XML text. The tool grammar goes by the same rule (schema_free_text.cpp)."""
+    is_open = False
+    for m in _ELEMENT.finditer(text, 0, at):
+        is_open = m[0] != PARAM_END and bool(m[1]) and not m[0].endswith("/>")
+    return is_open
+
+
+def _misspelled_param(after: str) -> bool | None:
+    """Whether `after`, the text behind a `</parameter>` that closes no element of the value, is the next parameter with its
+    tag misspelled. An element with an attribute, or with nothing in its tag, stays text. None: the tag is still arriving."""
+    m = _PARAM_LIKE.match(after)
+    if not m or _ATTRIBUTE.match(m[1]):
+        return False
+    if not m[2]:
+        return None if m.end() == len(after) else False
+    return bool(m[1].strip(_PARAM_GAP + "/"))
+
+
 def _param_end_info(text: str, final: bool = False, name: str | None = None, close: str = CALL_END,
-                    opener: str = CALL_START, scan: list | None = None) -> tuple[int, bool]:
+                    opener: str = CALL_START, scan: list | None = None,
+                    elem_state: list | None = None) -> tuple[int, bool]:
     """Like param_end, also returning whether a -2 result can only resolve on a future tag (<tool_call>,
     </tool_call>, or </parameter>; `opener` and `close` as the text spells the call's tags) or final=True.
     `scan`: [start, fallback], kept by a caller whose `text` only grows: no later text changes what the tags before
     `start` mean, so they are not read again. Not for a `final` call."""
     start, fallback = scan or (0, -1)
     at = text.find(PARAM_END, start)
+    elem_pos, elem_open = (elem_state[0], elem_state[1]) if elem_state is not None else (0, False)
     while at >= 0:
         after = text[at + len(PARAM_END):].lstrip(_PARAM_GAP)
         candidate = -1
@@ -112,6 +140,18 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
                     candidate = -2 if not final and (not tail or close.startswith(tail) or CALL_END.startswith(tail)) else at
         elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after):
             candidate = at if final else -2
+        elif after.startswith("<parameter"):
+            if elem_pos > at:
+                elem_pos, elem_open = 0, False
+            for m in _ELEMENT.finditer(text, elem_pos, at):
+                elem_open = m[0] != PARAM_END and bool(m[1]) and not m[0].endswith("/>")
+            elem_pos = at
+            if elem_state is not None:
+                elem_state[0], elem_state[1] = elem_pos, elem_open
+            if not elem_open:
+                # the value ends at a misspelled tag, and parse_tool_call refuses the call
+                bad = _misspelled_param(after)
+                candidate = at if bad else -2 if bad is None and not final else -1
         if candidate != -1:
             if len(_QUOTED_OPEN.findall(text, 0, at)) <= text.count(FUNC_END, 0, at):
                 return candidate, wait_tags
@@ -454,7 +494,8 @@ def _tool_properties(tool: dict | None) -> dict:
 def parse_tool_call(body: str, schema: dict | None = None, close: str = CALL_END, opener: str = CALL_START) -> ToolCall:
     """`<function=NAME>...</function>` -> ToolCall. Values are JSON-decoded when the schema says non-string
     (without a schema: when they parse as JSON objects, arrays, numbers or booleans). `opener` and `close`: the call's
-    tags as the text spells them."""
+    tags as the text spells them. A parameter whose tag is misspelled (`<parameter path>`), the first one too, is a
+    ValueError: its value would be lost."""
     body = body.strip()
     if not body.startswith("<function=") or ">" not in body:
         raise ValueError("malformed tool call: " + body[:80])
@@ -462,7 +503,13 @@ def parse_tool_call(body: str, schema: dict | None = None, close: str = CALL_END
     rest = body[body.index(">") + 1:]
     props = _tool_properties(schema)
     args = {}
+
+    def refuse_misspelled(between: str):
+        # no value's text stands between the parameters
+        if m := _PARAM_LIKE.search(between.partition(FUNC_END)[0]):
+            raise ValueError("malformed tool call: " + m[0][:80])
     while "<parameter=" in rest:
+        refuse_misspelled(rest[:rest.index("<parameter=")])
         rest = rest[rest.index("<parameter=") + len("<parameter="):]
         pname = rest[:rest.index(">")]
         rest = rest[rest.index(">") + 1:]
@@ -481,6 +528,7 @@ def parse_tool_call(body: str, schema: dict | None = None, close: str = CALL_END
         if value.endswith("\n"):
             value = value[:-1]
         args[pname] = _decode_param(value, props.get(pname))
+    refuse_misspelled(rest)
     return ToolCall(name=name, arguments=args)
 
 
