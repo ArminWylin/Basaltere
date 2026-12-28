@@ -15,6 +15,7 @@
 #include <cmath>
 #include <chrono>
 #include <new>
+#include <mutex>
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
 
@@ -30,6 +31,14 @@ namespace {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
+
+// Releases the pool's batch gate unless ownership was handed to finish_split_multi_native (ports jesdga95/basalt
+// 1c11b9601: a setup failure must not leave the other driver waiting on the gate).
+struct NativeBatchGate {
+    std::binary_semaphore& sem;
+    void lock() { sem.acquire(); }
+    void unlock() { sem.release(); }
+};
 }  // namespace
 
 std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
@@ -670,9 +679,9 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     }
     if (any_exl3) {
         if ((int) exl3_buf_.size() < nb) {
-            const size_t prev = exl3_buf_.size();
-            exl3_buf_.resize((size_t) nb);
-            for (size_t i = prev; i < (size_t) nb; ++i) exl3_buf_[i].reset(new Exl3PoolBuf);
+            exl3_buf_.reserve((size_t) nb);
+            while (exl3_buf_.size() < (size_t) nb)
+                exl3_buf_.emplace_back(std::make_unique_for_overwrite<Exl3PoolBuf>());
         }
         for (int e = 0; e < nb; ++e) {
             const int nt = (std::min)(jobs[e].nt, MAXT);
@@ -716,20 +725,20 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     // One driver at a time (a pool shared by the split's two tiers): the gate is ours until finish. A layer that runs
     // whole in start ends the batch there, and with it the hold. pend_tasks_ is only written under the gate so a
     // waiting driver never clears an active batch's count before acquiring.
-    batch_gate_.acquire();
+    NativeBatchGate gate{batch_gate_};
+    std::unique_lock hold(gate);
     pend_tasks_ = 0;
-    batch_held_.store(true, std::memory_order_release);
     if (n > kMaxSplitMulti) {
         // the whole layer runs here (no start/finish split), so this is where the host drains its share
         core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
         run_split_multi_native_locked(f, jobs, n);
-        batch_held_.store(false, std::memory_order_release);
-        batch_gate_.release();
+        hold.unlock();
         return false;
     }
     pend_t0_ = std::chrono::steady_clock::now();
     int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
     idle_stop();
+    batch_held_.store(true, std::memory_order_release);
     if (!f.sparse_down && n_groups_ > 0) {
         // each group's share of the rows in its own list, the same parts per expert in each
         const int G = n_groups_;
@@ -754,6 +763,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         pend_epoch_ = ep;
         pend_tasks_ = tasks;
         pend_n_ = n;
+        hold.release();   // finish_split_multi_native gives the published batch's gate back
         return true;
     }
     mode_.store(8, std::memory_order_relaxed);
@@ -761,6 +771,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     pend_epoch_ = begin_batch(tasks);
     pend_tasks_ = tasks;
     pend_n_ = n;
+    hold.release();
     return true;
 }
 
