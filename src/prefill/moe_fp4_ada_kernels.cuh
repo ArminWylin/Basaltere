@@ -45,6 +45,12 @@ inline bool ada_imma_two_gu() {
     return v;
 }
 
+// tile row -> weight row in the NVFP4 blob (a SwiGLU tile holds 64 gate rows then 64 up rows of the pair)
+template <bool SWIGLU>
+__device__ __forceinline__ int ada_b_row(int rb, int sr, int half) {
+    return SWIGLU ? (sr < 64 ? rb * 64 + sr : half + rb * 64 + (sr - 64)) : rb * kAdaBR + sr;
+}
+
 // ============================================================================
 // Ada Native IMMA.16864.S4.U4 G=64 Prefill (0x4B400000 seed, zero I2F, zero unpack)
 // Supports 1-term (524 TOPS) and 2-term residual s4 (reusing W_q/W_sz/bf & iacc in-place)
@@ -657,7 +663,7 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_w4a8_gemm_kernel(const Ada
     if (first >= cnt) return;
     const int ntiles = first + kTileTokens < cnt ? 2 : 1;
     const int nkt = a.w_cols >> 6;
-    const size_t row_bytes = (size_t) nkt * kAdaBBlockBytes;
+    const size_t row_bytes = (size_t) nkt * kAdaBlockBytes;
     const uint8_t* blob = a.blob[j];
     const uint8_t* w_src = blob + a.w_off;
     const int brow0 = a.bounds[j] + first;

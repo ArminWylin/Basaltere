@@ -891,7 +891,7 @@ static bool ada_ababess_experts(const Group& g, int i0, int n, void* stream, boo
     if (use_imma && kN == 2048 && kFF == 512) {
         const int32_t* bh = g.bounds_host + i0;
         const int64_t r0 = bh[0], nr = bh[n] - r0;
-        if (nr <= 0) return;
+        if (nr <= 0) return true;
         int64_t maxr = 0;
         for (int i = 0; i < n; ++i) maxr = std::max<int64_t>(maxr, bh[i + 1] - bh[i]);
         const cudaStream_t s = (cudaStream_t) stream;
@@ -940,7 +940,7 @@ static bool ada_ababess_experts(const Group& g, int i0, int n, void* stream, boo
     if ((ada_use_w4a8() || use_lm31) && kN == 2048 && kFF == 512) {
         const int32_t* bh = g.bounds_host + i0;
         const int64_t r0 = bh[0], nr = bh[n] - r0;
-        if (nr <= 0) return;
+        if (nr <= 0) return true;
         int64_t maxr = 0;
         for (int i = 0; i < n; ++i) maxr = std::max<int64_t>(maxr, bh[i + 1] - bh[i]);
         const cudaStream_t s = (cudaStream_t) stream;
@@ -1095,6 +1095,7 @@ static void run_batch_fp8(const Batch& b, cudaStream_t s) {
     dn.half = b.n_embd / 2;
     ada8::launch<false>(dn, tiles * (b.n_embd / ada8::kN), s);
 }
+#endif
 #if BASALT_CUDA_CC < 89
 // The flat batch on the Adabess 48/49 and env-gated W4A8 paths: the same GEMMs as run_experts, one launch per product.
 static void run_batch_adabess(const Batch& b, cudaStream_t s) {
