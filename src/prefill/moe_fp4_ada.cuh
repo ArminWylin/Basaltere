@@ -1041,12 +1041,13 @@ bool tma_fits(int n_embd, int ff) { return ada8::width_ok(n_embd) && ada8::width
 bool tma_fits(int, int) { return false; }
 #endif
 bool batch_supported(int n_embd, int ff) { return tma_fits(n_embd, ff); }
-void quantize_batch_tokens(const float* x32, const uint16_t* x16, int64_t tokens, int cols, int ff, void* a4, float* gs, void* stream) {
+void quantize_batch_tokens(const float* x32, const uint16_t* x16, int64_t tokens, int cols, int ff, void* a4, float* gs, void* stream,
+                           int fmt) {
     if (tokens <= 0) return;
 #if BASALT_CUDA_CC >= 89
-    if (!tma_fits(cols, ff)) {
-        if (x32) quantize_tokens(x32, tokens, cols, cols, a4, gs, stream);
-        else quantize_tokens_f16(x16, tokens, cols, cols, a4, gs, stream);
+    if (!tma_fits(cols, ff) || fmt != 40) {
+        if (x32) quantize_tokens(x32, tokens, cols, cols, a4, gs, stream, false, fmt);
+        else quantize_tokens_f16(x16, tokens, cols, cols, a4, gs, stream, fmt);
     } else if (x32) {
         ada8::quantize_rows<ada8::In::F32>(x32, nullptr, 0, tokens, cols, static_cast<uint8_t*>(a4), gs, (cudaStream_t) stream);
     } else {
@@ -1054,8 +1055,8 @@ void quantize_batch_tokens(const float* x32, const uint16_t* x16, int64_t tokens
     }
 #else
     (void) ff;
-    if (x32) quantize_tokens(x32, tokens, cols, cols, a4, gs, stream);
-    else quantize_tokens_f16(x16, tokens, cols, cols, a4, gs, stream);
+    if (x32) quantize_tokens(x32, tokens, cols, cols, a4, gs, stream, false, fmt);
+    else quantize_tokens_f16(x16, tokens, cols, cols, a4, gs, stream, fmt);
 #endif
 }
 #if BASALT_CUDA_CC >= 89

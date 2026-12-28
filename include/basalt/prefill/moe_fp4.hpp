@@ -169,7 +169,8 @@ bool tma_fits(int n_embd, int ff);
 bool batch_supported(int n_embd, int ff);
 /// The token planes of run_batch, from FP32 rows x32 or, null, the FP16 rows x16: quantize_tokens' where the batch
 /// reads those, E4M3 rows with one scale a token where it runs on the FP8 tensor cores (sm_89, tma_fits).
-void quantize_batch_tokens(const float* x32, const uint16_t* x16, int64_t tokens, int cols, int ff, void* a4, float* gs, void* stream);
+void quantize_batch_tokens(const float* x32, const uint16_t* x16, int64_t tokens, int cols, int ff, void* a4, float* gs, void* stream,
+                           int fmt = 40);
 /// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.
 void run_batch(const Batch& b, void* stream);
 /// TP=2: one layer's batches with the down product's FP4 rows scaled by the full row's amax (both ranks' ff halves),

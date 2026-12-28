@@ -47,7 +47,7 @@ size_t token_bytes(int64_t tokens, int64_t cols) { return (size_t) tokens * (siz
 bool batch_supported(int, int) { return true; }
 size_t batch_h_bytes(int64_t rows, int ff, int experts) { return a4_bytes(rows, ff, experts); }
 size_t map_bytes(int64_t, int) { return 0; }
-void quantize_batch_tokens(const float* x32, const uint16_t* x16, int64_t tokens, int cols, int, void* a4, float* gs, void* stream) {
+void quantize_batch_tokens(const float* x32, const uint16_t* x16, int64_t tokens, int cols, int, void* a4, float* gs, void* stream, int) {
     if (x32) quantize_tokens(x32, tokens, cols, cols, a4, gs, stream);
     else quantize_tokens_f16(x16, tokens, cols, cols, a4, gs, stream);
 }
