@@ -125,6 +125,104 @@ class LiteralParameterClosers(unittest.TestCase):
                     self.assertFalse([e for e in events if e.kind == "content" and e.text.strip()])
 
 
+class MisspelledParameterTags(unittest.TestCase):
+    SCHEMA = {"name": "get_file_contents", "parameters": {"type": "object", "properties": {
+        "owner": {"type": "string"}, "repo": {"type": "string"}, "path": {"type": "string"},
+        "start_line": {"type": "number"}}, "required": ["owner", "repo"]}}
+
+    @staticmethod
+    def body(tag, first="<parameter=owner>\nexample-org\n</parameter>\n"):
+        return (f"<function=get_file_contents>\n{first}{tag}\ndocs/README.md\n</parameter>\n"
+                "<parameter=repo>\nexample-repo\n</parameter>\n</function>")
+
+    def test_the_call_is_refused(self):
+        # the tag and its value went into the parameter before it, and the call looked whole (#135)
+        for tag in ("<parameter path>", "<parameter/path>", '<parameter"path>', "<parameter 'path'>", "<parameter  path >",
+                    "<parameter =path>", "<parameter\npath>", "<parameter name>", "<parameter:path>",
+                    "<parameter " + "p" * 250 + ">"):
+            for first in ("", "<parameter=owner>\nexample-org\n</parameter>\n", "<parameter=owner>\nexample-org</parameter>",
+                          "<parameter=start_line>\n3\n</parameter>\n"):
+                with self.subTest(tag=tag, first=first), self.assertRaisesRegex(ValueError, "malformed tool call"):
+                    parse_tool_call(self.body(tag, first), self.SCHEMA)
+
+    def test_a_lone_or_last_one_is_refused(self):
+        for before in ("", "<parameter=owner>\nexample-org\n</parameter>\n"):
+            for tag in ("<parameter path>", "<parameter =path>", '<parameter name="path">'):
+                if before and "name=" in tag:
+                    continue                                # behind a value it is text of that value
+                with self.subTest(before=before, tag=tag), self.assertRaisesRegex(ValueError, "malformed tool call"):
+                    parse_tool_call(f"<function=get_file_contents>\n{before}{tag}\nx\n</parameter>\n</function>", self.SCHEMA)
+
+    def test_behind_xml_text_too(self):
+        value = '<parameter name="a">1</parameter>\n<parameter b>2</parameter>'     # both closes are the text's own
+        body = f"<function=get_file_contents>\n<parameter=owner>\n{value}\n</parameter>\n"
+        self.assertEqual(parse_tool_call(body + "</function>", self.SCHEMA).arguments, {"owner": value})
+        with self.assertRaisesRegex(ValueError, "malformed tool call"):
+            parse_tool_call(body + "<parameter path>\nx\n</parameter>\n</function>", self.SCHEMA)
+
+    def test_the_output_has_no_call(self):
+        for tag, first in (("<parameter path>", "<parameter=owner>\nexample-org\n</parameter>\n"), ("<parameter path>", ""),
+                           ("<parameter =path>", "<parameter=owner>\nexample-org\n</parameter>\n")):
+            self.no_call("<tool_call>\n" + self.body(tag, first) + "\n</tool_call>")
+
+    def no_call(self, text):
+        for step in (1, 7, len(text)):
+            with self.subTest(text=text, step=step):
+                p = OutputParser(thinking=False, tools=[self.SCHEMA])
+                events = [e for i in range(0, len(text), step) for e in p.feed(text[i:i + step])] + p.finish()
+                self.assertFalse([e for e in events if e.kind == "tool_call"])
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), text)
+
+    def test_xml_text_stays_in_the_value(self):
+        for value in ('<parameter name="a">1</parameter>\n<parameter name="b">2</parameter>', "a</parameter>\n<parameter/>",
+                      "a</parameter>\n<parameter>b", "a</parameter>\n<parameters x>", "a <parameter path> b",
+                      '1</parameter>\n<parameter style="b">2', '<parameter>1</parameter>\n<parameter b>2</parameter>',
+                      '<parameter name="a/>b">1</parameter>\n<parameter name="c">2</parameter>',
+                      "<parameter name='a>b'>1</parameter>\n<parameter name='c'>2</parameter>"):
+            body = f"<function=get_file_contents>\n<parameter=owner>\n{value}\n</parameter>\n</function>"
+            text = "<tool_call>\n" + body + "\n</tool_call>"
+            self.assertEqual(parse_tool_call(body, self.SCHEMA).arguments, {"owner": value})
+            for step in (1, 7, len(text)):
+                with self.subTest(value=value, step=step):
+                    p = OutputParser(thinking=False, tools=[self.SCHEMA], stream_tools=True)
+                    events = [e for i in range(0, len(text), step) for e in p.feed(text[i:i + step])] + p.finish()
+                    self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"owner": value})
+                    self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"owner": value}])
+
+    def test_many_xml_elements_parse_linearly(self):
+        import time
+        value = '<parameter x="a">1</parameter>' * 2000
+        body = f"<function=get_file_contents>\n<parameter=owner>\n{value}\n</parameter>\n</function>"
+        text = "<tool_call>\n" + body + "\n</tool_call>"
+        t0 = time.monotonic()
+        self.assertEqual(parse_tool_call(body, self.SCHEMA).arguments, {"owner": value})
+        p = OutputParser(thinking=False, tools=[self.SCHEMA], stream_tools=True)
+        events = [e for i in range(0, len(text), 37) for e in p.feed(text[i:i + 37])] + p.finish()
+        elapsed = time.monotonic() - t0
+        self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"owner": value}])
+        self.assertLess(elapsed, 1.0, f"XML-heavy parse took {elapsed:.2f}s")
+
+    def test_responses_streaming_does_not_complete_refused_call(self):
+        from serve.api.responses import Assembler, collect
+        text = "<tool_call>\n" + self.body("<parameter path>") + "\n</tool_call>"
+        for step in (1, 7, len(text)):
+            with self.subTest(step=step):
+                p = OutputParser(thinking=False, tools=[self.SCHEMA], stream_tools=True)
+                events = [e for i in range(0, len(text), step) for e in p.feed(text[i:i + step])] + p.finish()
+                asm = Assembler({"input": "hi"}, "basalt", 4, {}, False, rid="resp_refused")
+                emitted = asm.start()
+                for ev in events:
+                    emitted += asm.feed(ev)
+                emitted += asm.finish({"finish": "stop", "completion_tokens": 10})
+                self.assertFalse([e for e in emitted if e["type"] == "response.function_call_arguments.done"])
+                resp = collect(emitted)
+                for item in resp["output"]:
+                    if item["type"] == "function_call":
+                        self.assertEqual(item["status"], "incomplete")
+                msgs = [item for item in resp["output"] if item["type"] == "message"]
+                self.assertEqual(msgs[0]["content"][0]["text"], text)
+
+
 BARE = {"name": "log_visit", "parameters": {"type": "object", "properties": {
     "day": {"anyOf": [{"type": "number"}, {"type": "string"}]},
     "listed": {"type": ["number", "string"]},
