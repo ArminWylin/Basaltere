@@ -1,8 +1,50 @@
 # Basaltere — Release Notes (Windows x64, `sm_86`, Basalt-Ada 0.11.0 line)
 
 A fork of [Basalt](https://github.com/jesdga95/basalt) `0.11.0` through
-[Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.11.0-ada.3`, main `9cee10da1`), ported to
+[Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (`v0.11.0-ada.4`, main `771dd3bb1`), ported to
 **NVIDIA Ampere (`sm_86`, optional `sm_80` peer build)** and optimized for low-VRAM and constrained-RAM setups.
+
+## v5.3
+
+### Kernels & Qwen4
+
+* **Ampere NVFP4 MoE prefill on INT8 tensor cores** — per-row symmetric INT8 `m16n8k32` grouped products with exact INT32 accumulation serve NVFP4 and Adabess expert prefill below `sm_90`, replacing the FP16-MMA fallback; the flat FP8 batch (native FP8 MMA) stays sm_89-only.
+* **Integer QK prompt attention** — prompt attention over INT8 KV pools computes query-key products as integers on compute capability 8.x.
+* **Wider-projection MMA** — 2048-row projections past T=8 take the MMA path.
+* **Deeper NVFP4 expert tiles and decode staging** — NVFP4 gate/up tiles run more pipeline stages and the wide decode kernels stage with tensor copies on every architecture.
+* **L2 read-ahead below `sm_90`** — with every expert card-resident, a decode window reads the next half's weights into L2 while the dependent half runs; output is bitwise identical.
+* **Link-aware expert streaming** — the stream-every-expert threshold and the adaptive swap count follow the measured host-to-device link bandwidth, with a separate step for links under 10 GB/s.
+* **Shared slots for uniform-size expert layers**, checkpoint and slot-selection fixes, and a one-time warning for unsupported JSON Schema patterns.
+
+### Core & Server
+
+* **Staged copy validation** — cross-card staged copies reject invalid device ordinals before allocating and report the CUDA error text of both endpoints.
+* **Elastic floor on trim** — a lone slot-0 trim retains the startup elastic floor.
+
+### Runtime
+
+* Windows x64; NVIDIA Ampere `sm_86` GPU (optional `-DPEER_AMPERE=ON` build adds `sm_80`); NVIDIA driver R580+ (CUDA 13); `cublas64_13.dll` and `cublasLt64_13.dll` beside the executable or on `PATH`; static CUDA runtime and static MSVC CRT (no Visual C++ redistributable required); Python 3.12+ for the server.
+* Linux x64 builds from source (`ntfs3`, never FUSE `ntfs-3g`); the `0.11.0` line is pending live Linux verification.
+
+### Reference benchmark
+
+* Small prefill gains vs v5.2 on the reference system, decode unchanged within run variance, quality gates unchanged. Hardware-specific benchmark and quality tables are in [docs/ampere-sm86.md](https://github.com/ArminWylin/Basaltere/blob/v5.3/docs/ampere-sm86.md). Optimal flags and throughput depend on GPU, VRAM, CPU, system RAM, and workload.
+
+## Archive SHA-256 (v5.3)
+
+- `basaltere-v5.3-win64-sm86.zip`: `473258f005c6388a169475d4fd890544132d42a12b5a409c100d566650c414cf` (91,872,032 bytes)
+
+## Verified binaries (v5.3)
+
+- `cuobjdump --list-elf`: `basalt.exe` **198/198 `sm_86`** (0 other), `basalt-vision.exe` 2/2 `sm_86`,
+  `basalt-device.exe` 1/1 `sm_86`; `basalt-bench.exe` host-only.
+- `strings -a` across all four executables: 0 builder/local path strings; no data written to model packs.
+- Static CUDA runtime and static MSVC CRT (PE imports only `ADVAPI32.dll`, `KERNEL32.dll`, `dxgi.dll` for the engine).
+- SHA-256:
+  - `basalt.exe` (204,329,472 bytes) `b2fe5d9b63c351311072248fa1a12a50a29cc20b9f2374df18da29a87d3c448f`
+  - `basalt-vision.exe` (1,185,280 bytes) `5b6aa4961c375b895b5e355db7e319c56e71d295e4b4a837557a88cd59b7c5ec`
+  - `basalt-device.exe` (458,240 bytes) `2038a60c055547c18b74aed249c6f99ed28a65633f00c4be8126dc344f115c9c`
+  - `basalt-bench.exe` (939,520 bytes) `94a474a6f4f48d4de728e8801afa63872da05245f745d3f481e3bd7ec84d8f44`
 
 ## v5.2
 

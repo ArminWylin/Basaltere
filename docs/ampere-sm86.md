@@ -1,4 +1,4 @@
-# Basaltere on Ampere (`sm_86`, optional `sm_80` peer build), from Basalt-Ada 0.11.0 (`v0.11.0-ada.3`, `9cee10da1`)
+# Basaltere on Ampere (`sm_86`, optional `sm_80` peer build), from Basalt-Ada 0.11.0 (`v0.11.0-ada.4`, `771dd3bb1`)
 
 > **Hardware-specific disclaimer.** Every benchmark, task/PPL result, context ceiling and suggested setting in this
 > document was measured on **one reference system**: Windows 11 x64, NVIDIA RTX 3060 Laptop GPU (6 GB VRAM, `sm_86`),
@@ -7,6 +7,47 @@
 > CPU, system RAM, NVMe speed, driver and workload. Only expect these numbers to replicate on the same or an equivalent
 > setup — re-tune on other Ampere GPUs or memory sizes. Linux x64 is build-ready and CPU-test-portable on this line but
 > was not live-tested here; the last live Linux pass was on the `0.8.0` line.
+
+## v5.3 update
+
+Basaltere v5.3 rebases the Ampere fork onto **Basalt-Ada `v0.11.0-ada.4`** (`main` `771dd3bb1`) and runs the new
+Ada.4 kernel stack on Ampere where the hardware allows it:
+
+- **NVFP4 MoE prefill on INT8 tensor cores below `sm_90`.** Each expert's NVFP4 matrix is dequantized once per call
+  into symmetric INT8 rows with one FP32 scale per row, activations are symmetric INT8 rows, and the grouped GEMM
+  accumulates pure INT32 over K (per-row scales apply at exit). This replaces the FP16-MMA prefill fallback on
+  `sm_86`/`sm_80`; the flat FP8 batch (native E4M3 MMA) is sm_89-only and is compiled out below that.
+- **Integer QK prompt attention over `--kv int8`.** On compute capability 8.x the prompt union kernel sums INT8
+  query-key products as integers, with the softmax probabilities kept in FP32.
+- **`dense_sk` MMA past T=8** for 2048-row projections, deeper **NVFP4 gate/up tile** pipelines, and `cp.async`
+  staging in the wide NVFP4 decode kernels.
+- **L2 read-ahead below `sm_90`** (ported): with every expert card-resident, a decode window reads the next half's
+  weights into L2 while the dependent half runs. Output is bitwise identical. The mode only engages when all experts
+  are resident on the card, so it is inactive on the streaming reference configuration below.
+- **Link-aware expert streaming**: the stream-every-expert threshold and the adaptive swap count scale with the
+  measured host-to-device link bandwidth (with a separate step for links under 10 GB/s).
+- **Core fixes**: cross-card staged copies reject invalid device ordinals before allocating and report CUDA error
+  text, and a lone slot-0 trim retains the startup elastic floor.
+
+## v5.3 reference benchmark (single-machine results)
+
+Measured on the reference system above, Qwen4-35B-A3B, `kv: int8`, `spec: 8`, `vram-reserve-mib: 256`, 5 alternating
+ABAB pairs against v5.2 (`--decode-timing`), 64K prompt + 4,096-token decode, 0 B written to the pack:
+
+| Comparison | 64K prefill (tok/s) | 4,096-token decode (tok/s) | Peak VRAM |
+| --- | ---: | ---: | ---: |
+| IQ3_XXS vs v5.2 | 2,693.8 vs 2,649.2 (**+1.68 %**) | 67.1 vs 65.5 (**+2.44 %**) | 5,534 vs 5,534 MiB |
+| Stock `0.7` NVFP4 vs v5.2 | 2,184.9 vs 2,176.1 (**+0.40 %**) | 60.2 vs 59.1 (**+1.86 %**) | 5,582 vs 5,550 MiB |
+| IQ3_XXS, reserve 1,024 MiB (3 pairs) | 1,221.5 vs 1,212.6 (**+0.73 %**) | 56.6 vs 56.5 (**+0.18 %**) | 4,768 vs 4,768 MiB |
+
+The INT8 prefill is faster in math than the FP16 fallback, but the prompt path on this configuration is bound by
+expert reads over the host link and SSD, so the end-to-end prefill gain is small; the reserve-1,024 prompt path
+keeps its large chunk (no cliff).
+
+Quality gates on the same v5.3 binary: `v4_quality` 18/18 (IQ3 9/9, stock 0.7 NVFP4 9/9), `v20_tasks` 42/42 greedy,
+`v3_tasks_hard` 81/85 greedy, fresh 6-domain 64K PPL mean 3.0727, `v20_io` 0.000 GiB on IQ3 and stock 0.7 NVFP4,
+and qwen4 262K/524K, stock 0.7 NVFP4 262K and Inkling 2 196K smokes pass (math + tool calls, 0 MiB VRAM after
+graceful shutdown).
 
 ## v5.2 update
 
