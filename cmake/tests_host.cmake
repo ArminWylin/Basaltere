@@ -394,6 +394,12 @@ target_link_libraries(qwen4exp_expert_residency_test PRIVATE model_qwen4exp warn
 basalt_embed_manifest(qwen4exp_expert_residency_test)
 basalt_cpu_test(NAME qwen4exp_expert_residency_test COMMAND qwen4exp_expert_residency_test)
 set_tests_properties(qwen4exp_expert_residency_test PROPERTIES TIMEOUT 60)
+add_executable(qwen4exp_kv_xpool_test tests/models/qwen4exp/kv_xpool_test.cpp)
+target_include_directories(qwen4exp_kv_xpool_test PRIVATE src)
+target_link_libraries(qwen4exp_kv_xpool_test PRIVATE model_qwen4exp warnings)
+basalt_embed_manifest(qwen4exp_kv_xpool_test)
+basalt_cpu_test(NAME qwen4exp_kv_xpool_test COMMAND qwen4exp_kv_xpool_test)
+set_tests_properties(qwen4exp_kv_xpool_test PROPERTIES TIMEOUT 60)
 
 # the start's reason for a layer split's second chain being off (CPU only, header only)
 add_executable(pipe_batch_gate_test tests/program/pipe_batch_gate_test.cpp)
