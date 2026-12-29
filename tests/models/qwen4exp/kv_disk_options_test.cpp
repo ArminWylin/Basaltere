@@ -63,11 +63,33 @@ int main() {
     // Valid INT8 single-GPU configuration.
     if (!expect_null(base_valid(), false, "valid int8 single GPU")) ++fail;
 
-    // Non-INT8 KV formats rejected when --kv-disk is set.
-    for (const char* kv : {"fp16", "nvfp4", "k8v4", "k8v5"}) {
+    // Valid NVFP4 single-GPU configuration: the disk store holds the packed NVFP4 blocks (inline scales).
+    {
+        Options o = base_valid();
+        o.kv = "nvfp4";
+        if (!expect_null(o, false, "valid nvfp4 single GPU")) ++fail;
+        o.kv_resident = 0;
+        if (!expect_err(o, false, "positive --kv-resident", "nvfp4 zero resident")) ++fail;
+        o.kv_resident = 16384;
+        if (!expect_err(o, false, "20480", "nvfp4 below min resident")) ++fail;
+    }
+
+    // KV formats without a disk store stay rejected when --kv-disk is set.
+    for (const char* kv : {"fp16", "k8v4", "k8v5"}) {
         Options o = base_valid();
         o.kv = kv;
-        if (!expect_err(o, false, "--kv int8", kv)) ++fail;
+        if (!expect_err(o, false, "--kv int8 or nvfp4", kv)) ++fail;
+    }
+    // ... and --kv-xpool stays refused beside --kv-disk for nvfp4 too.
+    {
+        Options o = base_valid();
+        o.kv = "nvfp4";
+        o.kv_xpool = true;
+        const char* err = cli::kv_xpool_error(o, false);
+        if (err == nullptr || std::strstr(err, "cannot be used with --kv-disk") == nullptr) {
+            std::fprintf(stderr, "FAIL xpool beside nvfp4 kv-disk: got '%s'\n", err != nullptr ? err : "accepted");
+            ++fail;
+        }
     }
 
     // Missing or too-small --kv-resident rejected (no implicit default).

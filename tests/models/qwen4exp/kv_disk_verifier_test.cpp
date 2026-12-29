@@ -130,7 +130,7 @@ int main() {
 
     k::KvDiskBacking disk;
     std::string err;
-    check(disk.init(dir, 1, n_blocks, s, err, ring_blocks, 1024), "kv_disk init");
+    check(disk.init(dir, k::kKvInt8, 1, n_blocks, s, err, ring_blocks, 1024), "kv_disk init");
     check(disk.register_layer(0, hkq, hvq, hks, hvs, err), "kv_disk register_layer");
 
     int32_t* ident = dalloc<int32_t>(4);

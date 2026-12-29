@@ -130,7 +130,7 @@ int main(int argc, char** argv) {
 
     k::KvDiskBacking disk;
     std::string err;
-    if (!disk.init(dir, 1, n_blocks, s, err, ring_blocks, k::kKvDiskMaxWindowBlocks) ||
+    if (!disk.init(dir, k::kKvInt8, 1, n_blocks, s, err, ring_blocks, k::kKvDiskMaxWindowBlocks) ||
         !disk.register_layer(0, h_kq, h_vq, h_ks, h_vs, err)) {
         std::fprintf(stderr, "disk init failed: %s\n", err.c_str());
         return 1;
