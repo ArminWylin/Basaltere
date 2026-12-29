@@ -394,7 +394,81 @@ double max_abs(const double* a, const double* b, int n) {
 
 }  // namespace
 
-int main() {
+
+// Timing-only micro-benchmark (`qsa_tail_parity bench`): one chunk's worth of prompt rows (8192) over a 16384-cell
+// INT8 pool with the full 2051-cell selection, timed with CUDA events for each mode, to read the per-layer cost of
+// the merge and the accumulation.
+namespace {
+int run_bench() {
+    const int64_t cells = 16384, rows = 8192, width = 2051, cap = 2051;
+    k::QsaShapes s = k::qsa_real_shapes();
+    s.n_head = NH; s.n_head_kv = NKV; s.head_dim = HD; s.idx_top_k = 2048; s.page_size = PAGE;
+    Fixture fx;
+    fx.s = s;
+    const int pages = (int) (cells / PAGE);
+    fx.k_q = dalloc<int8_t>((size_t) pages * NKV * PAGE * HD);
+    fx.v_q = dalloc<int8_t>((size_t) pages * NKV * PAGE * HD);
+    fx.k_scale = dalloc<uint16_t>((size_t) pages * NKV * PAGE * (HD / k::KV_Q8_GROUP));
+    fx.v_scale = dalloc<uint16_t>((size_t) pages * NKV * PAGE * (HD / k::KV_Q8_GROUP));
+    std::vector<int32_t> tab((size_t) pages);
+    for (int i = 0; i < pages; ++i) tab[(size_t) i] = i;
+    fx.table = dalloc<int32_t>((size_t) pages);
+    ck(cudaMemcpy(fx.table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice), "table");
+    std::vector<int32_t> ids((size_t) rows * cap), steps((size_t) rows * k::kStepCount);
+    std::mt19937 rng(5);
+    for (int64_t r = 0; r < rows; ++r) {
+        k::qsa_step_fill(&steps[(size_t) r * k::kStepCount], (int) (cells - 1), s);
+        steps[(size_t) r * k::kStepCount + k::kStepNKv] = (int32_t) cells;
+        steps[(size_t) r * k::kStepCount + k::kStepWidth] = (int32_t) width;
+        for (int64_t c = 0; c < cap; ++c) ids[(size_t) r * cap + c] = (int32_t) ((c * 7919 + r * 13) % cells);
+    }
+    int32_t* ids_d = dalloc<int32_t>(ids.size());
+    int32_t* steps_d = dalloc<int32_t>(steps.size());
+    ck(cudaMemcpy(ids_d, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "ids");
+    ck(cudaMemcpy(steps_d, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice), "steps");
+    std::vector<float> Q((size_t) rows * NH * HD, 0.5f), K((size_t) cells * NKV * HD, 0.3f), V(K.size(), 0.2f);
+    for (size_t i = 0; i < Q.size(); ++i) Q[i] = std::sin((float) i * 0.001f);
+    for (size_t i = 0; i < K.size(); ++i) { K[i] = std::sin((float) i * 0.003f); V[i] = std::cos((float) i * 0.002f); }
+    float* q_d = dalloc<float>(Q.size());
+    float* a_d = dalloc<float>(Q.size());
+    float* k_d = dalloc<float>(K.size());
+    float* v_d = dalloc<float>(V.size());
+    ck(cudaMemcpy(q_d, Q.data(), Q.size() * 4, cudaMemcpyHostToDevice), "q");
+    ck(cudaMemcpy(k_d, K.data(), K.size() * 4, cudaMemcpyHostToDevice), "k");
+    ck(cudaMemcpy(v_d, V.data(), V.size() * 4, cudaMemcpyHostToDevice), "kv");
+    const uint64_t bytes = k::qsa_tail_layer_bytes(k::kQsaTailGaussian, s);
+    float* stats = dalloc<float>(bytes / 4);
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "ev");
+    ck(cudaEventCreate(&e1), "ev");
+    for (int mode : {k::kQsaTailVar, k::kQsaTailGaussian}) {
+        ck(cudaMemset(stats, 0, bytes), "z");
+        k::qsa_tail_accum(stats, mode, s, k_d, v_d, cells, false, nullptr);
+        ck(cudaDeviceSynchronize(), "s");
+        ck(cudaEventRecord(e0), "r");
+        for (int it = 0; it < 3; ++it)
+            k::qsa_tail_merge(fx.attn(), stats, mode, s, ids_d, steps_d, cap, rows, q_d, nullptr, a_d, false, false,
+                              nullptr);
+        ck(cudaEventRecord(e1), "r");
+        ck(cudaEventSynchronize(e1), "s");
+        float ms = 0;
+        ck(cudaEventElapsedTime(&ms, e0, e1), "el");
+        std::printf("bench merge mode %d: %.2f ms per 8192-row chunk (per layer)\n", mode, ms / 3.0f);
+        ck(cudaEventRecord(e0), "r");
+        for (int it = 0; it < 3; ++it)
+            k::qsa_tail_accum(stats, mode, s, k_d, v_d, rows, false, nullptr);
+        ck(cudaEventRecord(e1), "r");
+        ck(cudaEventSynchronize(e1), "s");
+        ck(cudaEventElapsedTime(&ms, e0, e1), "el");
+        std::printf("\nbench accum mode %d: %.2f ms per 8192-row chunk (per layer)\n", mode, ms / 3.0f);
+    }
+    return 0;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    const bool bench = argc > 1 && std::strcmp(argv[1], "bench") == 0;
+    if (bench) return run_bench();
     // ---- the fixture: one QSA layer's prefix, the three queries, their selections ----
     // Qwen4-35B-A3B's geometry (16 query heads, 2 KV heads: the kA3b shape's 8-head copy)
     basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
