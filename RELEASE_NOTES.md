@@ -45,6 +45,10 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.11.0` through
   * `basalt-device.exe` (458,240 bytes) `32187e41e1df5b6e22948f06f4b00ecd9b140ba103ab1d87d3d1a0e6eef7d42a`
   * `basalt-bench.exe` (939,520 bytes) `01fb664445cc8f23bf8dee5d3e703dbcaeb3fb1afa2f3c8edf7b11a674091937`
 
+## Archive SHA-256 (v5.4)
+
+- `basaltere-v5.4-win64-sm86.zip`: `7c22ea9d489f725ea0532364106f627583e6374dd143ac43821b853197d5893e` (92,249,141 bytes)
+
 ## v5.3
 
 ### Kernels & Qwen4
