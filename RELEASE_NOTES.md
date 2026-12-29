@@ -8,11 +8,12 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.11.0` through
 
 ### Kernels & Qwen4
 
+* **`--kv-disk` for rotated 4-bit KV (`nvfp4`)** — disk-backed KV streaming now accepts `nvfp4` as well as `int8`: one 4096-byte sector page per packed block with inline scales, no per-layer RAM scale tables, and about half the host-to-device bytes per block. The fused decode append also honours the disk tier's host ring so long prompts keep exact logits.
+* **`--kv-xpool on|off` (experimental, off by default)** — with `--kv-resident N`, the first N cells of each QSA layer live only in VRAM and the remaining blocks only in pinned RAM, so the pinned host copy holds `pages - slots` blocks instead of the whole cache and no residency map is allocated. Refused with `--kv-disk`, `--kv` other than int8/nvfp4/fp16, `--kv-resident 0`, multi-GPU modes and conversation or prompt cache snapshots (under `--serve`, set `prompt-cache` to `0`). Default off keeps the previous streamed layout unchanged.
 * **`--qsa-top-k N` (experimental, off by default)** — overrides the QSA selection budget in cells for a run (values above 2048 are refused); the selection width and every buffer follow it. A test hook for measuring quality and speed at a smaller selection budget.
-* **`--kv-xpool on|off` (experimental, off by default)** — with `--kv-resident N`, the first N cells of each QSA layer live only in VRAM and the remaining blocks only in pinned RAM, so the pinned host copy holds `pages - slots` blocks instead of the whole cache; readers fall back to the host tail past the resident prefix, prompt staging copies the prefix device-to-device, and the state allocates no residency map. Refused with `--kv-disk`, `--kv` other than int8/nvfp4/fp16, `--kv-resident 0`, multi-GPU modes and conversation/prompt cache snapshots. Off: the previous streamed layout unchanged.
-* **`--expert-residency device|host|disk` (experimental, auto by default)** — explicit override of where the experts the VRAM cache does not hold live: `device` keeps expert compute on the GPU and streams misses from the pack (GPU-only floor, no CPU pool), `host` keeps the page-locked RAM copy, `disk` uses a file mapping the CPU pool reads. Refused beside the explicit placement flags.
-* **NVFP4 KV parity bound** — the parity test's error bound follows the rounded values.
-* **Prompt-layer copy-ahead** — a failed PLE expert copy-ahead is propagated instead of ignored; the file-tier warning is skipped in tensor mode.
+* **`--expert-residency device|host|disk` (experimental, auto by default)** — explicit override of where the experts the VRAM cache does not hold live: `device` keeps expert compute on the GPU and streams misses from the pack (no CPU pool), `host` keeps the page-locked RAM copy, `disk` uses a file mapping the CPU pool reads. Refused beside the explicit placement flags.
+* **`--qsa-tail-mode off|mean|var|gaussian` (experimental, off by default)** — one virtual tail token for the QSA cells the selection skips: a running mean (`mean`), a diagonal-variance correction (`var`) or a full Gaussian cut correction (`gaussian`). Supported with `--kv int8|nvfp4|fp16`; refused with `--spec` above 0, `--prompt-cache` above 0, `--kv-disk`, `--kv-xpool`, `k8v4`/`k8v5` and multi-GPU modes. Default `off` allocates nothing and leaves the baseline path bitwise unchanged.
+* **Model and kernel fixes** — failed PLE expert copy-ahead is propagated instead of ignored, the file-tier warning is skipped in tensor mode, and the NVFP4 KV parity test error bound follows the rounded values.
 
 ### Core & Server
 
@@ -23,6 +24,26 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.11.0` through
 * **Prompt text surrogates** — lone UTF-16 surrogates in prompt text are replaced one-for-one with U+FFFD on the text and ids paths, in `/apply-template`, and in the raw completion echo, so character spans stay aligned and responses stay valid JSON.
 * **Model log echo** — a model log file is followed once and echoed from any ready engine.
 * **Peer and model fixes** — failed peer residency and address uploads retry; the Inkling 2 doorbell thread stays on the peer device; a Mistral 5 window's output projection starts at the gate norm's wait.
+
+### Runtime
+
+* Windows x64; NVIDIA Ampere `sm_86` GPU (optional `-DPEER_AMPERE=ON` build adds `sm_80`); NVIDIA driver R580+ (CUDA 13); `cublas64_13.dll` and `cublasLt64_13.dll` beside the executable or on `PATH`; static CUDA runtime and static MSVC CRT (no Visual C++ redistributable required); Python 3.12+ for the server.
+* Linux x64 builds from source (`ntfs3`, never FUSE `ntfs-3g`); the `0.11.0` line is pending live Linux verification.
+
+### Reference benchmark
+
+* Unchanged within run variance vs v5.3 on the reference system (prefill, decode and peak memory alike); the new `--kv-disk` `nvfp4`, `--kv-xpool`, `--qsa-top-k`, `--expert-residency` and `--qsa-tail-mode` options are opt-in and off by default. Hardware-specific benchmark and quality tables are in [docs/ampere-sm86.md](https://github.com/ArminWylin/Basaltere/blob/v5.4/docs/ampere-sm86.md). Optimal flags and throughput depend on GPU, VRAM, CPU, system RAM, and workload.
+
+## Verified binaries (v5.4)
+
+* `cuobjdump --list-elf`: `basalt.exe` **199/199 `sm_86`** (0 other), `basalt-vision.exe` 2/2 `sm_86`, `basalt-device.exe` 1/1 `sm_86`; `basalt-bench.exe` host-only.
+* `strings -a` across all four executables: 0 builder/local path strings; no data written to model packs.
+* Static CUDA runtime and static MSVC CRT (PE imports only `ADVAPI32.dll`, `KERNEL32.dll`, `dxgi.dll` for the engine).
+* SHA-256:
+  * `basalt.exe` (205,296,640 bytes) `b9b7ddea3476f25490a31f80222edbc1b8f884c27586bcd3fd4098956508c9fd`
+  * `basalt-vision.exe` (1,185,280 bytes) `a437028f2812bb0b07891d3a6a042acf75c0d020e763b8ac3e1efd478a699cd3`
+  * `basalt-device.exe` (458,240 bytes) `32187e41e1df5b6e22948f06f4b00ecd9b140ba103ab1d87d3d1a0e6eef7d42a`
+  * `basalt-bench.exe` (939,520 bytes) `01fb664445cc8f23bf8dee5d3e703dbcaeb3fb1afa2f3c8edf7b11a674091937`
 
 ## v5.3
 

@@ -8,6 +8,109 @@
 > setup — re-tune on other Ampere GPUs or memory sizes. Linux x64 is build-ready and CPU-test-portable on this line but
 > was not live-tested here; the last live Linux pass was on the `0.8.0` line.
 
+## v5.4 update
+
+Basaltere v5.4 is an opt-in host-KV, disk-KV and QSA update on the same `0.11.0-ada.4` base; all new flags default
+off or auto and leave the baseline path unchanged.
+
+- **`--kv-disk` for rotated 4-bit KV (`nvfp4`).** Disk-backed KV streaming accepts `nvfp4` as well as `int8`.
+  One disk page is one 4096-byte `DirectFile` sector per packed block: `[K 1152][V 1152][zero pad 1792]`, with the
+  per-16-value E4M3 scales inline in the codes, so there are no per-layer RAM scale tables and a block copies
+  2,304 bytes instead of 4,224 to the host ring and VRAM. Context on disk is the same for both formats (one sector
+  per block); `fp16`, `k8v4` and `k8v5` remain refused, and `--kv-xpool` cannot be combined with it. The fused
+  decode append honours the disk tier's host ring so long prompts keep exact logits, and prefix reuse keeps the
+  pooled QSA index keys intact.
+- **`--kv-xpool on|off` (experimental, default `off`).** With `--kv-resident N`, blocks `[0, slots)` live only in
+  VRAM at identity slots and blocks `[slots, pages)` only in the pinned host arrays: the pinned K/V copy shrinks
+  from all pages to `pages - slots` blocks and no residency map is allocated. Readers fall back to the host tail
+  past the resident prefix, prompt staging copies the prefix device-to-device, and outputs are bitwise equal to the
+  fully resident reference pool for `int8`, `nvfp4` and `fp16`. Refused with `--kv-disk`, `--kv` other than
+  `int8|nvfp4|fp16`, `--kv-resident 0`, layer-split/peer/tensor multi-GPU, conversation or prompt cache snapshots
+  (under `--serve`, set `prompt-cache` to `0`) and the residual dump path.
+- **`--qsa-top-k N` (experimental, default `0`).** Overrides the QSA selection budget in cells; the model's own
+  budget is 2,048 and values above 2,048 are refused. The selection width and every buffer follow the value.
+- **`--expert-residency device|host|disk` (experimental, default auto).** Explicit override of where the experts
+  the VRAM cache does not hold live: `device` keeps expert compute on the GPU and streams misses from the pack (no
+  CPU pool), `host` keeps the page-locked RAM copy, `disk` uses a file mapping the CPU pool reads. Refused beside
+  the explicit placement flags (`--mmap-experts`, `--resident-experts`, `--resident-cpu-experts`,
+  `--resident-budget-gib`, `--no-pool`).
+- **`--qsa-tail-mode off|mean|var|gaussian` (experimental, default `off`).** One virtual tail token joins the
+  softmax for the QSA cells the selection skips: a running mean (`mean`, `O(d)`), a diagonal-variance correction
+  (`var`, `O(d)`) or the full Gaussian cut correction of the tail-token formulation (`gaussian`, `O(d^2)`).
+  Supported with `--kv int8|nvfp4|fp16`; refused with `--spec` above 0, `--prompt-cache` above 0, `--kv-disk`,
+  `--kv-xpool`, `k8v4`/`k8v5` and multi-GPU modes. `off` allocates nothing and leaves the baseline path bitwise
+  unchanged; the no-skip case (`n_kv <= width`) is also a bitwise no-op.
+- **Upstream and community fixes**: value-taking engine flags reject JSON booleans in config files; a failed
+  expert-pool setup releases the batch gate; lone UTF-16 surrogates in prompt text are replaced one-for-one with
+  U+FFFD on the text and ids paths, in `/apply-template` and in the raw completion echo; a disk restore being
+  staged is protected from RAM shedding started beside it; idle RAM parking keeps the queued snapshot route in
+  image mode; failed peer residency and address uploads retry; the Inkling 2 doorbell thread stays on the peer
+  device; a Mistral 5 window's output projection starts at the gate norm's wait; failed PLE copy-ahead is
+  propagated and the file-tier warning is skipped in tensor mode.
+
+### Opt-in measurements on the reference system
+
+`--kv-xpool` off vs on, same binary, 5 alternating pairs, 64K prompt + 4,096-token decode:
+
+| Config | Pinned K/V RAM off → on | Prefill off → on (tok/s) | Decode off → on (tok/s) | Peak VRAM |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 IQ3_XXS, `kv-resident` 32,768 | 2.58 → 2.26 GiB (−0.32 GiB) | 2,765.7 → 2,825.8 (**+2.2 %**) | 67.8 → 68.7 (**+1.3 %**) | 5,536 MiB both |
+| Qwen4 NVFP4 pack, `kv-resident` 32,768 | 2.58 → 2.26 GiB (−0.32 GiB) | 2,304.4 → 2,327.3 (**+1.0 %**) | 65.6 → 68.7 (**+4.5 %**) | 5,582 MiB both |
+| Qwen4 IQ3_XXS, `kv-resident` 65,536 | 2.58 → 1.93 GiB (−0.65 GiB) | 1,634.1 → 1,684.0 (**+3.0 %**) | 67.5 → 68.6 (**+1.6 %**) | 5,536 MiB both |
+
+`--kv-disk` with `kv: nvfp4`, 3 alternating pairs per arm, 262K context, 64K prompt + 4,096-token decode (medians):
+
+| Pack / arm | Prefill (tok/s) | Decode (tok/s) | Working set (MiB) | Written to pack |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen4 IQ3_XXS, `nvfp4` streamed in RAM | 2,598.4 | 66.7 | 14,544.1 | 0 B |
+| Qwen4 IQ3_XXS, `nvfp4` `--kv-disk` | 2,504.7 (**−3.6 %**) | 69.4 (**+4.0 %**) | 13,193.5 (**−1,350.6**) | 0 B to pack |
+| Qwen4 NVFP4 pack, `nvfp4` streamed in RAM | 2,199.1 | 72.1 | 14,646.2 | 0 B |
+| Qwen4 NVFP4 pack, `nvfp4` `--kv-disk` | 2,162.4 (**−1.7 %**) | 76.3 (**+5.8 %**) | 13,227.7 (**−1,418.5**) | 0 B to pack |
+
+The `nvfp4` disk tier needs 28.3 MiB of KV RAM (11.26 MiB ring + 16.09 MiB staging) against `int8`'s 118.2 MiB
+(20.63 MiB ring + 16.60 MiB staging + 81.00 MiB pageable scale tables); at 1M context the `int8` tables would
+grow to ~335 MiB while `nvfp4` stays flat. The 4-format disk page is 2.31 GiB logical for 10 layers at 65,536
+blocks in both formats. Contexts of 524,288, 786,432 and 1,048,576 tokens load for both packs at `kv-resident`
+20,480 and 32,768 (load-time VRAM peak 5,477–5,583 MiB); the 1M leg still decodes at ~70 tok/s with 1.7–2.0 GiB
+of free system RAM. A 34,914-token prompt recalls its early and tail codewords in both orders under the disk tier,
+and a follow-up turn reuses 34,913 of 34,962 prompt tokens from the prefix cache. Quality: 9/9 on both packs with
+`kv: nvfp4` and `--kv-disk`.
+
+`--qsa-tail-mode` (Qwen4 IQ3_XXS, `kv: int8`, 64K prompt + 4,096-token decode, 2 alternating pairs):
+
+| Arm | Prefill (tok/s) | Decode (tok/s) | 6-domain PPL mean |
+| --- | ---: | ---: | ---: |
+| `off`, selection budget 2,048 | 2,732.8 | 65.45 | 3.0751 |
+| `off`, selection budget 512 | 2,899.2 (**+6.1 %**) | 64.25 (−1.8 %) | 3.0752 |
+| `gaussian`, selection budget 512 | 2,321.8 (**−19.9 %** vs `off` 512) | 63.85 (−0.6 %) | 3.0758 |
+
+`mean` and `var` match `off` to within 1e-4 PPL on every domain; `gaussian` moves PPL by at most 0.07 % in either
+direction. The tail correction is verified to 5e-7 against a double-precision oracle for `mean`, `var` and
+`gaussian` across `fp16`, `int8` and `nvfp4` KV, and `compute-sanitizer --tool memcheck` reports 0 errors. On this
+class of model the selection budget keeps recall intact at 512 cells (3/3 codeword hits on a 36K-token prompt) and
+the tail token has little quality left to recover, so `--qsa-tail-mode` stays experimental and off by default.
+
+## v5.4 reference benchmark (single-machine results)
+
+Measured on the reference system above, Qwen4-35B-A3B, `kv: int8`, `spec: 8`, `vram-reserve-mib: 256`, 5 alternating
+ABAB pairs against v5.3 (`--decode-timing`), 64K prompt + 4,096-token decode, 0 B written to the pack:
+
+| Comparison | 64K prefill (tok/s) | 4,096-token decode (tok/s) | Peak VRAM |
+| --- | ---: | ---: | ---: |
+| IQ3_XXS vs v5.3 | 2,735.3 vs 2,737.9 (**−0.09 %**) | 65.6 vs 67.3 (**−2.53 %**) | 5,534 vs 5,534 MiB |
+| Stock `0.7` NVFP4 vs v5.3 | 2,278.5 vs 2,296.2 (**−0.77 %**) | 64.6 vs 63.6 (**+1.57 %**) | 5,582 vs 5,582 MiB |
+| IQ3_XXS, reserve 1,024 MiB (3 pairs) | 1,281.4 vs 1,296.3 (**−1.15 %**) | 59.8 vs 59.5 (**+0.50 %**) | 4,768 vs 4,768 MiB |
+
+All deltas are within run variance on this setup, and the reserve-1,024 prompt path keeps its large chunk (no
+cliff).
+
+Quality gates on the same v5.4 binary: 9-check quality suite 18/18 (IQ3 9/9, stock `0.7` NVFP4 9/9), 42-task suite
+42/42 greedy, 85-task hard suite 81/85 greedy, fresh 6-domain 64K PPL mean 3.0727, zero-write load I/O 0.000 GiB on
+both packs, and Qwen4 262K/524K, stock `0.7` NVFP4 262K and Inkling 2 196K smokes pass (math + tool calls, 0 MiB
+VRAM after graceful shutdown). CPU CTest `-L cpu`: 234 tests (230 passed, 4 skipped); touched Python suites 115
+passed, 2 skipped. Build purity: `basalt.exe` **199/199 `sm_86`** cubins, vision 2/2, device 1/1, bench host-only;
+0 builder/local path strings; `build-sm86-peer` (`sm_86` + `sm_80`) compiles cleanly.
+
 ## v5.3 update
 
 Basaltere v5.3 rebases the Ampere fork onto **Basalt-Ada `v0.11.0-ada.4`** (`main` `771dd3bb1`) and runs the new
