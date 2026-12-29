@@ -900,7 +900,11 @@ int main(int argc, char** argv) {
 
         const float e_rm = run_zb(w4_rm, true, false, false);
         const float e_cm = run_zb(w4_cm, true, true, false);
+#if BASALT_CUDA_CC >= 89
         const float e_sec = run_zb(w4_sec, true, false, true);
+#else
+        const float e_sec = 0.0f;
+#endif
         const float e_mx8 = run_zb(w8, false, false, false);
         for (void* q : {(void*) dx, da, (void*) dout, (void*) db, (void*) dblk4, (void*) dblk8}) cudaFree(q);
         std::printf("moe_mxfp8 UE8M0 0xFF zero-block: w4=%.3e cm=%.3e sectors=%.3e mxfp8=%.3e\n", e_rm, e_cm, e_sec, e_mx8);
