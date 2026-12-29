@@ -283,6 +283,9 @@ struct QsaState {
     bool kv_xpool = false;
     basalt::kernels::KvDiskBacking* kv_disk = nullptr;   ///< non-owning; shared per SessionState when --kv-disk is active
     int kv_disk_layer = -1;
+    /// `--qsa-tail-mode` running sums (kernels/qsa_tail.hpp), one block per layer: [n_head_kv][qsa_tail_head_stride]
+    /// floats, post-RoPE and UN-ROTATED. Carved from the state's arena only when the mode is not off (null then).
+    float* qsa_tail = nullptr;
 };
 
 /// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body_verify.inc`'s
@@ -321,6 +324,9 @@ int64_t kv_host_block_index(int64_t block, int64_t host_block0);
 /// (2048). Set before sizing and initializing the session (the selection width and every buffer follow it).
 void qsa_set_topk(int64_t cells);
 int64_t qsa_topk();
+/// `--qsa-tail-mode` (0 off, 1 mean, 2 var, 3 gaussian): set before any state is sized; 0 allocates nothing.
+void qsa_set_tail_mode(int mode);
+int qsa_tail_mode();
 /// Disk-backed INT8 KV streaming directory (empty: disabled).
 void qsa_set_kv_disk_dir(const std::string& dir);
 const std::string& qsa_kv_disk_dir();

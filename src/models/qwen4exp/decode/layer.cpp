@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_tail.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
@@ -169,6 +170,9 @@ int64_t kv_host_block_index(int64_t block, int64_t host_block0) {
 int64_t g_qsa_topk = 0;
 void qsa_set_topk(int64_t cells) { g_qsa_topk = cells > 0 ? cells : 0; }
 int64_t qsa_topk() { return g_qsa_topk; }
+int g_qsa_tail_mode = 0;
+void qsa_set_tail_mode(int mode) { g_qsa_tail_mode = mode > 0 && mode <= basalt::kernels::kQsaTailGaussian ? mode : 0; }
+int qsa_tail_mode() { return g_qsa_tail_mode; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
 void qsa_set_kv_disk_dir(const std::string& dir) { g_kv_disk_dir = dir; }
 const std::string& qsa_kv_disk_dir() { return g_kv_disk_dir; }
@@ -261,6 +265,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (with_rope && !elastic_any) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
     n += basalt::kernels::qsa_step_bytes();                                    // counts
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
+    if (g_qsa_tail_mode != basalt::kernels::kQsaTailOff && ring_cells <= 0)
+        n += align_up16(basalt::kernels::qsa_tail_layer_bytes(g_qsa_tail_mode, s));   // tail running sums
     return align_up16(n) + 256;
 }
 
@@ -511,6 +517,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     st.step = c.take<int32_t>((uint64_t) basalt::kernels::kStepCount);
     st.pos_dev = c.take<int32_t>((uint64_t) s.n_head);
+    if (g_qsa_tail_mode != basalt::kernels::kQsaTailOff && ring_cells <= 0)
+        st.qsa_tail = c.take<float>((uint64_t) basalt::kernels::qsa_tail_head_stride(g_qsa_tail_mode, (int) s.head_dim) * (uint64_t) s.n_head_kv);
     // the pinned staging the uploads copy FROM - see the note on `host_step` in the header
     if (cudaHostAlloc((void**) &st.host_step, basalt::kernels::qsa_step_bytes(),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
@@ -692,6 +700,8 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     // carries the unwritten cells past the end, which nothing reads.
     if (st.kv_mode == 1 && !st.kv_xpool) basalt::kernels::kv_stream_reset(st.map, stream);
     if (st.kv_disk != nullptr) st.kv_disk->rewind_blocks(st.kv_disk_layer, 0);
+    if (st.qsa_tail != nullptr)
+        cudaMemsetAsync(st.qsa_tail, 0, basalt::kernels::qsa_tail_layer_bytes(g_qsa_tail_mode, s), cs);
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     // elastic: the pooled rows of the backed pages and the spare rows past them (mapping more zeroes the rest)
@@ -760,6 +770,8 @@ uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* b
     st.idx_pooled = c.take<float>((uint64_t) st.idx_pooled_rows * s.idx_dim);
     st.idx_pooled_stride = s.idx_dim;
     st.idx_block_pos = c.take<int32_t>(1);
+    if (g_qsa_tail_mode != basalt::kernels::kQsaTailOff)
+        st.qsa_tail = c.take<float>((uint64_t) basalt::kernels::qsa_tail_head_stride(g_qsa_tail_mode, (int) s.head_dim) * (uint64_t) s.n_head_kv);
     return c.used;
 }
 }  // namespace

@@ -30,6 +30,7 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_tail.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include <algorithm>
@@ -173,6 +174,11 @@ if (!project_qsa(*w_attnk, v.name("attn_k.weight"), x, b.x_q8_0, b.x_q8k, b.kcur
                        g.n_head_kv * g.head_dim, stream, err, w_attnk->native_data && w_attnv->native_data)) return false;
     dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
     if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
+    // `--qsa-tail-mode`: the token's post-RoPE K/V (un-rotated, before the Hadamard) into the layer's running sums,
+    // BEFORE the attention reads them: the statistics cover every cell of `n_kv` (the query's own cell included -
+    // it is a visible cell and the selection may skip it).
+    if (st.qsa_tail != nullptr)
+        basalt::kernels::qsa_tail_accum(st.qsa_tail, qsa_tail_mode(), s, b.kcur, b.vcur, 1, /*bf16*/ false, stream);
 // ---- 5. into the cache, and the indexer's append (which pools AND rotates on a block completion).
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
 // launch is sized from a capacity in `st`/`b`, so this sequence can be captured and replayed.  The
@@ -255,6 +261,16 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
 try {
     native_qsa_gate_apply(b.attn, b.q_full, b.attn32, (int) g.n_head, (int) g.head_dim, stream);
 } catch (const std::exception& error) { err = v.name("qsa_gate") + ": " + error.what(); return false; }
+    // `--qsa-tail-mode`: the one virtual tail token for the cells the selection skipped, merged into the gated rows
+    // (no store when nothing was skipped: the pre-change bits). The merge reads the UN-ROTATED query, so a rotated
+    // cache's q goes back through the Hadamard first (qcur is dead after the attention).
+    if (st.qsa_tail != nullptr) {
+        try {
+            if (st.kv_rot) basalt::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);
+            basalt::kernels::qsa_tail_merge(qsa_attn_pools(st), st.qsa_tail, qsa_tail_mode(), s, b.ids, st.step, cap, 1,
+                                            b.qcur, b.q_full, b.attn32, /*out_f16*/ false, /*q_bf16*/ false, stream);
+        } catch (const std::exception& error) { err = v.name("qsa_tail") + ": " + error.what(); return false; }
+    }
     if (!w_attno->native_data) quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);
     if (w_attno->native_data) {
     if (!gemv_quantized(*w_attno, p_o, f_o, nullptr, b.attn_q8k, out,

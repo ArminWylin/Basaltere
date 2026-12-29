@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_tail.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/core/diag.hpp"
@@ -470,7 +471,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // the union path's epilogue also writes the o-projection's int8 activations into the bound plane
     // under TP the plane is filled after the attention, each row scaled by the full row's amax (both ranks' heads)
     const bool tp_rows = m.tp_sync != nullptr && !g.native_dense;
-    void* plane = !g.native_dense && !tp_rows ? m.gemm.i8_plane() : nullptr;
+    // `--qsa-tail-mode` merges the tail token into the FP16 rows after the attention, so no int8 plane may be
+    // quantized from the pre-merge rows (the o-projection reads m.attn_h instead).
+    const bool tail_on = st.qsa_tail != nullptr;
+    void* plane = !g.native_dense && !tp_rows && !tail_on ? m.gemm.i8_plane() : nullptr;
     if (m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
                                                m.qb, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,
                                                tp_bytes, m.cs, (int8_t*) plane,
@@ -501,6 +505,24 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
         if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, NH);
+    }
+    // `--qsa-tail-mode`: one virtual tail token per query row, merged into the gated FP16 rows, then the chunk's own
+    // post-RoPE K/V (un-rotated) into the layer's running sums. The sums are updated AFTER the attention, so this
+    // chunk's rows are not in their own statistics and the next chunk's cover exactly the prefix [0, p0 + T).
+    if (tail_on) {
+        const bool bf = m.qsa_bf16;
+        // the FP32 layout's fallback rotated m.q in place for a rotated cache: put the un-rotated query back
+        if (!bf && !gated && fused) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
+        const bool stats_ok = bf || (!st.kv_rot && !st.kv_hybrid);
+        if (stats_ok) {
+            const void* qrows = bf ? (const void*) m.qb : (const void*) m.q;
+            const void* grows = bf ? (const void*) m.Qfb : (const void*) m.Qf;
+            basalt::kernels::qsa_tail_merge(pools, st.qsa_tail, basalt::core::qsa_tail_mode(), s, m.sel_ids, m.steps_dev, m.cap, T,
+                                            qrows, grows, m.attn_h, /*out_f16*/ true, /*q_bf16*/ bf, m.cs);
+            const void* krows_v = bf ? (const void*) m.Kb : (const void*) m.Kc;
+            const void* vrows_v = bf ? (const void*) m.Vb : (const void*) m.Vc;
+            basalt::kernels::qsa_tail_accum(st.qsa_tail, basalt::core::qsa_tail_mode(), s, krows_v, vrows_v, T, /*bf16*/ bf, m.cs);
+        }
     }
     // the o-projection: from the plane the attention filled (rows_i8) or the TP rows filled, else from its FP16 rows
     if (tp_rows)

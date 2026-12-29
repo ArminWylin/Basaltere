@@ -341,6 +341,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
     // experimental test hook: an explicit selection budget overrides the model's own (set before any sizing)
     basalt::core::qsa_set_topk(o.qsa_top_k);
+    basalt::core::qsa_set_tail_mode(o.qsa_tail_mode);
+    struct QsaTailGuard {
+        ~QsaTailGuard() { basalt::core::qsa_set_tail_mode(0); }
+    } qsa_tail_guard;
     // --spec past the window's rows is refused here, before prompt lookup's bonus and the auto-sized cache rewrite
     // o.spec: validate_generation_options alone would read the already-narrowed value and pass --spec 100.
     if (const char* reason = cli::spec_window_error(o)) {
@@ -361,6 +365,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;
     if (const auto code = cli::validate_kv_xpool(o, split_mode)) return *code;
+    if (const auto code = cli::validate_qsa_tail(o, split_mode)) return *code;
     if (!o.kv_disk.empty()) o.conversation_cache_slots = 0;
     basalt::core::qsa_set_kv_xpool(o.kv_xpool);
     basalt::core::qsa_set_kv_resident(o.kv_resident);

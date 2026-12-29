@@ -18,6 +18,7 @@
 #include <string>
 
 namespace basalt::models::qwen4exp {
+
 namespace {
 constexpr float kRelaxedDraftingDefault = 0.5f;
 constexpr int kTopK = 10;                // the routed experts per token
@@ -153,6 +154,10 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::mmap_experts: o.mmap_experts = true; break;
     case Flag::kv_disk: o.kv_disk = text; break;
     case Flag::kv_xpool: o.kv_xpool = text == "on"; break;
+    case Flag::qsa_tail_mode:
+        o.qsa_tail_mode = text == "gaussian" ? QsaTailGaussian : text == "var" ? QsaTailVar
+                         : text == "mean" ? QsaTailMean : QsaTailOff;
+        break;
     case Flag::expert_residency: o.expert_residency = text; break;
     case Flag::qsa_top_k:
         if (value.number > 2048) {

@@ -39,6 +39,8 @@
 "                       one card, no --kv-disk)\n"
 "  --qsa-top-k N        experimental test hook: override the QSA selection budget in cells (0 = the model's own,\n"
 "                       2048); values above 2048 are refused\n"
+"  --qsa-tail-mode off|mean|var|gaussian  experimental: one virtual tail token for the QSA cells the selection skips (off, mean, var, gaussian);\n"
+"                       requires one card, --kv int8|nvfp4|fp16, --spec 0, and no --kv-disk, --kv-xpool, conversation or prompt cache\n"
 "  --serve              stay resident and take requests on stdin (the server's mode)\n"
 "  --exp NAME=VALUE[,...]  diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's\n"
 "                       logits on stderr; beside_loan=1 makes a prompt read beside decoding slots\n"

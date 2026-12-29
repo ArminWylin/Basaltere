@@ -13,6 +13,9 @@ inline constexpr int kFusedPrefillAuto = 0;   ///< when their fatter staging doe
 inline constexpr int kFusedPrefillOn = 1;     ///< always, when the pack covers them
 inline constexpr int kFusedPrefillOff = 2;    ///< never
 
+/// `--qsa-tail-mode`: the QSA sparse-attention tail correction (`kernels/qsa_tail.hpp`).
+enum QsaTailMode : int { QsaTailOff = 0, QsaTailMean = 1, QsaTailVar = 2, QsaTailGaussian = 3 };
+
 struct Options : CommonOptions {
     /// The forms the pack's weights are in, from its sections and its tensors' types (engine_run): the prompt path's
     /// readers and buffers follow them.
@@ -172,6 +175,8 @@ struct Options : CommonOptions {
     std::string expert_residency;
     /// `--qsa-top-k` (experimental test hook): the QSA selection budget in cells; 0 keeps the model's own (2048).
     int64_t qsa_top_k = model::flag_default::qsa_top_k;
+    /// `--qsa-tail-mode` (experimental): the sparse-attention tail correction; 0 off, 1 mean, 2 var, 3 gaussian.
+    int qsa_tail_mode = 0;
     /// Opt-in looped core adapter directory or safetensors file (`Looped-Qwen4-35B-A3B`). Empty = disabled.
     std::string loop_path;
     int64_t loop_depth = 0;                    ///< --loop-depth N (0 = adapter default num_passes)

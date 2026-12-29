@@ -271,6 +271,31 @@ std::optional<int> validate_kv_xpool(const Options& o, bool split_mode) {
     return std::nullopt;
 }
 
+const char* qsa_tail_error(const Options& o, bool split_mode) {
+    if (o.qsa_tail_mode == QsaTailOff) return nullptr;
+    if (o.kv != "int8" && o.kv != "nvfp4" && o.kv != "fp16")
+        return "--qsa-tail-mode supports --kv int8, nvfp4 or fp16";
+    if (!o.kv_disk.empty()) return "--qsa-tail-mode cannot be used with --kv-disk";
+    if (o.kv_xpool) return "--qsa-tail-mode cannot be used with --kv-xpool";
+    if (split_mode || o.diag_gpu_same || o.gpus.mode != basalt::program::GpuMode::One || o.gpus.cards.size() > 1)
+        return "--qsa-tail-mode runs on one card only (no --gpu-mode split/tensor/peer)";
+    if (o.spec > 0)
+        return "--qsa-tail-mode is not wired into the verify window path: use --spec 0";
+    if (o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0 || (o.serve && o.prompt_cache > 0) ||
+        o.prompt_cache_every > 0)
+        return "--qsa-tail-mode does not support conversation or prompt cache snapshots (the running sums are not "
+               "snapshotted: --conversation-cache-mib / --conversation-cache-disk-mib / --prompt-cache 0 under --serve)";
+    return nullptr;
+}
+
+std::optional<int> validate_qsa_tail(const Options& o, bool split_mode) {
+    if (const char* reason = qsa_tail_error(o, split_mode)) {
+        basalt::log::error("basalt generate", "%s", reason);
+        return 2;
+    }
+    return std::nullopt;
+}
+
 std::optional<int> lookup_window(const CommonOptions& o) {
     if (o.suffix_draft <= 0 || o.spec < 2 || o.mtp_max_t != 0) return std::nullopt;
     return std::min(o.spec + 2, o.spec > basalt::kernels::kGlueMaxT ? basalt::kernels::kVerifySegMaxT
