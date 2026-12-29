@@ -789,3 +789,11 @@ endif()
 # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
 # which is correct: an engine that targets one GPU should not report a pass for having no GPU.
 basalt_gpu_test(NAME cuda_device_selftest COMMAND basalt-device --selftest)
+
+# a split-pipeline window drained inside a round is backed again before the slot's next one (CPU only)
+add_executable(split_pipe_backing_test tests/program/split_pipe_backing_test.cpp)
+target_include_directories(split_pipe_backing_test PRIVATE src/program/serve include ${CMAKE_BINARY_DIR}/generated)
+target_link_libraries(split_pipe_backing_test PRIVATE serve_shared warnings)
+basalt_embed_manifest(split_pipe_backing_test)
+basalt_cpu_test(NAME split_pipe_backing_test COMMAND split_pipe_backing_test)
+set_tests_properties(split_pipe_backing_test PROPERTIES TIMEOUT 60)
