@@ -161,9 +161,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   prefix IDs. After an edit beyond that point the unchanged prefix can be restored and the revised document
   reused for another question. With the option off, ordinary document checkpoints work as before.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
-  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
-  16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With any number of slots on one card,
+  one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 5.9 KiB a position:
+  16,384 positions 95 MiB, 262,144 positions 1.5 GiB, 1,048,576 positions 5.9 GiB, besides 201 MiB of state a slot.
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8; the MTP block's stay FP8. With any number of slots on one card,
   or one slot beside a peer or in tensor mode, automatic expert copies can use the space for cells beyond 32768 positions until
   the conversation needs it (a peer primary only when its card supports lazy VMM backing for the KV array). The
   engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
