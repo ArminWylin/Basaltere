@@ -486,9 +486,9 @@ bool Runtime::batch_round() {
                 return draft_and_end_job(*prev, dp, /*card1_busy=*/true);
             }
         }
-        // Fallback / drain: finish the in-flight microbatch cleanly, then handle remaining slots normally below.
-        if (!drain_split_pipeline()) return false;
-        basalt::core::progress_at("batch window: the round (ending stopped slots, planning; on two cards also the first card's window)");
+        // Fallback / drain: finish the in-flight microbatch cleanly and end the round. The landed slots have moved past the
+        // positions backed for them: next_batch_window backs them before their next window.
+        return drain_split_pipeline();
     }
 
     std::vector<int> act;
