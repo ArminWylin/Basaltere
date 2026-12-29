@@ -163,7 +163,7 @@ struct Options : CommonOptions {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// --serve: also checkpoint a long prompt part at multiples of N tokens, its deepest ones (0 = turn boundaries only)
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
-    /// --kv-disk DIR: back streamed INT8 K/V blocks on disk in this directory (empty = off).
+    /// --kv-disk DIR: back streamed K/V blocks on disk in this directory (empty = off). --kv int8 or nvfp4.
     std::string kv_disk;
     /// `--kv-xpool` (experimental): prefix-biased host KV under `--kv-resident N` (first N cells VRAM-only,
     /// tail host-only with the biased host array). Default off: the legacy residency map over a full host copy.

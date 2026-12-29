@@ -1,8 +1,9 @@
-// include/basalt/models/qwen4exp/kernels/kv_disk.hpp - disk-backed extension of qwen4exp INT8 KV streaming.
+// include/basalt/models/qwen4exp/kernels/kv_disk.hpp - disk-backed extension of qwen4exp streamed KV (INT8, NVFP4).
 //
-// Keeps KvStreamMap + CLOCK residency unchanged on GPU, holds a small circular host ring for in-flight / recent INT8
-// blocks plus compact per-block FP16 scales in RAM, and stores committed 4096-byte INT8 K+V code blocks in one shared
-// DirectFile backing store on disk.
+// Keeps KvStreamMap + CLOCK residency unchanged on GPU, holds a small circular host ring for in-flight / recent blocks
+// (plus compact per-block FP16 scales in RAM for INT8), and stores committed 4096-byte K+V blocks in one shared
+// DirectFile backing store on disk. The disk page is one 4096-byte sector for every format: INT8 fills it with its
+// 2048 + 2048 B code halves, NVFP4 with its 1152 + 1152 B halves (inline E4M3 scales) and 1792 B of zero padding.
 #pragma once
 
 #include <atomic>
@@ -12,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -19,8 +21,30 @@
 
 namespace basalt::kernels {
 
-/// One committed INT8 KV block (K codes + V codes for 4 cells x 2 kv_heads x 256 dims = 4096 B).
+/// One committed KV block on disk: one 4096-byte sector (4 cells x 2 kv_heads x 256 dims).
 inline constexpr int64_t kKvDiskPageBytes = 4096;
+/// Whether `fmt` has a disk backing store: INT8 (codes + FP16 scale tables in RAM) or NVFP4 (scales inline).
+inline bool kv_disk_format(int fmt) { return fmt == kKvInt8 || fmt == kKvQ4; }
+/// One half (K or V) of a disk block in bytes: INT8 codes, or packed NVFP4 groups with their inline E4M3 scales.
+/// 0 for a format without a disk store.
+inline int64_t kv_disk_half_code_bytes(const QsaShapes& s, int fmt) {
+    const int64_t rows = (int64_t) s.n_head_kv * (int64_t) s.page_size;
+    if (fmt == kKvInt8) return rows * (int64_t) s.head_dim;   // 2048 at head_dim 256
+    if (fmt == kKvQ4) return rows * (int64_t) (s.head_dim / QK4_0) * (int64_t) sizeof(block_q4_0);   // 1152
+    return 0;
+}
+/// One half's FP16 scale run in bytes: INT8 only (one scale per 64 values); NVFP4 carries its scales inline.
+inline int64_t kv_disk_half_scale_bytes(const QsaShapes& s, int fmt) {
+    if (fmt != kKvInt8) return 0;
+    return (int64_t) s.n_head_kv * (int64_t) s.page_size * (int64_t) (s.head_dim / KV_Q8_GROUP) * (int64_t) sizeof(uint16_t);
+}
+/// Byte offset of `block_id` of `layer` in the backing file: one 4096 B sector per block, layers contiguous, so
+/// every offset is a multiple of DirectFile::alignment().
+inline uint64_t kv_disk_file_offset(int layer, int64_t max_blocks, int64_t block_id) {
+    return (uint64_t) ((int64_t) layer * max_blocks + block_id) * (uint64_t) kKvDiskPageBytes;
+}
+/// Host ring slot of `block_id`: the un-flushed blocks live in the circular ring of `ring_blocks` blocks.
+inline int64_t kv_disk_ring_slot(int64_t block_id, int64_t ring_blocks) { return block_id % ring_blocks; }
 /// Default per-layer circular host ring capacity in blocks (512 blocks = 2048 tokens).
 inline constexpr int64_t kKvDiskDefaultRingBlocks = 512;
 /// Maximum distinct blocks a single 8-row verify window (main's widest: 8 queries x 514 blocks) can select: the
@@ -76,9 +100,9 @@ struct KvDiskDevCtl {
     int32_t prep_failed = 0;
     int32_t wait_failed = 0;
 };
-inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_blocks, int64_t staging_blocks) {
-    const uint64_t scale_elems = (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) (s.head_dim / KV_Q8_GROUP);
-    const uint64_t half_scale_bytes = scale_elems * 2;   // FP16 scales, K and V
+inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int fmt, int n_layers, int64_t max_blocks,
+                                 int64_t staging_blocks) {
+    const uint64_t half_scale_bytes = (uint64_t) kv_disk_half_scale_bytes(s, fmt);   // FP16 scales, K and V (INT8 only)
     KvDiskBytes b;
     b.pinned = sizeof(KvDiskDoorbell) + (uint64_t) staging_blocks * 2 * sizeof(int32_t) +
                (uint64_t) staging_blocks * kKvDiskPageBytes +
@@ -104,6 +128,7 @@ struct KvDiskDev {
     const volatile int64_t* flushed_blocks = nullptr;   ///< mapped [1] device pointer for this layer
     int half_code_bytes = 0;
     int half_scale_bytes = 0;
+    int fmt = kKvInt8;   ///< KvFormat of the stored blocks: kKvInt8 (codes + scales) or kKvQ4 (NVFP4, inline scales)
 };
 
 struct KvDiskCounters {
@@ -125,14 +150,16 @@ public:
     KvDiskBacking(const KvDiskBacking&) = delete;
     KvDiskBacking& operator=(const KvDiskBacking&) = delete;
 
-    /// Initializes the backing file in `dir`, shared staging buffers, and the host I/O worker.
-    bool init(const std::string& dir, int n_layers, int64_t max_blocks, const QsaShapes& s, std::string& err,
+    /// Initializes the backing file in `dir` for `fmt` (kKvInt8 or kKvQ4), shared staging buffers, and the host I/O
+    /// worker.
+    bool init(const std::string& dir, int fmt, int n_layers, int64_t max_blocks, const QsaShapes& s, std::string& err,
               int64_t ring_blocks = kKvDiskDefaultRingBlocks, int64_t staging_blocks = kKvDiskMaxWindowBlocks);
 
     /// Stops the worker, releases CUDA/host buffers, and closes the backing file (DirectFile cleans it up on close).
     void release();
 
-    /// Registers one layer's host circular ring pointers (CPU-accessible host addresses) and allocates scale tables.
+    /// Registers one layer's host circular ring pointers (CPU-accessible host addresses) and allocates its scale
+    /// tables when the format has them (INT8). NVFP4 passes null scale pointers: its scales are inline in the blocks.
     bool register_layer(int layer, int8_t* ring_k, int8_t* ring_v, uint16_t* ring_ks, uint16_t* ring_vs,
                         std::string& err);
 
@@ -223,6 +250,7 @@ private:
     int64_t ring_blocks_ = 0;
     int64_t staging_blocks_ = 0;
     QsaShapes shapes_{};
+    int fmt_ = kKvInt8;
     int half_code_bytes_ = 0;
     int half_scale_bytes_ = 0;
     int half_scale_elems_ = 0;
@@ -274,11 +302,11 @@ void kv_stream_resolve_disk(KvStreamMap m, const QsaAttnPools& slots, const KvHo
                             int layer, const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap,
                             const QsaShapes& s, void* stream);
 
-/// Packs `count` INT8 KV blocks from `stage[stage_off..stage_off+count)` into `disk.stage_codes` / `disk.stage_scales`.
+/// Packs `count` KV blocks from `stage[stage_off..stage_off+count)` into `disk.stage_codes` / `disk.stage_scales`.
 void kv_disk_pack_from_stage(const QsaAttnPools& stage, int64_t stage_off, int64_t count, const KvDiskDev& disk,
                              void* stream);
 
-/// Unpacks `count` INT8 KV blocks from `disk.stage_codes` / `disk.stage_scales` into `stage[stage_off..stage_off+count)`.
+/// Unpacks `count` KV blocks from `disk.stage_codes` / `disk.stage_scales` into `stage[stage_off..stage_off+count)`.
 void kv_disk_unpack_to_stage(const QsaAttnPools& stage, int64_t stage_off, int64_t count, const KvDiskDev& disk,
                              void* stream);
 
@@ -286,8 +314,9 @@ void kv_disk_unpack_to_stage(const QsaAttnPools& stage, int64_t stage_off, int64
 void kv_disk_unpack_selected(const QsaAttnPools& stage, int64_t count, const KvDiskDev& disk, void* stream);
 
 /// Marks in `block_mask` the blocks of `[0, n_blocks)` that the selections name, then copies the marked blocks that
-/// `resident` holds into `stage` and unmarks them: the blocks left are the ones to read. False on a CUDA error.
-bool kv_disk_select_blocks(const QsaAttnPools& stage, const QsaAttnPools& resident, const QsaShapes& s,
+/// `resident` holds into `stage` and unmarks them: the blocks left are the ones to read. `fmt` is the stored format
+/// (kKvInt8 or kKvQ4). False on a CUDA error.
+bool kv_disk_select_blocks(const QsaAttnPools& stage, const QsaAttnPools& resident, const QsaShapes& s, int fmt,
                            int64_t n_blocks, int64_t rows, int64_t cap, const int32_t* ids, const int32_t* steps,
                            uint32_t* block_mask, void* stream);
 

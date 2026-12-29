@@ -104,7 +104,9 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
     const uint16_t d = FP4 ? fp4_group(x, t, byte) : q4_group(x, t, byte);
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
-    const long long hblk = pos / page_size - host.host_block0;
+    // disk-backed KV: the host copy is a circular ring of `ring_blocks` blocks (as kv_q8.cu's append does)
+    const long long hblk = host.ring_blocks > 0 ? ((pos / page_size) % host.ring_blocks)
+                                                : (pos / page_size) - host.host_block0;
     if (host.k_q4 != nullptr && hblk >= 0)
         q4_store(is_v ? host.v_q4 : host.k_q4, (hblk * kv_heads + h) * page_size + (pos % page_size), b, t, d, byte);
 }
@@ -125,7 +127,8 @@ __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
     const uint16_t d = FP4 ? fp4_group(x, th, byte) : q4_group(x, th, byte);
     const long long page = (long long) table[pos / page_size];
     const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-    const long long hblk = pos / page_size - host.host_block0;
+    const long long hblk = host.ring_blocks > 0 ? ((pos / page_size) % host.ring_blocks)
+                                                : pos / page_size - host.host_block0;
     const long long hrow = (hblk * kv_heads + h) * page_size + (pos % page_size);
     if (page >= 0) q4_store(is_v ? v_q4 : k_q4, (page * kv_heads + h) * page_size + (pos % page_size), b, th, d, byte);
     if (host.k_q4 != nullptr && hblk >= 0) q4_store(is_v ? host.v_q4 : host.k_q4, hrow, b, th, d, byte);
@@ -158,7 +161,8 @@ __global__ void kv_append_fp4_bf16_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
     const long long page = (long long) table[pos / page_size];
     const long long vram_row = (page * kv_heads + h) * page_size + (pos % page_size);
     const long long id_row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-    const long long hblk = pos / page_size - host.host_block0;
+    const long long hblk = host.ring_blocks > 0 ? ((pos / page_size) % host.ring_blocks)
+                                                : pos / page_size - host.host_block0;
     const long long hrow = (hblk * kv_heads + h) * page_size + (pos % page_size);
 
     uint8_t* const vram_pool = is_v ? v_q4 : k_q4;
