@@ -163,6 +163,8 @@ int cache_size(Context& context) {
     profile_blobs.reserve(profile.size());
     for (const auto& pr : profile) profile_blobs.push_back((int64_t) ex_lay_all.blob_size(pr.first, pr.second));
     int64_t auto_cache_budget_bytes = -1;
+    // what the start still loads after the cache (the verify windows, the graphs, the first requests' rings)
+    int64_t vproxy_hold_b = -1;
     if (o.expert_cache < 0) {
         // the prompt path's cuBLAS handle is made now, so the free figure below already has its device memory out
         if (o.serve && o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err)) return fatal_start_error(err);
@@ -359,6 +361,7 @@ int cache_size(Context& context) {
         o.first_request_bytes = first_b;
         int64_t late_b = (int64_t) (lb.held() - lb.draft_bind) + gs_b + first_b + extra_pin_b + lptune_b;
         int64_t reserve = reserve_b + prefill_b + draft_bind + late_b;
+        vproxy_hold_b = draft_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
         if (context.prepare_dmtp) {
             // Never trade resident experts for the drafter's conservative peak estimate.
@@ -677,6 +680,21 @@ int cache_size(Context& context) {
             basalt::log::warn("basalt generate", "expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
                                  "page file lets it use more of the free VRAM",
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
+    }
+    // The verify head's 2-bit Q6_K copy is a decode speed-up, and the exact head runs without it with the same
+    // answers: it is taken only from VRAM left over after the expert cache and what the start still loads, so it
+    // never displaces a cache slot or the prompt chunk (an explicit cache takes it only when every expert is resident).
+    if (const uint64_t pb = native_head.vproxy_want_bytes(); pb > 0) {
+        const int64_t reserve_b = (int64_t) o.vram_reserve_mib << 20;
+        const bool all_resident = !profile.empty() && o.expert_cache >= (int) profile.size();
+        const int64_t hold_b = vproxy_hold_b >= 0 ? vproxy_hold_b : (all_resident ? 0 : INT64_MAX);
+        size_t avail_b = 0, total_b = 0;
+        if (hold_b != INT64_MAX && free_after_reserve((size_t) reserve_b, &avail_b, &total_b) == cudaSuccess &&
+            (int64_t) avail_b >= hold_b + (int64_t) pb) {
+            std::string verr;
+            if (!native_head.open_vproxy(verr))
+                basalt::log::warn("basalt generate", "the verify head's 2-bit copy: %s; the exact head runs", verr.c_str());
+        }
     }
     // the slots wholly or partly under the KV's part of the elastic tail: the ones a full context takes back (the rest
     // of the tail pays for the reserve and headroom only when VRAM is short, so its experts are planned as held)

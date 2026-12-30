@@ -54,8 +54,14 @@ public:
     /// Bytes of one vocabulary row.
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
     /// A Q6_K head's 2-bit copy for the verify window's two-stage head (q6k_vhead); null for other types or when it
-    /// did not fit.
+    /// was not taken.
     const void* vproxy() const { return vproxy_; }
+    /// Bytes the 2-bit copy would take now: 0 for a head that is not a Q6_K shape this build screens, or one already
+    /// holding its copy.  The copy is optional - without it the exact head runs, with the same answers.
+    uint64_t vproxy_want_bytes() const;
+    /// Takes the 2-bit copy when the caller has the VRAM left over for it (the expert cache is sized, then this):
+    /// allocates it and packs it from the landed rows.  False with `err` when it did not fit (the exact head runs).
+    bool open_vproxy(std::string& err);
     /// A Q8_0 head held as bit planes (q80_vhead.hpp): weights() is in that layout for every reader.
     bool planes() const { return planes_; }
     /// finish() rewrites this head into bit planes: what sizing before finish counts with.
