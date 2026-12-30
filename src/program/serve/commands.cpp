@@ -211,6 +211,7 @@ Flow Runtime::dispatch() {
         // waits for the WAKE
         if (!asleep) {
             const BusyScope busy_scope("idle KV ceiling");
+            vram_commit_sweep();   // Windows: the commit the GPU allocations made since the last sweep are charged
             kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
         }
         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would

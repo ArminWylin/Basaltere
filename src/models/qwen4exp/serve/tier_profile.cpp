@@ -11,6 +11,8 @@ void Session::between_requests() {
     e_.save_profile("periodic");
 }
 
+void Session::vram_commit_sweep() { e_.vram_commit_sweep(); }
+
 // write the learned profile (between requests and at QUIT).  A swap or async loan return still in flight counts as
 // done - its expert is resident once the copy lands.  `why`: for the log.
 void Engine::save_profile(const char* why) {

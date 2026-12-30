@@ -50,6 +50,7 @@ public:
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
     basalt::model::Result prepare() override;
     void between_requests() override;
+    void vram_commit_sweep() override;
     int batch_rows() const override;
     int batch_capacity() const override;
     int round_rows(int slots) const override;
