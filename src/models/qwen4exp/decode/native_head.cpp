@@ -116,11 +116,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
-        // the verify head's 2-bit copy (packed by finish(); without it the exact head runs), held now with the rows
-        if (type_ == 14 && basalt::kernels::q6k_vhead_supported((int) n_in, (int) n_out, 1)) {
-            if (cudaMalloc(&vproxy_, basalt::kernels::q6k_vproxy_bytes((int) n_in, n_out)) != cudaSuccess) vproxy_ = nullptr;
-            cudaGetLastError();
-        }
+        // the verify head's 2-bit copy is taken by open_vproxy() once the expert cache is sized (it never displaces a
+        // cache slot or the prompt chunk; without it the exact head runs)
         return true;
     } catch (const std::exception& error) {
         err = std::string("native head: ") + error.what();
@@ -207,6 +204,31 @@ bool NativeHead::finish(std::string& err) {
         }
         cudaGetLastError();
     }
+    return true;
+}
+
+uint64_t NativeHead::vproxy_want_bytes() const {
+    if (vproxy_ != nullptr || !loaded() || type_ != 14) return 0;
+    return basalt::kernels::q6k_vhead_supported(n_in_, n_out_, 1) ? basalt::kernels::q6k_vproxy_bytes(n_in_, n_out_) : 0;
+}
+
+bool NativeHead::open_vproxy(std::string& err) {
+    if (vproxy_want_bytes() == 0) return true;   // already held, or a shape this build does not screen
+    const size_t bytes = basalt::kernels::q6k_vproxy_bytes(n_in_, n_out_);
+    void* p = nullptr;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "no VRAM for the Q6_K verify head's " + std::to_string(bytes >> 20) + " MiB 2-bit copy";
+        return false;
+    }
+    basalt::kernels::q6k_vproxy_pack(weights_, n_in_, n_out_, p, nullptr);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFree(p);
+        err = "the Q6_K verify head's 2-bit copy did not pack";
+        return false;
+    }
+    vproxy_ = p;
     return true;
 }
 
