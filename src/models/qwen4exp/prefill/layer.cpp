@@ -47,8 +47,12 @@ static int64_t hc_slice_tokens(int64_t D, int64_t LR, bool bf) {
     if (l2 <= 0) return kMaxSlice;
     // Keep R, xq/xn16, lo, lq/lo16, and the hc_down/hc_up weights resident in L2 across
     // hc_read -> hc_down -> gr_up_mix so intermediates do not round-trip through DRAM.
+    // If L2 cannot even fit the weights plus a 256-token slice (e.g. 3-6 MiB L2 cards),
+    // slicing re-reads the weights from DRAM and drops hc_down into thin_kernel for no L2 gain.
     const int64_t bytes_per_tok = D * (bf ? 4 : 3) + LR * (bf ? 6 : 5);
     const int64_t weight_bytes = 2 * D * LR * (bf ? 2 : 1);
+    // A slice narrower than the floor costs more in repeated weight reads than the L2 traffic saves: take the largest.
+    if ((int64_t) l2 * 17 / 20 - weight_bytes < kMinSlice * bytes_per_tok) return kMaxSlice;
     int64_t target = ((int64_t) l2 * 17 / 20 - weight_bytes) / bytes_per_tok;
     target = (target / 128) * 128;   // align to gr_up_mix's 128-token tile
     if (target < kMinSlice) target = kMinSlice;
@@ -158,7 +162,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 err = "prefill: " + r_su + " is not a resident BF16 tensor of the hc shape";
                 return false;
             }
-            const int64_t step = hc_read_step(T, hc_slice_tokens(D, LR, rbf), rbf, r_write && r_cb.Dm != nullptr, LR, g.n_expert);
+            const int64_t step = hc_read_step(T, hc_slice_tokens(T, D, LR, rbf), rbf, r_write && r_cb.Dm != nullptr, LR, g.n_expert);
             uint8_t* const plane = (uint8_t*) m.gemm.i8_plane();
             for (int64_t r = 0; r < T; r += step) {
                 int64_t nr = std::min<int64_t>(step, T - r);
