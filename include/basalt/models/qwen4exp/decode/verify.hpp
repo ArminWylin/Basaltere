@@ -801,6 +801,8 @@ private:
     // decode kernels (the device-planned tail's and the host-planned windows' groups too)
     int tile_type(int64_t l) const;
     int tile_format(int64_t l) const;   // the layer's tile format whatever the residency (tile_type's, before the all-resident gate)
+    /// One card holds every layer and expert, with no peer: the state a solo window's single-card paths keep to.
+    bool alone() const;
     // the zero-doorbell graph's routed experts of layer l on the tiles
     bool tile_layer(int64_t l) const { return ar_on() && tile_type(l) != 0; }
     float* hit_xs_ = nullptr;

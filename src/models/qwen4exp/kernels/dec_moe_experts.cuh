@@ -246,7 +246,8 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     X(12, 13) X(8, 13) X(13, 13) \
     X(23, 12) X(12, 12) X(14, 12) X(13, 12) \
     X(10, 23) X(11, 23) X(12, 23) X(23, 23) X(11, 12) \
-    X(29, 21) X(18, 23)
+    X(29, 21) X(18, 23) X(21, 23)   // IQ1_M / IQ3_S, Q5_K / Q5_K (issue #66), IQ3_XXS / IQ4_XS,
+                                     // and IQ3_S gate/up with IQ4_XS down (Unsloth's UD-IQ3_XXS)
 // the mixed gate/up layers (GU_MIX) as (gate, up) for gate/up dispatch and (gate, up, down) for supported triples
 #define DM_MIX_GU_FMTS(X) X(22, 16) X(13, 12) X(12, 13) X(18, 23) X(23, 12)
 #define DM_MIX(X) X(22, 16, 42) X(13, 12, 12) X(12, 13, 12) X(13, 12, 13) X(12, 13, 13) \

@@ -7,4 +7,6 @@
 
 namespace basalt::kernels {
 const void* dm_peer_fn_exl3() { return (const void*) dm_peer_kernel<true, false, true>; }
+// the kernel's per-warp band staging (dec_moe_peer.cuh's exl_wsmem), taken from the dynamic shared memory
+int dm_peer_exl_smem() { return 8 * 2 * 4 * 32 * (int) sizeof(uint32_t); }
 }  // namespace basalt::kernels

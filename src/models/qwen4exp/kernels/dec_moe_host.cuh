@@ -289,9 +289,15 @@ static const void* dm_peer_kernel_for(bool mix, bool tile, bool exl) {
     return tile ? dm_peer_fn_tile(mix) : exl ? dm_peer_fn_exl3() : mix ? dm_peer_fn_mix() : dm_peer_fn_rings();
 }
 
-// the tile kernels' dynamic shared memory, set on the current device before an occupancy query or a launch
-static bool dm_peer_tile_prepare(const void* fn) {
-    return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, dm_peer_tile_smem()) == cudaSuccess;
+// the dynamic shared memory of the builds that take it (the tile items' stages, the EXL3 bands' per-warp staging):
+// set on the current device before an occupancy query or a launch
+static size_t dm_peer_smem_bytes(bool tile, bool exl) {
+    return (size_t) (tile ? dm_peer_tile_smem() : (exl ? dm_peer_exl_smem() : 0));
+}
+static bool dm_peer_smem_prepare(const void* fn, bool tile, bool exl) {
+    const size_t bytes = dm_peer_smem_bytes(tile, exl);
+    if (bytes == 0) return true;
+    return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes) == cudaSuccess;
 }
 
 bool dec_moe_peer_tile_ok() {
@@ -306,13 +312,13 @@ size_t dec_moe_xh_bytes(int n_embd) { return (size_t) kVerifyDmMaxRows * n_embd 
 int dec_moe_peer_blocks(bool tile, bool mix, bool exl) {
     int dev = 0, sms = 0, coop = 0, per = 0;
     const void* fn = dm_peer_kernel_for(mix, tile, exl);   // the mixer split's kernel takes fewer blocks a multiprocessor
-    if (tile && !dm_peer_tile_prepare(fn)) {
+    if (!dm_peer_smem_prepare(fn, tile, exl)) {
         cudaGetLastError();
         return 0;
     }
     if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess ||
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, fn, kDmThreads, tile ? (size_t) dm_peer_tile_smem() : 0) != cudaSuccess) {
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, fn, kDmThreads, dm_peer_smem_bytes(tile, exl)) != cudaSuccess) {
         cudaGetLastError();
         return 0;
     }
@@ -329,12 +335,12 @@ bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool til
         const int cap = dec_moe_peer_blocks(tile, true, exl);
         if (cap > 0) blocks = std::min(blocks, cap);
     }
-    if (tile && !dm_peer_tile_prepare(fn)) {
+    if (!dm_peer_smem_prepare(fn, tile, exl)) {
         basalt::log::error("basalt", "dec_moe_peer_launch: %s", cudaGetErrorString(cudaGetLastError()));
         return false;
     }
     const cudaError_t e = cudaLaunchCooperativeKernel(fn, dim3((unsigned) blocks), dim3(kDmThreads), params,
-                                                      tile ? (size_t) dm_peer_tile_smem() : 0, (cudaStream_t) stream);
+                                                      dm_peer_smem_bytes(tile, exl), (cudaStream_t) stream);
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "dec_moe_peer_launch: %s", cudaGetErrorString(e));
         return false;

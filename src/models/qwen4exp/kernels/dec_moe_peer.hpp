@@ -13,4 +13,6 @@ const void* dm_peer_fn_exl3();
 const void* dm_peer_fn_tile(bool mix);
 /// Dynamic shared memory the tile builds' items take.
 int dm_peer_tile_smem();
+/// Dynamic shared memory the EXL3 build's per-warp band staging takes.
+int dm_peer_exl_smem();
 }  // namespace basalt::kernels
