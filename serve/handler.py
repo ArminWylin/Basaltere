@@ -16,8 +16,8 @@ from serve import web_files
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
-from serve.security import (frame_ancestors, host_allowed, key_matches, may_edit, origin_allowed, page_origin,
-                            peer_of, remote_reason)
+from serve.security import (frame_ancestors, host_allowed, key_matches, loopback_request, may_edit, origin_allowed,
+                            page_origin, peer_of, remote_reason)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow, replace_surrogates
@@ -85,6 +85,7 @@ OWN_PAGE_ROUTES = {
     "/api/salty/propose": "a config change can be proposed",
     "/api/salty/save": "the config can be changed",
     **CONFIG_ROUTES,
+    "/shutdown": "the server can be stopped gracefully",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -112,7 +113,7 @@ WEB_PATHS = frozenset({
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
-    "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
+    "/load", "/unload", "/sleep", "/wake", "/pause", "/shutdown", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trim", "/v1/trace", "/v1/cache/clear",
 })
 WEB_PREFIXES = ("/web/", "/fonts/")
@@ -598,6 +599,11 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             own_what = OWN_PAGE_ROUTES.get(path)
             if own_what is not None and not self._own_page(own_what):
                 return
+            # Without an API key /shutdown answers only this machine: any client that can reach the port could
+            # otherwise end the process, and nothing could start it again remotely.
+            if path == "/shutdown" and not shared.api_key and not loopback_request(self.client_address, self.headers):
+                self._json(403, {"error": {"message": "/shutdown needs the configured API key unless the request comes from this machine (loopback)"}})
+                return
             if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
                 return
             if path == "/api/monitor/clear":
@@ -665,6 +671,14 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     result = router.pause(unload)
                     self._json(200, {"status": "paused"} if result == "paused"
                                 else {"status": "paused", "unload": result})
+                    return
+                if path == "/shutdown":
+                    if req:
+                        raise ValueError("send an empty JSON object")
+                    self._json(200, {"status": "stopping"})
+                    stop = getattr(self.server, "stop_request", None)
+                    if stop is not None:
+                        stop.set()      # main() raises KeyboardInterrupt on its own loop: Ctrl+C's exit path
                     return
                 if path.startswith("/v1/responses/"):        # nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "

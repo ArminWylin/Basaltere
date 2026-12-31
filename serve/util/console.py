@@ -56,14 +56,40 @@ def palette() -> dict[str, str]:
     return TRUECOLOR if os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit") else ANSI
 
 
+def _windows_vt(stream) -> bool:
+    """Whether this Windows console stream will render ANSI escapes: ENABLE_VIRTUAL_TERMINAL_PROCESSING must be set on
+    the console handle (a plain cmd.exe prints the ESC byte as "←" otherwise).  Turns it on when it is off; False when
+    the handle is not a console or the console refuses the mode, so the caller falls back to plain text."""
+    try:
+        import msvcrt
+        handle = msvcrt.get_osfhandle(stream.fileno())
+    except Exception:
+        return True   # not a Windows console handle (a pty or a test double): ANSI is the default there
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        mode = ctypes.c_uint32()
+        if not k32.GetConsoleMode(ctypes.c_void_p(handle), ctypes.byref(mode)):
+            return True   # a pipe-backed terminal (mintty, ConPTY): it renders ANSI itself
+        vt = 0x0004   # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        if mode.value & vt:
+            return True
+        return bool(k32.SetConsoleMode(ctypes.c_void_p(handle), mode.value | vt))
+    except Exception:
+        return False
+
+
 def color_on(stream=None) -> bool:
     """Check the destination so redirected output and TERM=dumb stay plain."""
     if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
         return False
+    s = sys.stdout if stream is None else stream
     try:
-        return (sys.stdout if stream is None else stream).isatty()
+        if not s.isatty():
+            return False
     except (AttributeError, ValueError):
         return False
+    return _windows_vt(s) if os.name == "nt" else True
 
 
 def _wrap(text: str, role: str, colors: dict[str, str]) -> str:
