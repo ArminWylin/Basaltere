@@ -892,6 +892,9 @@ private:
 /// the copy itself (the key is returned); its bytes are copied from the table in `reads`' pass.  nullptr: no such
 /// copy, or no VRAM.
 const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows, int cols, LoadPlan& reads);
+/// Places the 8-bit copies of the pack's hyper-connection matrices when it holds those only as FP8 rows
+/// (hc8_synthesized): every matrix hc8_all() names that the table does not hold yet is adopted here.
+bool hc8_place_from_fp8(WeightTable& wt, LoadPlan& reads, std::string& err);
 /// The pack's hc_fp8 matrices (the 2048-wide shape's only form of the hyper-connection down and up matrices): the
 /// device bytes of the copies a card holding the layers [lb, le) places (those layers' and the head's, not the draft
 /// layer's).
