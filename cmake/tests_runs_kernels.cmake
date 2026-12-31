@@ -250,6 +250,12 @@ target_include_directories(e4m3_cvt_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/i
 target_link_libraries(e4m3_cvt_parity PRIVATE ${_gpu_runtime_target})
 basalt_gpu_test(NAME e4m3_cvt_parity COMMAND e4m3_cvt_parity)
 set_tests_properties(e4m3_cvt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+add_executable(kv_fp4_parity tests/kernels/kv_fp4_parity.cu)
+set_target_properties(kv_fp4_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(kv_fp4_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(kv_fp4_parity PRIVATE ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_fp4_parity COMMAND kv_fp4_parity)
+set_tests_properties(kv_fp4_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(gqa_attn_parity
     tests/kernels/gqa_attn_parity.cpp
     tests/kernels/gqa_attn_parity_window.cpp)
