@@ -114,6 +114,7 @@ size_t fp4_x_bytes(size_t tokens, int64_t ne);
 size_t fp4_h_bytes(size_t rows);
 bool fp4_every_layer();
 size_t group_rows_cap(size_t T);
+size_t dm_floats(size_t T, bool fp4_fused);
 Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t n_expert);
 Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_expert);
 

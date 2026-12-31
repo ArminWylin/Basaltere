@@ -179,6 +179,14 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME moe_fp4_ada_test COMMAND moe_fp4_ada_test)
   set_tests_properties(moe_fp4_ada_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+  # the GPU block plan of the resident NVFP4 prefill (layers travel as kernel arguments)
+  if(BASALT_CUDA_CC EQUAL 80 OR BASALT_CUDA_CC EQUAL 86 OR BASALT_CUDA_CC EQUAL 89)
+    add_executable(resident_plan_test tests/kernels/resident_plan_test.cpp)
+    target_link_libraries(resident_plan_test PRIVATE prefill_fp4 ${_gpu_runtime_target})
+    basalt_gpu_test(NAME resident_plan_test COMMAND resident_plan_test)
+    set_tests_properties(resident_plan_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  endif()
+
   # the NVFP4 expert batch on the TMA kernels at 2048 / 512 against CPU references, rows bitwise under another routing
   add_executable(moe_fp4_tma_test tests/kernels/moe_fp4_tma_test.cpp)
   target_link_libraries(moe_fp4_tma_test PRIVATE prefill_fp4 ggml_quants ${_gpu_runtime_target})
