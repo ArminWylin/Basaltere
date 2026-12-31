@@ -9,6 +9,8 @@
 
 #include <cuda_runtime.h>
 
+#include "basalt/kernels/e4m3.cuh"
+
 #if defined(__CUDACC_VER_MAJOR__) && \
     (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)) && \
     (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000)
@@ -35,12 +37,32 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
     return h;
 }
 
+/// one E4M3FN byte as exact bf16 bits (software fallback for sm_80/sm_86 without hardware FP8 cvt)
+__device__ __forceinline__ unsigned e4m3_to_bf16_sw(unsigned c) {
+    const unsigned s = (c & 0x80u) << 8;
+    const unsigned a = c & 0x7fu;
+    if (a == 0u) return s;
+    if (a == 0x7fu) return s | 0x7fc0u;
+    const unsigned e = a >> 3;
+    const unsigned m = a & 7u;
+    if (e == 0u) {
+        const unsigned p = 31u - __clz(m);
+        const unsigned nm = (m << (3u - p)) & 7u;
+        return s | ((118u + p) << 7) | (nm << 4);
+    }
+    return s | ((e + 120u) << 7) | (m << 4);
+}
+
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
 __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     unsigned f;
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
     return f16x2_bf16x2(f);
+#else
+    return e4m3_to_bf16_sw(x & 0xffu) | (e4m3_to_bf16_sw((x >> 8) & 0xffu) << 16);
+#endif
 }
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
@@ -139,10 +161,14 @@ __device__ __forceinline__ void e2m1x16_bf16x2_scaled(uint2 w, unsigned scale, u
     e2m1x8_bf16x2_scaled(w.x, sc, *reinterpret_cast<unsigned(*)[4]>(h));
     e2m1x8_bf16x2_scaled(w.y, sc, *reinterpret_cast<unsigned(*)[4]>(h + 4));
 #else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     unsigned f;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"((unsigned short) scale));
     float s;
     asm("{ .reg .f16 l, u; mov.b32 {l, u}, %1; cvt.f32.f16 %0, l; }" : "=f"(s) : "r"(f));
+#else
+    const float s = e4m3_f32(scale);
+#endif
     // magnitudes 0, .5 | 1, 1.5 | 2, 3 | 4, 6 as bf16 pairs; a doubling is one exponent step (none of a zero scale)
     const unsigned one = __float_as_uint(s) >> 16, step = s == 0.0f ? 0u : 0x00800080u;
     const unsigned t23 = one | (__float_as_uint(s * 1.5f) & 0xffff0000u);
