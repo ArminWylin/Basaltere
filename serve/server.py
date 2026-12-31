@@ -750,8 +750,12 @@ def main() -> int:
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout, pool_spread=a.pool_spread,
                     session_dates_path=modelfile.cache_root() / "session-dates.json")
+    stop_request = threading.Event()       # POST /shutdown: the loop below takes Ctrl+C's exit path
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen,
                   no_ui=bool(getattr(a, "no_ui", False)))
+    httpd.stop_request = stop_request
+    if getattr(httpd, "web", None) is not None:
+        httpd.web.stop_request = stop_request
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
     stats_part = "" if getattr(a, "no_ui", False) else f"  stats {page}"
@@ -941,9 +945,14 @@ def main() -> int:
     except (ValueError, OSError, AttributeError):         # not the main thread
         pass
     rc = 0
+    via_http = False
     try:
         while True:
             time.sleep(1)                               # a timed wait keeps Ctrl+C deliverable
+            if stop_request.is_set():                   # POST /shutdown: the same exit path as Ctrl+C
+                via_http = True
+                print("[server] stopping on shutdown request (Ctrl+C again to force)", flush=True)
+                raise KeyboardInterrupt
             first = registry.slots[0].svc
             if registry.fatal is not None:              # the checks of the whole start failed
                 rc = 2
@@ -954,7 +963,7 @@ def main() -> int:
                 raise KeyboardInterrupt
     except KeyboardInterrupt:
         stopped.set()
-        if not rc:
+        if not rc and not via_http:
             print("[server] stopping (Ctrl+C again to force)", flush=True)
         services = list(router.services)
         closers = [router.stop, httpd.shutdown]

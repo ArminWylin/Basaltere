@@ -160,3 +160,48 @@ class ConsoleStyling(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WindowsConsoleVt(unittest.TestCase):
+    """A Windows console only renders ANSI when ENABLE_VIRTUAL_TERMINAL_PROCESSING is set: color_on turns it on, and
+    falls back to plain text when the console refuses it (a pre-Windows-10 console) or the handle is not a console."""
+
+    @unittest.skipUnless(os.name == "nt", "Windows console API")
+    def test_color_on_enables_vt_or_falls_back_plain(self):
+        import ctypes
+        import msvcrt
+        from serve.util import console
+
+        class K32:
+            def __init__(self, mode, is_console=True, set_ok=True):
+                self.mode, self.is_console, self.set_ok, self.set_calls = mode, is_console, set_ok, []
+            def GetConsoleMode(self, handle, p):
+                if not self.is_console:
+                    return 0
+                ctypes.cast(p, ctypes.POINTER(ctypes.c_uint32))[0] = self.mode
+                return 1
+            def SetConsoleMode(self, handle, mode):
+                self.set_calls.append(mode)
+                if not self.set_ok:
+                    return 0
+                self.mode = mode
+                return 1
+
+        class Tty2:
+            def isatty(self): return True
+            def fileno(self): return 1
+
+        with mock.patch.dict(os.environ, {"NO_COLOR": "", "TERM": "xterm"}), \
+             mock.patch.object(msvcrt, "get_osfhandle", return_value=0x1234):
+            k = K32(0x0000)
+            with mock.patch.object(ctypes, "windll", SimpleNamespace(kernel32=k), create=True):
+                self.assertTrue(console.color_on(Tty2()))
+                self.assertEqual(k.set_calls, [0x0004])
+                self.assertTrue(console.color_on(Tty2()))          # already on: no second call
+                self.assertEqual(k.set_calls, [0x0004])
+            k = K32(0x0000, set_ok=False)                           # the console refuses the mode
+            with mock.patch.object(ctypes, "windll", SimpleNamespace(kernel32=k), create=True):
+                self.assertFalse(console.color_on(Tty2()))
+            k = K32(0x0000, is_console=False)                       # not a console handle (a pty)
+            with mock.patch.object(ctypes, "windll", SimpleNamespace(kernel32=k), create=True):
+                self.assertTrue(console.color_on(Tty2()))

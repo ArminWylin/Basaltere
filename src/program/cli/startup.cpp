@@ -124,6 +124,9 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // a Windows console prints ESC as "←" until VT processing is on; the Python server `basalt serve` starts inherits
+    // this console and its mode
+    basalt::platform::enable_console_vt();
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
         // the release and the commit it was built from (none outside a git checkout); the server reads both from here
         if (std::strcmp(BASALT_BENCH_GIT, "unknown") == 0) std::printf("v%s\n", BASALT_VERSION);
@@ -197,7 +200,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // Batched serving reads a prompt on its own thread while verify windows run.  A lazy kernel load on that thread
     // synchronizes the context and can wait on a window kernel that waits on the load, so batched serving of a model that
     // reads beside windows loads every kernel up front.  An explicit CUDA_MODULE_LOADING wins.
-    if (o.serve && o.batch >= 2 && !module_loading_set && (adapter == nullptr || adapter->reads_beside(o))) {
+    if (o.serve && o.batch >= 2 && (adapter == nullptr || adapter->reads_beside(o)) && !module_loading_set) {
         basalt::platform::set_env("CUDA_MODULE_LOADING", "EAGER");
         // CUDA otherwise finalizes the engine and cuBLAS binaries on one CPU thread. Bound the work
         // to the process's physical cores and stop at eight, where startup stopped improving.
