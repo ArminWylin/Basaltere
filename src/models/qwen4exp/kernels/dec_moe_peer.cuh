@@ -33,7 +33,10 @@ __global__ void __launch_bounds__(kDmThreads, MIX ? (TILE ? 1 : 2) : ((TILE || E
     __shared__ int32_t s_ok;
     __shared__ float s_part[MIX ? kDmMixMaxT : 1][kDmThreads / 32];
 #ifdef DM_PEER_EXL3
-    __shared__ alignas(16) uint32_t exl_wsmem[8][2][4][32];   // EXL: each warp's cp.async staging for the PAIR1 band products (sm_90 and later; unused below)
+    // EXL: each warp's cp.async staging for the PAIR1 band products (8 warps x 2 stages x 4 tiles x 32 words = 8 KiB).
+    // It lives in the dynamic shared memory (this build has no tile items, so tsmem is free): as static shared it
+    // pushed dm_peer_kernel<true, false, true> past the 48 KiB static limit at kDmCap 512.
+    uint32_t (*exl_wsmem)[2][4][32] = reinterpret_cast<uint32_t (*)[2][4][32]>(tsmem);
 #endif
     const int tid = threadIdx.x;
     const int nb = gridDim.x;

@@ -26,6 +26,7 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -39,9 +40,12 @@ bool Verifier::alone() const {
 
 int Verifier::tile_type(int64_t l) const {
     // NVFP4: CUDA0's groups run on the tiles whichever tier the window's other experts sit in (the CPU share runs the q8_1
-    // dot on its own rows). Beside a peer card or a layer split's stage, CUDA0 keeps the tiles for the all-resident graph.
+    // dot on its own rows). Beside a tile-capable peer card (dm_->ptile), CUDA0 also runs the 16-bit tiles so both cards
+    // share identical A16 tile math; a non-tile peer or layer split keeps the all-resident gate.
     const int t = tile_format(l);
-    return t == 40 && !(ar_on() || alone()) ? 0 : t;
+    const bool main_card = lb_ == 0 && (le_ < 0 || le_ == g_->n_layers);
+    const bool peer_ok = (peer_ == nullptr && xpeers_.empty()) || (dm_ != nullptr && dm_->ptile);
+    return t == 40 && !(ar_on() || (main_card && peer_ok)) ? 0 : t;
 }
 
 int Verifier::tile_format(int64_t l) const {
@@ -287,7 +291,9 @@ bool Verifier::dm_init(std::string& err) {
         hs_init();
         if (!peer_only_tail_) gs_init();   // keep the recurrent state on the main card across planner changes
     }
-    if (cpu_warm && codes_ok) {
+    // When the peer window uses 16-bit tiles (d->ptile), dm_route_kernel writes f16 rows (h_xh) and never populates
+    // q8_1 rows (h_xq); skip CpuWarm so workers do not score zeroed h_xq buffers every layer.
+    if (cpu_warm && codes_ok && !d->ptile) {
         CpuWarm* w = new CpuWarm;
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
