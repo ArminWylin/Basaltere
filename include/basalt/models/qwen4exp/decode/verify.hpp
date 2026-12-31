@@ -628,6 +628,7 @@ private:
     std::vector<unsigned long long> prof_h_;
     double prof_sum_[2][kProfPer] = {};   // [GDN / QSA layers][stage]
     int64_t prof_windows_ = 0;
+    bool resident_read_ahead_on() const;   // a window reads the next half layer into L2 beside the one that runs
     uint64_t read_ahead_bytes_ = 0;
     int commit_seg_blocks_ = 128;
     float *loop_anchor_ = nullptr, *loop_m0_ = nullptr, *loop_mprev_ = nullptr;

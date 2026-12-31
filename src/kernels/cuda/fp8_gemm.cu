@@ -141,13 +141,6 @@ __device__ __forceinline__ void ada_ldsm4(unsigned& r0, unsigned& r1, unsigned& 
 __device__ __forceinline__ void ada_ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
 }
-__device__ __forceinline__ void ada_mma_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
-                                             unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
 __device__ __forceinline__ void ada_cp16z(void* dst, const void* src, int n) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(ada_su(dst)), "l"(src), "r"(n) : "memory");
 }
@@ -233,7 +226,7 @@ __global__ void __launch_bounds__(kAdaNt) fp8_a8_gemm_ada_kernel(const __grid_co
             for (int mt = 0; mt < kAdaMt; ++mt)
 #pragma unroll
                 for (int mr = 0; mr < kAdaMr; ++mr)
-                    ada_mma_e4m3(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3], a[mt][0], a[mt][1],
+                    e4m3::mma_scaled(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3], a[mt][0], a[mt][1],
                                  a[mt][2], a[mt][3], b_frag[mr][0], b_frag[mr][1]);
         }
         __syncthreads();
@@ -245,7 +238,7 @@ __global__ void __launch_bounds__(kAdaNt) fp8_a8_gemm_ada_kernel(const __grid_co
         for (int h = 0; h < 2; ++h) {
             const int tk = tok0 + wtk * kAdaWtok + mt * 16 + (lane >> 2) + h * 8;
             if (tk >= p.tokens) continue;
-            const float as = __ldg(p.x_scales + tk);
+            const float as = __ldg(p.x_scales + tk) * e4m3::kProductScale;
             if constexpr (Mode == AdaFp8Mode::SwiGlu) {
                 __nv_bfloat16* brow = static_cast<__nv_bfloat16*>(p.y) + (std::int64_t) tk * half;
 #pragma unroll

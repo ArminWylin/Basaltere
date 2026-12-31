@@ -19,7 +19,6 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 
-
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
 // any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
 // where the section stands; a part built as a .cu of its own would load at its own first use, which can fall inside
@@ -226,6 +225,8 @@ int run_length(const Group& g, int i0, int64_t row_cap) {
     }
     return n;
 }
+
+bool group_h_f16() { return false; }
 
 void run_experts(const Group& g, int i0, int n, void* stream) {
     const int kN = g.n_embd, kFF = g.ff;
