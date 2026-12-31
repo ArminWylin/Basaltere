@@ -53,7 +53,7 @@ A fork of [Basalt](https://github.com/jesdga95/basalt) `0.12.0` through
 
 ## Archive SHA-256 (v6.0)
 
-* `basaltere-v6.0-win64-sm86.zip`: `PENDING` (0 bytes)
+* `basaltere-v6.0-win64-sm86.zip`: `83778a5b7ab4563577fd696af1b889f04976c68d66898f6c5f5a634d0df6cd8f` (75,381,637 bytes)
 
 ## v5.4
 
