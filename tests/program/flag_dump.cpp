@@ -124,6 +124,8 @@ void dump_qwen4exp(const basalt::models::qwen4exp::Options& o) {
     put("qwen4exp.adapt_decay_set", o.adapt_decay_set); put("qwen4exp.prefill_cpu_share", o.prefill_cpu_share); put("qwen4exp.diag_fixed_experts", o.diag_fixed_experts);
     put("qwen4exp.peer_device", o.peer_device); put("qwen4exp.peer_devices", o.peer_devices); put("qwen4exp.adapt_swaps", o.adapt_swaps);
     put("qwen4exp.adapt_swaps_given", o.adapt_swaps_given); put("qwen4exp.short_read", o.short_read);
+    put("qwen4exp.qsa_top_k", o.qsa_top_k);
+    put("qwen4exp.expert_residency", o.expert_residency);
 }
 #endif
 
@@ -134,6 +136,7 @@ void dump_globals() {
     put("diag.gap_warnings", d.gap_warnings); put("diag.gap_warnings_bar_ms", d.gap_warnings_bar_ms); put("diag.gap_warnings_all", d.gap_warnings_all);
     put("diag.trace_ring_s", d.trace_ring_s); put("diag.trace_dir", n.trace_dir); put("diag.trace_gap_ms", d.trace_gap_ms);
     put("diag.draft_log", n.draft_log); put("diag.zero_doorbell", d.zero_doorbell); put("diag.main_card_bits", d.main_card_bits);
+    put("diag.int8_moe", d.int8_moe);
     put("diag.exp", n.exp); put("diag.exp_case", n.exp_case);
 #if BASALT_MODEL_INKLING2
     put("inkling2.draft_vocab", basalt::models::inkling2::dflash2_vocab_file());

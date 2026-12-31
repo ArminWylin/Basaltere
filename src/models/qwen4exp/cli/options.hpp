@@ -30,6 +30,14 @@ const char* kv_streaming_error(const std::string& kv, int64_t resident);
 std::optional<int> validate_kv_streaming(const Options& o);
 const char* kv_disk_error(const Options& o, bool split_mode);
 std::optional<int> validate_kv_disk(const Options& o, bool split_mode);
+/// Why `--kv-xpool` cannot run this configuration, or null: it needs a positive `--kv-resident`, int8/nvfp4/fp16
+/// KV, one card, and no --kv-disk or conversation/prompt cache snapshots (which copy the host copy alone).
+const char* kv_xpool_error(const Options& o, bool split_mode);
+std::optional<int> validate_kv_xpool(const Options& o, bool split_mode);
+/// Why `--qsa-tail-mode` cannot run this configuration, or null: it needs int8/nvfp4/fp16 KV, one card, `--spec 0`
+/// and none of `--kv-disk`, `--kv-xpool` or conversation/prompt-cache snapshots (the running sums are not snapshotted).
+const char* qsa_tail_error(const Options& o, bool split_mode);
+std::optional<int> validate_qsa_tail(const Options& o, bool split_mode);
 
 // The verifier width when prompt lookup gives the MTP its own cap.
 std::optional<int> lookup_window(const CommonOptions& o);

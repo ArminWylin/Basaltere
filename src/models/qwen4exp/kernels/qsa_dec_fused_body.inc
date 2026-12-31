@@ -63,7 +63,8 @@ __device__ __forceinline__ void rope_row(float* row, int pos, int d, const RopeA
 // inf scale here either; this file runs with fast math, so the division keeps its pinned form.
 __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
                                               const int32_t* table, int8_t* codes, uint16_t* scales, int8_t* host_codes,
-                                              uint16_t* host_scales, int64_t ring_blocks, float* wmax) {
+                                              uint16_t* host_scales, int64_t ring_blocks, int64_t host_block0,
+                                              float* wmax) {
     const int groups = HD / KV_Q8_GROUP, g = d / KV_Q8_GROUP, t = d % KV_Q8_GROUP;
     const float xq = basalt::kernels::q8_1_finite(x);
     float a = abs_ieee(xq);
@@ -84,10 +85,13 @@ __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int
         if (t == 0) scales[row * groups + g] = gs.sbits;
     }
     if (host_codes != nullptr) {
-        const long long blk = ring_blocks > 0 ? ((pos / page_size) % ring_blocks) : (pos / page_size);
-        const long long row = (blk * n_kv_heads + h) * page_size + (pos % page_size);
-        host_codes[row * HD + g * KV_Q8_GROUP + t] = (int8_t) q;
-        if (t == 0) host_scales[row * groups + g] = gs.sbits;
+        const long long blk = ring_blocks > 0 ? ((pos / page_size) % ring_blocks)
+                                              : (pos / page_size) - host_block0;
+        if (blk >= 0) {   // XPool: blocks below host_block0 live only in VRAM
+            const long long row = (blk * n_kv_heads + h) * page_size + (pos % page_size);
+            host_codes[row * HD + g * KV_Q8_GROUP + t] = (int8_t) q;
+            if (t == 0) host_scales[row * groups + g] = gs.sbits;
+        }
     }
     __syncthreads();
 }
@@ -321,7 +325,8 @@ __device__ __forceinline__ void fwht_row(float (&value)[N], float* scratch, int 
 
 // Pack one NVFP4 group into the shared 144-byte row layout.
 __device__ __forceinline__ void append_fp4_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
-                                               const int32_t* table, uint8_t* pool, uint8_t* host_pool) {
+                                               const int32_t* table, uint8_t* pool, uint8_t* host_pool,
+                                               int64_t ring_blocks, int64_t host_block0) {
     const int lane = d & 31, b = d >> 5;
     uint8_t byte;
     uint16_t sbits;
@@ -342,11 +347,13 @@ __device__ __forceinline__ void append_fp4_row(float x, int d, long long pos, in
         if (lane == 0) blk->d = sbits;
         if (lane < 16) blk->qs[lane] = byte;
     }
-    if (host_pool != nullptr) {
-        const long long row = ((pos / page_size) * n_kv_heads + h) * page_size + (pos % page_size);
-        block_q4_0* blk = reinterpret_cast<block_q4_0*>(host_pool + row * bytes) + b;
-        if (lane == 0) blk->d = sbits;
-        if (lane < 16) blk->qs[lane] = byte;
+    // disk-backed KV: the host copy is a circular ring of `ring_blocks` blocks; XPool: it starts at host_block0
+    const long long blk = ring_blocks > 0 ? ((pos / page_size) % ring_blocks) : (pos / page_size) - host_block0;
+    if (host_pool != nullptr && blk >= 0) {
+        const long long row = (blk * n_kv_heads + h) * page_size + (pos % page_size);
+        block_q4_0* blk_q4 = reinterpret_cast<block_q4_0*>(host_pool + row * bytes) + b;
+        if (lane == 0) blk_q4->d = sbits;
+        if (lane < 16) blk_q4->qs[lane] = byte;
     }
 }
 
@@ -376,7 +383,7 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
             const long long blk = pos / page_size;
             const long long page = (long long) __ldg(a.page_table + blk);
             const long long rowp = (page * n_kv + h) * page_size + (pos % page_size);
-            const long long hrow = (blk * n_kv + h) * page_size + (pos % page_size);
+            const long long hrow = ((blk - a.host.host_block0) * n_kv + h) * page_size + (pos % page_size);
             uint16_t kd;
             const int8_t kq = kv8_q8_lane(kv[0], kd);
             if (page >= 0) kv8_store_q8(reinterpret_cast<block_q8_0_kv*>(a.k_q80 + (uint64_t) rowp * kv8_key_bytes(HD)) + b32, lane, kd, kq);
@@ -390,14 +397,16 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
             float kv[] = {y, v};
             fwht_row(kv, row, d);
             kp[d] = kv[0];
-            append_fp4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4);
-            append_fp4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
+            append_fp4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4, a.host.ring_blocks,
+                           a.host.host_block0);
+            append_fp4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4, a.host.ring_blocks,
+                           a.host.host_block0);
         } else if (KV8) {
             kp[d] = y;
             append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, a.host.k_q,
-                          a.host.k_scale, a.host.ring_blocks, sums);
+                          a.host.k_scale, a.host.ring_blocks, a.host.host_block0, sums);
             append_q8_row(v, d, pos, h, n_kv, page_size, a.page_table, a.v_q, a.v_scale, a.host.v_q,
-                          a.host.v_scale, a.host.ring_blocks, sums);
+                          a.host.v_scale, a.host.ring_blocks, a.host.host_block0, sums);
         } else {
             // qsa.cu's kv_append_kernel, per row: [page][kv_head][page_size][head_dim]. The value is held to the
             // finite half range, as the INT8 append and the prefill append hold it: past fp16's max it would store inf.
@@ -408,8 +417,8 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
                 a.k_pool[rowp * HD + d] = f16_from_f32(basalt::kernels::q8_1_finite(y));
                 a.v_pool[rowp * HD + d] = f16_from_f32(basalt::kernels::q8_1_finite(v));
             }
-            if (a.host.k_pool != nullptr) {
-                const long long rowp = ((pos / page_size) * n_kv + h) * page_size + (pos % page_size);
+            if (a.host.k_pool != nullptr && (pos / page_size) - a.host.host_block0 >= 0) {
+                const long long rowp = (((pos / page_size) - a.host.host_block0) * n_kv + h) * page_size + (pos % page_size);
                 a.host.k_pool[rowp * HD + d] = f16_from_f32(basalt::kernels::q8_1_finite(y));
                 a.host.v_pool[rowp * HD + d] = f16_from_f32(basalt::kernels::q8_1_finite(v));
             }

@@ -7,6 +7,15 @@
 
 namespace basalt::models::qwen4exp {
 
+/// --fused-prefill modes (Options::fused_prefill): the fused int8 prompt kernels (IQ3_S / IQ4_XS down rows) on
+/// packs whose layers they all cover.
+inline constexpr int kFusedPrefillAuto = 0;   ///< when their fatter staging does not force the chunk down
+inline constexpr int kFusedPrefillOn = 1;     ///< always, when the pack covers them
+inline constexpr int kFusedPrefillOff = 2;    ///< never
+
+/// `--qsa-tail-mode`: the QSA sparse-attention tail correction (`kernels/qsa_tail.hpp`).
+enum QsaTailMode : int { QsaTailOff = 0, QsaTailMean = 1, QsaTailVar = 2, QsaTailGaussian = 3 };
+
 struct Options : CommonOptions {
     /// The forms the pack's weights are in, from its sections (engine_run): the prompt path's readers and buffers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)
@@ -78,6 +87,10 @@ struct Options : CommonOptions {
     /// `auto:32768` lets it go further, never past the context
     int64_t prefill_auto_max = 8192;
     bool prefill_auto_fit = false;   // a bare `auto`: the ceiling is what the lend can fund (see auto_ceiling)
+    /// --fused-prefill (kFusedPrefill*): the fused int8 prompt kernels (IQ3_S / IQ4_XS down rows) on packs whose
+    /// layers they all cover; auto = when their fatter staging does not force the chunk down (see
+    /// serve/prompt_chunk.hpp's choose_loan_chunk).
+    int fused_prefill = kFusedPrefillAuto;
     /// Validation: batch only positions [0, P) and run the rest of the prompt through the token path (teacher-forced),
     /// so the logits of positions >= P - which depend on the batched state - can be scored against the oracle at many
     /// positions.  0 = the whole prompt but the last position.
@@ -135,8 +148,17 @@ struct Options : CommonOptions {
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)
     int64_t short_read = model::flag_default::short_read;
-    /// --kv-disk DIR: back streamed INT8 K/V blocks on disk in this directory (empty = off).
+    /// --kv-disk DIR: back streamed K/V blocks on disk in this directory (empty = off). --kv int8, fp16 or nvfp4.
     std::string kv_disk;
+    /// `--kv-xpool` (experimental): prefix-biased host KV under `--kv-resident N` (first N cells VRAM-only,
+    /// tail host-only with the biased host array). Default off: the legacy residency map over a full host copy.
+    bool kv_xpool = false;
+    /// `--expert-residency` (experimental override): "device", "host" or "disk"; empty keeps the profile default.
+    std::string expert_residency;
+    /// `--qsa-top-k` (experimental test hook): the QSA selection budget in cells; 0 keeps the model's own (2048).
+    int64_t qsa_top_k = model::flag_default::qsa_top_k;
+    /// `--qsa-tail-mode` (experimental): the sparse-attention tail correction; 0 off, 1 mean, 2 var, 3 gaussian.
+    int qsa_tail_mode = 0;
     bool release_vram_commit = false;
     /// Opt-in looped core adapter directory or safetensors file (`Looped-Qwen4-35B-A3B`). Empty = disabled.
     std::string loop_path;

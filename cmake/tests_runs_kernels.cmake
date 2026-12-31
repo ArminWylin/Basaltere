@@ -445,6 +445,7 @@ add_executable(q6k_vhead_parity tests/kernels/q6k_vhead_parity.cpp)
 target_include_directories(q6k_vhead_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(q6k_vhead_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q6k_vhead_parity COMMAND q6k_vhead_parity 65536 5 2560)
+basalt_gpu_test(NAME q6k_vhead_2048_parity COMMAND q6k_vhead_parity 65536 5 2048)
 basalt_gpu_test(NAME q6k_vhead_5120_parity COMMAND q6k_vhead_parity 65536 5 5120)
 add_executable(mx_vhead_parity tests/kernels/mx_vhead_parity.cpp)
 target_include_directories(mx_vhead_parity PRIVATE ${_gpu_include_directories})
@@ -461,6 +462,14 @@ target_include_directories(dec_gdn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dec_gdn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME dec_gdn_parity COMMAND dec_gdn_parity)
 set_tests_properties(dec_gdn_parity PROPERTIES SKIP_RETURN_CODE 77)
+# the split recall path (dec_gdn_rec_split + dec_gdn_rec_norm) on its own: prefix stability, chain-tree equality and
+# repeatability, all of which hold without the cluster kernel the two parities above compare against, so this runs on
+# cards below sm_90 too (synthetic, GPU, no model)
+add_executable(dec_gdn_split_parity tests/models/qwen4exp/kernels/dec_gdn_split_parity.cpp)
+target_include_directories(dec_gdn_split_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(dec_gdn_split_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME dec_gdn_split_parity COMMAND dec_gdn_split_parity)
+set_tests_properties(dec_gdn_split_parity PROPERTIES SKIP_RETURN_CODE 77)
 # the window recurrence with pending rows folded in against their commit and then the window, bitwise (synthetic, GPU,
 # no model; --bench)
 add_executable(gdn_fold_parity tests/models/qwen4exp/kernels/gdn_fold_parity.cpp)
@@ -817,6 +826,10 @@ target_link_libraries(kv_q8_parity PRIVATE model_qwen4exp_kernels model_qwen4exp
 basalt_gpu_test(NAME kv_q8_parity COMMAND kv_q8_parity)
 
 # Decode attention for a few queries vs qsa_decode_attn_batch + the gate, bitwise (GPU, synthetic, no model).
+add_executable(qsa_tail_parity tests/models/qwen4exp/kernels/qsa_tail_parity.cpp)
+target_include_directories(qsa_tail_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(qsa_tail_parity PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
+basalt_gpu_test(NAME qsa_tail_parity COMMAND qsa_tail_parity)
 add_executable(qsa_dec_attn_parity tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp)
 target_include_directories(qsa_dec_attn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_dec_attn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -900,6 +913,12 @@ target_include_directories(elastic_kv_resident_test PRIVATE ${CMAKE_CURRENT_SOUR
 target_link_libraries(elastic_kv_resident_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
 basalt_gpu_test(NAME elastic_kv_resident_test COMMAND elastic_kv_resident_test)
 set_tests_properties(elastic_kv_resident_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# Prefix-biased host KV (--kv-xpool) vs the legacy mode-1 residency map, bitwise (GPU, synthetic, no model).
+add_executable(kv_xpool_parity tests/models/qwen4exp/kernels/kv_xpool_parity.cpp)
+target_include_directories(kv_xpool_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_xpool_parity PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_xpool_parity COMMAND kv_xpool_parity)
 
 # Disk-backed INT8 KV streaming vs resident attention, full verify window and error abort (GPU, synthetic, no model).
 add_executable(kv_stream_disk_parity tests/models/qwen4exp/kernels/kv_stream_disk_parity.cpp)

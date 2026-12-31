@@ -341,6 +341,12 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_fp4(o.kv == "nvfp4");
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
+    // experimental test hook: an explicit selection budget overrides the model's own (set before any sizing)
+    basalt::core::qsa_set_topk(o.qsa_top_k);
+    basalt::core::qsa_set_tail_mode(o.qsa_tail_mode);
+    struct QsaTailGuard {
+        ~QsaTailGuard() { basalt::core::qsa_set_tail_mode(0); }
+    } qsa_tail_guard;
     // --spec past the window's rows is refused here, before prompt lookup's bonus and the auto-sized cache rewrite
     // o.spec: validate_generation_options alone would read the already-narrowed value and pass --spec 100.
     if (const char* reason = cli::spec_window_error(o)) {
@@ -352,11 +358,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // the guard hands it back to the default for whatever starts next in the process, as memory_plan's does.
     basalt::core::qsa_set_kv_window_rows(cli::kv_stream_window_rows(o));
     struct KvWindowGuard {
-        ~KvWindowGuard() { basalt::core::qsa_set_kv_window_rows(0); }
+        ~KvWindowGuard() {
+            basalt::core::qsa_set_kv_window_rows(0);
+            basalt::core::qsa_set_topk(0);
+            basalt::core::qsa_set_kv_xpool(false);
+        }
     } kv_window_guard;
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;
+    if (const auto code = cli::validate_kv_xpool(o, split_mode)) return *code;
+    if (const auto code = cli::validate_qsa_tail(o, split_mode)) return *code;
     if (!o.kv_disk.empty()) o.conversation_cache_slots = 0;
+    basalt::core::qsa_set_kv_xpool(o.kv_xpool);
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     // a streamed context under the widened minimum still runs: the plan keeps the minimum, and the run says so once
     if (o.kv_resident > 0 && o.kv_resident < basalt::core::qsa_kv_resident_min())
@@ -596,6 +609,28 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (sam != basalt::prefill::Prefill::kStreamAllMinDefault)
             basalt::log::info("basalt generate", "prompt chunks stream every expert from %lld tokens on (%.1f GB/s link)",
                               (long long) sam, main_link_gbps);
+    }
+    // An NVFP4 pack paired with a peer GPU lacking FP4 tensor cores (sm_8x) caps peer prefill at kPeerNoFp4Rows (767),
+    // well below kStreamAllMinDefault (2048). Leaving stream_all_min at kStreamAllMinPeer (6144) disables stream_all and
+    // fp4_fused for 2048..6143-token chunks (including pp4096) even though the peer takes none of those chunks.
+    if (o.peer_device >= 1 && !split_mode && !dense_pack) {
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        const bool nvfp4_all = lay.native && !lay.fmt.empty() &&
+                               std::all_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
+                                   return f.gu_type == 40 && f.up_type == 40 && f.d_type == 40;
+                               });
+        int pmajor = 0;
+        if (nvfp4_all &&
+            cudaDeviceGetAttribute(&pmajor, cudaDevAttrComputeCapabilityMajor, o.peer_device) == cudaSuccess &&
+            pmajor < 10) {
+            const int64_t sam = main_link_gbps > 0.0
+                ? stream_all_min_for_gbps(main_link_gbps, basalt::prefill::Prefill::kStreamAllMinDefault,
+                                          basalt::prefill::Prefill::kStreamAllMinCap)
+                : basalt::prefill::Prefill::kStreamAllMinDefault;
+            basalt::prefill::Prefill::set_stream_all_min(sam);
+            basalt::log::info("basalt generate", "NVFP4 with sm_%d peer (peer prefill <= 767): prompt chunks stream "
+                                 "every expert from %lld tokens on", pmajor, (long long) sam);
+        }
     }
     if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
         basalt::log::warn("basalt generate", "full AVX-512 expert support is unavailable (requires VNNI and VBMI among "

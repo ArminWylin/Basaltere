@@ -17,6 +17,7 @@
 #include <string>
 
 namespace basalt::models::qwen4exp {
+
 namespace {
 constexpr float kRelaxedDraftingDefault = 0.5f;
 constexpr int kTopK = 10;                // the routed experts per token
@@ -79,6 +80,9 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         }
         break;
     case Flag::short_read: o.short_read = value.number; break;
+    case Flag::fused_prefill:
+        o.fused_prefill = text == "on" ? kFusedPrefillOn : text == "off" ? kFusedPrefillOff : kFusedPrefillAuto;
+        break;
     case Flag::drafter: o.drafter = text; break;
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
     case Flag::draft_vocab: o.draft_vocab = text; break;
@@ -108,6 +112,19 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::peer_adapt_swaps: o.peer_adapt_swaps = (int) value.number; break;
     case Flag::gpu_stages: o.gpu_stages = true; break;
     case Flag::kv_disk: o.kv_disk = text; break;
+    case Flag::kv_xpool: o.kv_xpool = text == "on"; break;
+    case Flag::qsa_tail_mode:
+        o.qsa_tail_mode = text == "gaussian" ? QsaTailGaussian : text == "var" ? QsaTailVar
+                         : text == "mean" ? QsaTailMean : QsaTailOff;
+        break;
+    case Flag::expert_residency: o.expert_residency = text; break;
+    case Flag::qsa_top_k:
+        if (value.number > 2048) {
+            basalt::log::error("basalt generate", "--qsa-top-k takes at most 2048 (the model's own selection budget)");
+            { code = 2; return true; }
+        }
+        o.qsa_top_k = value.number;
+        break;
     case Flag::shared_expert_arena: o.shared_expert_arena = text; break;
     case Flag::resident_cpu_experts: o.resident_cpu_experts = o.resident_cpu_explicit = true; break;
     case Flag::resident_experts:

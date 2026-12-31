@@ -108,7 +108,7 @@ bool Verifier::WindowRecorder::post(int64_t step) {
             ga.plan = P; ga.xq = v_.nat_xq_;
             { ga.ring_on = true; ga.ring = glue_ring; }
             if (v_.dm_->landed_pin != nullptr) {
-                ga.landed = v_.dm_->landed + (step - step_lo);
+                ga.landed = v_.dm_->landed + (l - v_.lb_);
                 ga.landed_need = v_.dm_->landed + v_.dm_->rings;
                 ga.landed_stop = v_.dm_->m_w + 60;
             }
@@ -184,6 +184,7 @@ bool Verifier::WindowRecorder::post(int64_t step) {
         cudaStreamWaitEvent(cs, v_.ev_join_, 0);
         if (ring_fork) cudaStreamWaitEvent(cs, v_.ev_ring_join_, 0);   // the ring's launch
     }
+    read_ahead(step + 1, false);
     if (dm) {
         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
         // projection weights into L2 while this layer's combine waits; forked after the routed experts and side
@@ -262,6 +263,26 @@ bool Verifier::WindowRecorder::comb_next(int64_t step) const {
     return step + 1 < step_hi && T <= comb_columns(step_phys(step + 1)) && !steered(l) && dec_hc && K <= 16;
 }
 
+bool Verifier::WindowRecorder::fp8_read(int64_t l) const {
+    const WeightRef* wd = l < g.n_layers ? LayerView(wt, l).get("hc_attn_down.weight") : nullptr;
+    return wd != nullptr && N == 2048 && basalt::kernels::hc_fp8_mix_has(wd->data);
+}
+
+// Without programmatic dependents a kernel's weights start to load only with the kernel, and the memory idles through the
+// short dependent kernels before it.  So a side branch reads what a half takes whatever is routed: a mixer's from its
+// hyper-connection read on, an FFN's beside its mixer.  Only beside FP8 rows: the int8 rows' read leaves an SM no shared
+// memory for l2_read, and the two would wait for each other.
+void Verifier::WindowRecorder::read_ahead(int64_t step, bool ffn) {
+    if (!v_.resident_read_ahead_on() || cs != v_.cs_ || step >= step_hi) return;
+    const int64_t l = step_phys(step);
+    if (!fp8_read(l)) return;
+    cudaEventRecord(v_.lz_fork_, cs);
+    cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
+    l2_read(read_ahead_half(wt, l, is_qsa_layer(g, l), ffn, v_.read_ahead_bytes_), v_.lz_s_);
+    cudaEventRecord(v_.lz_join_, v_.lz_s_);
+    lz_open = true;
+}
+
 void Verifier::WindowRecorder::flush_comb() {
     comb_def = false;
     basalt::kernels::native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, g.n_embd, K, T, cs);
@@ -276,8 +297,10 @@ bool Verifier::WindowRecorder::layer_tail(int64_t step) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
             steer(l, false);
         }
-    } else if (steered(l)) {
-        steer(l, true);
+        cur_pending = fuse_head_gr;
+    } else {
+        if (steered(l)) steer(l, true);
+        cur_pending = !steered(l);
     }
     return true;
 }
