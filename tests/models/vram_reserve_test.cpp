@@ -10,6 +10,7 @@
 
 using namespace basalt::models;
 using basalt::program::resolve_vram_reserve;
+using basalt::program::vram_reserve_floor;
 using How = basalt::program::VramReserve::How;
 
 int main(int argc, char** argv) {
@@ -35,6 +36,12 @@ int main(int argc, char** argv) {
     // the floors on top of the defaults
     check(resolve_vram_reserve(false, 0, kQwen4expReserve.mib, kFloor).mib == 700, "qwen4exp: the default clears the platform floor");
     check(resolve_vram_reserve(true, 64, kQwen4expReserve.mib, kFloor).mib == kFloor, "qwen4exp: a value under the floor is raised");
+    check(vram_reserve_floor(true, kFloor) == 0 &&
+              resolve_vram_reserve(true, 0, kQwen4expReserve.mib, vram_reserve_floor(true, kFloor)).mib == 0,
+          "qwen4exp: an explicit 0 bypasses the platform floor");
+    check(vram_reserve_floor(false, kFloor) == kFloor &&
+              resolve_vram_reserve(false, 0, kQwen4expReserve.mib, vram_reserve_floor(false, kFloor)).mib == 700,
+          "qwen4exp: an unset value keeps the default above the floor");
     check(resolve_vram_reserve(false, 0, kGlm5nextReserve.mib, 512 + 900).mib == 512 + 900, "glm5next: unset takes its floor, 512 + the pass");
     check(resolve_vram_reserve(true, 0, kGlm5nextReserve.mib, 512 + 900).how == How::Raised, "glm5next: a given 0 is raised to its floor");
     check(kQwen4expSmallCardReserveMib == 300 && kQwen4expSmallCardReserveMib < kQwen4expReserve.mib, "qwen4exp: small-card reserve 300");
