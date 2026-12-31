@@ -64,6 +64,12 @@ CASES = [
     ("qwen4exp", [], None, "ple_io_given=false"),
     ("qwen4exp", ["--ple-io", "direct"], None, "ple_io_given=true"),
     ("qwen4exp", ["--ple-io", "ram"], None, "ple_io_given=true"),
+    ("qwen4exp", [], None, "qwen4exp.qsa_top_k=0"),                                   # experimental hook: default OFF
+    ("qwen4exp", ["--qsa-top-k", "1024"], None, "qwen4exp.qsa_top_k=1024"),
+    ("qwen4exp", ["--qsa-top-k", "4096"], 2, "--qsa-top-k takes at most 2048"),
+    ("qwen4exp", ["--expert-residency", "host"], None, 'qwen4exp.expert_residency="host"'),
+    ("qwen4exp", ["--expert-residency", "disk"], None, 'qwen4exp.expert_residency="disk"'),
+    ("qwen4exp", ["--expert-residency", "vram"], 2, "--expert-residency: device, host or disk"),
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("deepseek41", [], None, "engram_cache_rows=1048576"),

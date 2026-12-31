@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_tail.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/core/diag.hpp"
@@ -107,7 +108,9 @@ bool Prefill::Run::Chunk::stage_history(int64_t l) {
     }
     const int fmt = core::qsa_kv_format(st);
     const int64_t n_blocks = (p0 + s.page_size - 1) / s.page_size;
-    if (!basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host, fmt, n_blocks, s, m.history_copy)) {
+    const basalt::kernels::QsaAttnPools res_pools = core::qsa_attn_pools(st);
+    if (!basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host, fmt, n_blocks, s, m.history_copy,
+                                             res_pools.page_table != nullptr ? &res_pools : nullptr)) {
         err = "prefill: queueing history copy";
         return false;
     }
@@ -209,9 +212,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                              disk_selected ? disk_blocks : 0))
                 return false;
         } else if (p0 > 0) {
+            const basalt::kernels::QsaAttnPools res_pools = core::qsa_attn_pools(st);
             if (!basalt::kernels::kv_stage_from_host(pools_of(stage_pool, m.ident_table), st.host,
                                                      core::qsa_kv_format(st),
-                                                     (p0 + s.page_size - 1) / s.page_size, s, m.cs)) {
+                                                     (p0 + s.page_size - 1) / s.page_size, s, m.cs,
+                                                     res_pools.page_table != nullptr ? &res_pools : nullptr)) {
                 err = "prefill: staging KV history";
                 return false;
             }
@@ -230,10 +235,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                       host_w, staged ? &stage_pool : nullptr, (int) s.n_head_kv);
     } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
         basalt::kernels::fwht256_inplace_cuda(m.Vc, T * s.n_head_kv, m.cs);
-        const auto hk = basalt::kernels::kv_hybrid_k_host(st.host);
-        const auto hv = basalt::kernels::kv_hybrid_v_host(st.host);
-        const auto sk = basalt::kernels::kv_hybrid_k_host(stage_pool);
-        const auto sv = basalt::kernels::kv_hybrid_v_host(stage_pool);
+        const basalt::kernels::KvHostPools hk = basalt::kernels::kv_hybrid_k_host(st.host);
+        const basalt::kernels::KvHostPools hv = basalt::kernels::kv_hybrid_v_host(st.host);
+        const basalt::kernels::KvHostPools sk = staged ? basalt::kernels::kv_hybrid_k_host(stage_pool)
+                                                       : basalt::kernels::KvHostPools{};
+        const basalt::kernels::KvHostPools sv = staged ? basalt::kernels::kv_hybrid_v_host(stage_pool)
+                                                       : basalt::kernels::KvHostPools{};
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
                   st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, st.host.present() ? &hk : nullptr,
                   staged ? &sk : nullptr, (int) s.n_head_kv);
@@ -275,6 +282,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                         src.v_q += row_off * s.head_dim;
                         src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
                         src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                    } else if (st.kv_q4) {
+                        // NVFP4 (packed groups with inline scales)
+                        const uint64_t q4_row = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+                        src.k_q4 += row_off * q4_row;
+                        src.v_q4 += row_off * q4_row;
                     } else {
                         src.k_pool += row_off * s.head_dim;
                         src.v_pool += row_off * s.head_dim;
@@ -302,6 +314,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                     src.v_q += row_off * s.head_dim;
                     src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
                     src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                } else if (st.kv_q4) {
+                    // NVFP4 (packed groups with inline scales)
+                    const uint64_t q4_row = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+                    src.k_q4 += row_off * q4_row;
+                    src.v_q4 += row_off * q4_row;
                 } else {
                     // unquantized FP16 KV: the staging pools are raw fp16, no scales
                     src.k_pool += row_off * s.head_dim;
@@ -514,7 +531,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // the union path's epilogue also writes the o-projection's int8 activations into the bound plane
     // under TP the plane is filled after the attention, each row scaled by the full row's amax (both ranks' heads)
     const bool tp_rows = m.tp_sync != nullptr && !g.native_dense;
-    void* plane = !g.native_dense && !tp_rows ? m.gemm.i8_plane() : nullptr;
+    // `--qsa-tail-mode` merges the tail token into the FP16 rows after the attention, so no int8 plane may be
+    // quantized from the pre-merge rows (the o-projection reads m.attn_h instead).
+    const bool tail_on = st.qsa_tail != nullptr;
+    void* plane = !g.native_dense && !tp_rows && !tail_on ? m.gemm.i8_plane() : nullptr;
     if (m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
                                                m.qb, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,
                                                tp_bytes, m.cs, (int8_t*) plane,
@@ -545,6 +565,25 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
         if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, NH);
+    }
+    // `--qsa-tail-mode`: one virtual tail token per query row, merged into the gated FP16 rows, then the chunk's own
+    // post-RoPE K/V (un-rotated) into the layer's running sums. The sums are updated AFTER the attention, so this
+    // chunk's rows are not in their own statistics and the next chunk's cover exactly the prefix [0, p0 + T).
+    if (tail_on) {
+        const bool bf = m.qsa_bf16;
+        // the FP32 layout's fallback rotated m.q in place for a rotated cache: put the un-rotated query back
+        if (!bf && !gated && fused) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
+        const bool stats_ok = bf || (!st.kv_rot && !st.kv_hybrid);
+        if (stats_ok) {
+            const void* qrows = bf ? (const void*) m.qb : (const void*) m.q;
+            const void* grows = bf ? (const void*) m.Qfb : (const void*) m.Qf;
+            basalt::kernels::qsa_tail_merge(pools, st.qsa_tail, basalt::core::qsa_tail_mode(), s, m.sel_ids, m.steps_dev,
+                                            m.cap, T, qrows, grows, m.attn_h, /*out_f16*/ true, /*q_bf16*/ bf, m.cs);
+            const void* krows_v = bf ? (const void*) m.Kb : (const void*) m.Kc;
+            const void* vrows_v = bf ? (const void*) m.Vb : (const void*) m.Vc;
+            basalt::kernels::qsa_tail_accum(st.qsa_tail, basalt::core::qsa_tail_mode(), s, krows_v, vrows_v, T,
+                                           /*bf16*/ bf, m.cs);
+        }
     }
     // the o-projection: from the plane the attention filled (rows_i8) or the TP rows filled, else from its FP16 rows
     if (tp_rows)

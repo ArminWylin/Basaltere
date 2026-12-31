@@ -287,7 +287,8 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
 }
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
-// resident (table >= 0), and the host copy and the prompt path's staging pool (both identity layout) when given.
+// resident (table >= 0), the host copy (its ring under --kv-disk, blocks [host_block0, ...) under --kv-xpool) and
+// the prompt path's staging pool (identity layout, every page) when given.
 template <class KT>
 __global__ void kv_append_kernel(const KT* __restrict__ K, const KT* __restrict__ V, int64_t pos0,
                                  const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
@@ -302,10 +303,14 @@ __global__ void kv_append_kernel(const KT* __restrict__ K, const KT* __restrict_
     const int64_t page = table[pos / page_size];
     const int64_t row = (page * n_head_kv + kvh) * page_size + pos % page_size;
     const int64_t row_id = ((pos / page_size) * n_head_kv + kvh) * page_size + pos % page_size;
+    // the host copy: a circular ring under --kv-disk, the tail [host_block0, ...) under --kv-xpool, identity otherwise
+    const int64_t hblk = host.ring_blocks > 0 ? ((pos / page_size) % host.ring_blocks)
+                                              : (pos / page_size) - host.host_block0;
+    const int64_t hrow_id = (hblk * n_head_kv + kvh) * page_size + pos % page_size;
     if (k_pool != nullptr) {
         const uint16_t h = hf(basalt::kernels::q8_1_finite(x));   // past fp16's max it would store inf
         if (page >= 0) (is_v ? v_pool : k_pool)[row * 256 + d] = h;
-        if (host.k_pool != nullptr) (is_v ? host.v_pool : host.k_pool)[row_id * 256 + d] = h;
+        if (host.k_pool != nullptr && hblk >= 0) (is_v ? host.v_pool : host.k_pool)[hrow_id * 256 + d] = h;
         if (stage.k_pool != nullptr) (is_v ? stage.v_pool : stage.k_pool)[row_id * 256 + d] = h;
         return;
     }
@@ -325,9 +330,9 @@ __global__ void kv_append_kernel(const KT* __restrict__ K, const KT* __restrict_
         (is_v ? v_q : k_q)[row * 256 + d] = (int8_t) q;
         if (threadIdx.x == 0) (is_v ? v_scale : k_scale)[row * 4 + g] = gs.sbits;
     }
-    if (host.k_q != nullptr) {
-        (is_v ? host.v_q : host.k_q)[row_id * 256 + d] = (int8_t) q;
-        if (threadIdx.x == 0) (is_v ? host.v_scale : host.k_scale)[row_id * 4 + g] = gs.sbits;
+    if (host.k_q != nullptr && hblk >= 0) {
+        (is_v ? host.v_q : host.k_q)[hrow_id * 256 + d] = (int8_t) q;
+        if (threadIdx.x == 0) (is_v ? host.v_scale : host.k_scale)[hrow_id * 4 + g] = gs.sbits;
     }
     if (stage.k_q != nullptr) {
         (is_v ? stage.v_q : stage.k_q)[row_id * 256 + d] = (int8_t) q;

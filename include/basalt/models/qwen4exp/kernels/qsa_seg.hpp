@@ -58,6 +58,12 @@ struct QsaSegSlot {
         p.k_q80 = k_q80; p.v_q51 = v_q51;
         p.k_q4 = k_q4; p.v_q4 = v_q4; p.kv_fp4 = kv_fp4;
         p.page_table = page_table;
+        p.hk_pool = const_cast<const uint16_t*>(host.k_pool); p.hv_pool = const_cast<const uint16_t*>(host.v_pool);
+        p.hk_q = host.k_q; p.hv_q = host.v_q;
+        p.hk_scale = const_cast<const uint16_t*>(host.k_scale); p.hv_scale = const_cast<const uint16_t*>(host.v_scale);
+        p.hk_q4 = host.k_q4; p.hv_q4 = host.v_q4;
+        p.hk_q80 = host.k_q80; p.hv_q51 = host.v_q51;
+        p.host_block0 = host.host_block0;
         return p;
     }
 };

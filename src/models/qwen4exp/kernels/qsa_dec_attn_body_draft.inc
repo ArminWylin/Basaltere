@@ -56,8 +56,7 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
         int r = -1;
         if (i < n_here) {
             const int cell = ids[c0 + i];
-            const long long page = (long long) pools.page_table[cell / a.page_size];
-            if (page >= 0) r = (int) ((page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size));
+            r = kv_row_to_int(kv_row_for_cell(pools, cell, kvh, a.page_size, a.n_kv_heads));
         }
         sm.row[i] = r;
     }
@@ -65,23 +64,38 @@ __global__ void __launch_bounds__(DTHREADS) draft_attn_chunk(AttnArgs a) {
     __syncthreads();
     const unsigned char* kb = (const unsigned char*) pools.k_q;
     const unsigned char* vb = (const unsigned char*) pools.v_q;
+    const unsigned char* hkb = (const unsigned char*) pools.hk_q;
+    const unsigned char* hvb = (const unsigned char*) pools.hv_q;
     auto load_tile = [&](int ti, int buf) {
         for (int i = t; i < DT * (HD / 16); i += DTHREADS) {
             const int c = i / (HD / 16), j = i % (HD / 16);
-            const int r = sm.row[ti * DT + c];
-            if (r < 0) {
+            const int enc = sm.row[ti * DT + c];
+            if (enc < 0) {
                 *reinterpret_cast<uint4*>(&sm.v[buf][c][j * 16]) = make_uint4(0, 0, 0, 0);
                 continue;
             }
-            cp_async16(&sm.k[buf][c][j * 16], kb + (size_t) r * HD + j * 16);
-            cp_async16(&sm.v[buf][c][j * 16], vb + (size_t) r * HD + j * 16);
+            // XPool: a host-tail row is a plain load; VRAM rows keep cp.async
+            if (kv_int_host(enc)) {
+                const long long r = kv_int_row(enc);
+                *reinterpret_cast<uint4*>(&sm.k[buf][c][j * 16]) = *reinterpret_cast<const uint4*>(hkb + (size_t) r * HD + j * 16);
+                *reinterpret_cast<uint4*>(&sm.v[buf][c][j * 16]) = *reinterpret_cast<const uint4*>(hvb + (size_t) r * HD + j * 16);
+            } else {
+                const size_t r = (size_t) kv_int_row(enc);
+                cp_async16(&sm.k[buf][c][j * 16], kb + r * HD + j * 16);
+                cp_async16(&sm.v[buf][c][j * 16], vb + r * HD + j * 16);
+            }
         }
         if (t < 2 * DT) {
             const int c = t & (DT - 1);
-            const int r = sm.row[ti * DT + c];
-            if (r >= 0) {
-                if (t < DT) cp_async8(&sm.ks[buf][c][0], pools.k_scale + (size_t) r * NSC);
-                else cp_async8(&sm.vs[buf][c][0], pools.v_scale + (size_t) r * NSC);
+            const int enc = sm.row[ti * DT + c];
+            if (enc >= 0) {
+                const bool hr = kv_int_host(enc);
+                const size_t r = (size_t) kv_int_row(enc);
+                const uint16_t* ssc = t < DT ? (hr ? pools.hk_scale : pools.k_scale)
+                                             : (hr ? pools.hv_scale : pools.v_scale);
+                uint16_t* dsc = t < DT ? &sm.ks[buf][c][0] : &sm.vs[buf][c][0];
+                if (hr) *reinterpret_cast<uint2*>(dsc) = *reinterpret_cast<const uint2*>(ssc + r * NSC);
+                else cp_async8(dsc, ssc + r * NSC);
             } else if (t >= DT) {
                 *reinterpret_cast<uint2*>(&sm.vs[buf][c][0]) = make_uint2(0, 0);
             }

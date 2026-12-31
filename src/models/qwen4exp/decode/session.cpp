@@ -122,19 +122,21 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // Disk-backed KV streaming (when --kv-disk is set and slots < total pages): one shared backing store for all
-    // QSA layers of the single active conversation.  INT8 (codes + scales) or FP16 (unquantized K/V).
+    // QSA layers of the single active conversation.  INT8 (codes + scales), FP16 (unquantized K/V) or NVFP4 (inline
+    // scales) have a disk store; the format follows the flags.
     if (!qsa_kv_disk_dir().empty() && g.n_qsa_layers() > 0 && qsa_kv_resident() > 0) {
         const QsaShapes shapes = qsa_shapes(g);
         const int64_t pages = (max_cells + shapes.page_size - 1) / shapes.page_size;
         const int64_t slots = (std::max(qsa_kv_resident(), qsa_kv_resident_min()) + shapes.page_size - 1) / shapes.page_size;
-        if (slots < pages) {
+        const int fmt = qsa_kv_int8() ? basalt::kernels::kKvInt8
+                                      : (qsa_kv_fp4() ? basalt::kernels::kKvQ4 : basalt::kernels::kKvF16);
+        if (slots < pages && basalt::kernels::kv_disk_format(fmt)) {
             s.kv_disk = new basalt::kernels::KvDiskBacking();
             std::string kerr;
             // staging holds one verify window's misses: the run's window rows x 514 blocks (kv_stream.hpp)
             if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr,
                                  basalt::kernels::kKvDiskDefaultRingBlocks,
-                                 basalt::kernels::kv_disk_staging_blocks(shapes, qsa_kv_window_rows()),
-                                 qsa_kv_int8() ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16)) {
+                                 basalt::kernels::kv_disk_staging_blocks(shapes, qsa_kv_window_rows()), fmt)) {
                 basalt::log::error("basalt", "kv_disk: init failed: %s", kerr.c_str());
                 delete s.kv_disk;
                 s.kv_disk = nullptr;
@@ -248,7 +250,11 @@ bool slot_state_remap(SessionState& s, std::string& err) {
     bool reset = false;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         QsaState& st = s.qsa_states[s.qsa_ord0 + j];
-        if (st.kv_mode == 1) {
+        if (st.kv_mode == 1 && st.kv_xpool) {
+            // identity slots for the resident prefix [0, slots), -1 for the host-only tail
+            basalt::kernels::kv_prefix_table(st.page_table, st.n_pages, st.n_slots, nullptr);
+            reset = true;
+        } else if (st.kv_mode == 1) {
             if (!basalt::kernels::kv_stream_reset(st.map, nullptr, &err)) return false;
             if (st.kv_disk != nullptr) st.kv_disk->rewind_blocks(st.kv_disk_layer, 0);
             reset = true;

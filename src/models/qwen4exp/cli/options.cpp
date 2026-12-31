@@ -51,6 +51,23 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     // Speculation needs the pack's drafter; prompt chunks are sized from what the expert cache can lend; the experts
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
     // of a server on one card runs a round every window.  An explicit flag always wins.
+    // --expert-residency: an explicit override of where the experts the VRAM cache does not hold live.
+    if (!o.expert_residency.empty()) {
+        if (o.mmap_experts || o.resident_cpu_experts || o.resident_pin || o.no_pool || o.resident_budget_given) {
+            basalt::log::error("basalt generate", "--expert-residency cannot be combined with --mmap-experts, --resident-experts, "
+                               "--resident-cpu-experts, --resident-budget-gib or --no-pool");
+            return 2;
+        }
+        if (o.expert_residency == "device") {          // all expert compute on the GPU; misses stream from the pack
+            o.mmap_experts = true;
+            o.no_pool = true;
+        } else if (o.expert_residency == "host") {     // the resident RAM copy (page-locked when it fits)
+            o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
+            o.resident_headroom = 0;
+        } else if (o.expert_residency == "disk") {     // plain file mapping, the CPU pool reads the pack
+            o.mmap_experts = true;
+        }
+    }
     if (!o.spec_given && (!o.mtp.empty() || !o.dflash2.empty())) o.spec = 8;
     if (!o.prefill_given) {
         o.prefill_auto = o.prefill_auto_fit = true;
@@ -208,8 +225,8 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 
 const char* kv_disk_error(const Options& o, bool split_mode) {
     if (o.kv_disk.empty()) return nullptr;
-    if (o.kv != "int8" && o.kv != "fp16")
-        return "--kv-disk requires --kv int8 or fp16";
+    if (o.kv != "int8" && o.kv != "fp16" && o.kv != "nvfp4")
+        return "--kv-disk requires --kv int8, fp16 or nvfp4";
     // The floor is the run's own window: the normalized width's resolves (whole top-k selections per query,
     // kv_stream.hpp) must fit resident at once. 8-row windows - main's widest - keep the old 20,480 cells.
     const int64_t min_cells = basalt::core::qsa_kv_resident_min_for_rows(kv_stream_window_rows(o));
@@ -235,6 +252,55 @@ const char* kv_disk_error(const Options& o, bool split_mode) {
 
 std::optional<int> validate_kv_disk(const Options& o, bool split_mode) {
     if (const char* reason = kv_disk_error(o, split_mode)) {
+        basalt::log::error("basalt generate", "%s", reason);
+        return 2;
+    }
+    return std::nullopt;
+}
+
+const char* kv_xpool_error(const Options& o, bool split_mode) {
+    if (!o.kv_xpool) return nullptr;
+    if (o.kv_resident <= 0)
+        return "--kv-xpool requires a positive --kv-resident value (it replaces the streamed KV's residency map)";
+    if (o.kv != "int8" && o.kv != "nvfp4" && o.kv != "fp16")
+        return "--kv-xpool supports --kv int8, nvfp4 or fp16";
+    if (!o.kv_disk.empty()) return "--kv-xpool cannot be used with --kv-disk";
+    if (split_mode || o.diag_gpu_same || o.gpus.mode != basalt::program::GpuMode::One || o.gpus.cards.size() > 1)
+        return "--kv-xpool runs on one card only (no --gpu-mode split/tensor/peer)";
+    if (o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0 || (o.serve && o.prompt_cache > 0) ||
+        o.prompt_cache_every > 0)
+        return "--kv-xpool does not support conversation or prompt cache snapshots "
+               "(--conversation-cache-mib / --conversation-cache-disk-mib / --prompt-cache 0 under --serve)";
+    return nullptr;
+}
+
+std::optional<int> validate_kv_xpool(const Options& o, bool split_mode) {
+    if (const char* reason = kv_xpool_error(o, split_mode)) {
+        basalt::log::error("basalt generate", "%s", reason);
+        return 2;
+    }
+    return std::nullopt;
+}
+
+const char* qsa_tail_error(const Options& o, bool split_mode) {
+    if (o.qsa_tail_mode == QsaTailOff) return nullptr;
+    if (o.kv != "int8" && o.kv != "nvfp4" && o.kv != "fp16")
+        return "--qsa-tail-mode supports --kv int8, nvfp4 or fp16";
+    if (!o.kv_disk.empty()) return "--qsa-tail-mode cannot be used with --kv-disk";
+    if (o.kv_xpool) return "--qsa-tail-mode cannot be used with --kv-xpool";
+    if (split_mode || o.diag_gpu_same || o.gpus.mode != basalt::program::GpuMode::One || o.gpus.cards.size() > 1)
+        return "--qsa-tail-mode runs on one card only (no --gpu-mode split/tensor/peer)";
+    if (o.spec > 0)
+        return "--qsa-tail-mode is not wired into the verify window path: use --spec 0";
+    if (o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0 || (o.serve && o.prompt_cache > 0) ||
+        o.prompt_cache_every > 0)
+        return "--qsa-tail-mode does not support conversation or prompt cache snapshots (the running sums are not "
+               "snapshotted: --conversation-cache-mib / --conversation-cache-disk-mib / --prompt-cache 0 under --serve)";
+    return nullptr;
+}
+
+std::optional<int> validate_qsa_tail(const Options& o, bool split_mode) {
+    if (const char* reason = qsa_tail_error(o, split_mode)) {
         basalt::log::error("basalt generate", "%s", reason);
         return 2;
     }
