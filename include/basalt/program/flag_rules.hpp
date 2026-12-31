@@ -23,6 +23,10 @@ struct VramReserve {
     int floor = 0;   ///< the model's floor (Raised)
 };
 
+/// The floor used when resolving a reserve: an explicit value keeps the user's number (0 included) on models that can
+/// run below the platform floor; an unset value keeps the platform floor.
+inline int vram_reserve_floor(bool given, int platform_floor) { return given ? 0 : platform_floor; }
+
 /// One rule for every model. A value given is honoured as it is (0 included); unset takes the model's own default spare.
 /// A model declares the floor it needs (0: none): a value below it, given or default, is raised to it.
 inline VramReserve resolve_vram_reserve(bool given, int asked_mib, int default_mib, int floor_mib) {
