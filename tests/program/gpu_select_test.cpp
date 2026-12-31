@@ -238,9 +238,14 @@ int main() {
             CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, ada), "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Hy4-flash runs peer on " + kOurs + " cards");
         }
         CHECK_STR(check_gpu_modes(two, "Qwen3.8-Flash-Next", GpuModes{4, 8, 0, true}, ada), "");
-        // an sm_86 peer (a -DPEER_AMPERE=ON build) is refused by the same models
+        // an sm_86 peer (a -DPEER_AMPERE=ON build) is refused by the same models; on a standalone sm_86 build it is
+        // this build's own arch, so every peer-capable model allows it
         const std::vector<GpuCard> ampere = {card(0, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(1, "RTX 3090", 8, 6, 936, 24)};
-        CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, ampere), "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; Hy4-flash runs peer on " + kOurs + " cards");
+        if constexpr (basalt::core::kCudaCC == 86) {
+            CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, ampere), "");
+        } else {
+            CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, ampere), "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; Hy4-flash runs peer on " + kOurs + " cards");
+        }
         CHECK_STR(check_gpu_modes(two, "Qwen3.8-Flash-Next", GpuModes{4, 8, 0, true}, ampere), "");
     }
     // The same cards with the slower one first.
@@ -250,8 +255,8 @@ int main() {
         CHECK_STR(cards(pick("1,0", v, "split")), "1,0");
         CHECK_STR(cards(pick("", v)), "0");
     }
-    // Four mixed cards, one of them not Blackwell: all takes them all and refuses the one that cannot run.
-    {
+    // Four mixed cards, one of them Ampere (sm_86): accepted as main on sm_86 builds, as peer with PEER_AMPERE, rejected otherwise.
+    if constexpr (basalt::core::kCudaCC != 86) {
         const std::vector<GpuCard> v = {card(0, "RTX 5070 Ti", kOursMajor, kOursMinor, 896, 16), card(1, "RTX 3090", 8, 6, 936, 24),
                                         card(2, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(3, "RTX 5060 Ti", kOursMajor, kOursMinor, 448, 16)};
 #if defined(BASALT_PEER_AMPERE)
@@ -274,6 +279,13 @@ int main() {
 #endif
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
+    } else {
+        const std::vector<GpuCard> v = {card(0, "RTX 3090", 8, 6, 936, 24), card(1, "RTX 2080 Ti", 7, 5, 616, 11),
+                                        card(2, "RTX 3090", 8, 6, 936, 24)};
+        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 2080 Ti) is sm_75; peer runs on sm_86 cards");
+        CHECK_STR(cards(pick("0,2", v, "peer")), "0,2");
+        CHECK_STR(cards(pick("0,2", v, "split")), "0,2");
+        CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 2080 Ti) is sm_75; the main card must be sm_86");
     }
     // An Ada (sm_89) card beside a build-native card: rejected on non-sm_89 builds (except peer with PEER_ADA), accepted on sm_89 builds
     if constexpr (basalt::core::kCudaCC != 89) {
@@ -298,8 +310,8 @@ int main() {
         CHECK_STR(cards(pick("0,1", v, "split")), "0,1");
         CHECK_STR(cards(pick("all", v, "peer")), "0,1");
     }
-    // A data-centre Ampere card (sm_80): the Ampere option covers the line, not only sm_86
-    {
+    // A data-centre Ampere card (sm_80): accepted as main on sm_80 builds, as peer with PEER_AMPERE, rejected otherwise.
+    if constexpr (basalt::core::kCudaCC != 80) {
         const std::vector<GpuCard> v = {card(0, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(1, "A100-PCIE-40GB", 8, 0, 1555, 40)};
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (A100-PCIE-40GB) is sm_80; the main card must be " + kOurs);
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (A100-PCIE-40GB) is sm_80; the main card must be " + kOurs);
@@ -315,6 +327,11 @@ int main() {
         CHECK_STR(pick("all", v, "peer").error,
                   "gpu-mode peer: GPU 1 (A100-PCIE-40GB) is sm_80; peer takes sm_80 in a -DPEER_AMPERE=ON build");
 #endif
+    } else {
+        const std::vector<GpuCard> v = {card(0, "A100-SXM4-80GB", 8, 0, 2039, 80), card(1, "A100-PCIE-40GB", 8, 0, 1555, 40)};
+        CHECK_STR(cards(pick("1,0", v, "peer")), "1,0");
+        CHECK_STR(cards(pick("0,1", v, "split")), "0,1");
+        CHECK_STR(cards(pick("all", v, "peer")), "0,1");
     }
     // A laptop's own card beside a desktop card in an enclosure: the order is the user's, and unset is GPU 0 alone.
     {
@@ -349,7 +366,7 @@ int main() {
         CHECK_STR(basalt::core::cuda_cc_package_hint(8, 9, 120), "");
         CHECK_STR(basalt::core::cuda_cc_package_hint(8, 9, 121), "");
         CHECK_STR(basalt::core::cuda_cc_package_hint(10, 0, 120), "");
-        if constexpr (basalt::core::kCudaCC != 89) {
+        if constexpr (basalt::core::kCudaCC >= 120) {
             const std::vector<GpuCard> v = {card(0, "RTX Spark N1X", 12, 1 - kOursMinor, 273, 128), card(1, "RTX 5090", 12, kOursMinor, 1792, 32)};
             const std::string other = kOursMinor == 0 ? integrated : discrete;
             CHECK_STR(pick("", v).error, "gpu 0: GPU 0 (RTX Spark N1X) is " + other);
